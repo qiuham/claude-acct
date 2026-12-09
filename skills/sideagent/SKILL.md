@@ -3,10 +3,12 @@ name: sideagent
 description: >-
   sideagent（cca）：把一件完整的活交给另一个号、另一家模型的独立会话（模型和额度自己挑；自带 Agent
   只能用 Claude、只花本号额度），也负责给别的会话发话——不管它在哪个号、是不是已经 done / stopped。
-  Use when 准备把工作单元交出去（调研、实现、审查、验证、长期负责都算），或要 fork / 分出一条独立会话负责一块活；要多路并行或不同家族的独立判断；
+  用户让你 fork、分会话、分一条会话出去干时，用 `cca fork`（按额度选号、有名字、受 watchdog 换号），
+  不要用 Agent 工具的 fork 子代理（它挤在本号、名字自动生成，用户在 cca agents 里认不出）。
+  Use when 准备把工作单元交出去（调研、实现、审查、验证、长期负责都算）；要多路并行或不同家族的独立判断；
   本号额度快用完、收到【cca 额度提醒】；要给别的会话发话，或某条会话在 ListAgents 里没有、SendMessage 发不到、被说成
-  「下线 / 不在了 / 没上线」；用户提到 sideagent、某个号名或模型家族（gemini、deepseek、gpt）、attach（takeover）、
-  handoff；收到 sideagent 的 <task-notification>；sideagent 卡住、blocked、一直不回；工具缺失、没回报。
+  「下线 / 不在了 / 没上线」；用户提到 fork、分会话、sideagent、某个号名或模型家族（gemini、deepseek、gpt）、
+  attach（takeover）、handoff；收到 sideagent 的 <task-notification>；sideagent 卡住、blocked、一直不回；工具缺失、没回报。
   几步工具调用能做完、或严重依赖本会话默会上下文的，不要起 sideagent。
 ---
 
@@ -27,24 +29,32 @@ sideagent 是 cca 在另一个号上起的完整 Claude Code 会话：自己的�
 | 字段 | 看什么 |
 | --- | --- |
 | `usable` | `false` 的跳过（额度用满、没登录、没 key） |
-| `priority` | 只有能用的订阅号有：**1 最先用**——周额度最早重置的号排前面 |
+| `priority` | 只有能用的订阅号有：**1 最先用**——有重置卡的号排前面（卡越早到期越先），再是周额度早重置的 |
 | `family` | 模型家族；同一网关后面常挂好几家，只有它能区分 |
-| `kind` | `claude 订阅`（有 5 小时 / 7 天窗口）或 `api 按量`（按 token 花真钱） |
+| `kind` | `claude 订阅`（有 5 小时 / 7 天窗口）、`api 按量`（按 token 花真钱），或 `acp 订阅（…）`（别家代理的订阅额度，见下面「ACP 号」） |
 | `running` | 这个号已经在跑几个；拥塞了换一个 |
 | `model` | 只有 api 号有；`sideagent_send` 的 `model` 传 `haiku` / `sonnet` / `opus` 选档 |
 
 | 活的性质 | 挑什么 |
 | --- | --- |
 | 量大、机械、要快：读日志和长文档、批量改、初稿 | 便宜的 api 家族（DeepSeek 这类）或 `haiku` 档；能拆就多开几个 |
-| 要独立视角：审 diff / 方案、核实关键结论 | `family` 和主会话不同的号，`opus` 档 |
+| 要独立视角：审 diff / 方案、核实关键结论 | `family` 和主会话不同的号，`opus` 档；要 Gemini 就挑 `family: Gemini` 的号 |
 | 要 Claude 的推理，只是想并行 | 自带 Agent；本号紧张换一个有额度的订阅号；订阅号都满用 `family: Claude` 的 api 号 |
 | 长期盯一条线、一块要独立负责几天的活 | 不派 sideagent，用 `cca fork` 分出一条独立会话（见第 4 节末） |
 
 - **用户点名就照办**：说了号、家族或要独立视角，再小的活也派；没点名时才考虑「自己做更快」。
-- **要用订阅号时，先用周额度最早重置的**（`priority` 小的）：它剩下的周额度到点就作废，晚重置的号留着不会跑。两个窗口任一用满就派不出去；api 号是真钱，订阅号有额度时优先用。
-- **同族副本不算独立视角**：`gpt`、`gpt-ds`、`gpt-iso` 这种同一家族，互相验证只是花两份钱得一个结论。
-- **别把活派回本号**：本号是 `basename "$CLAUDE_CONFIG_DIR"`（没设就是 001）。
+- **要用订阅号时，按 `priority` 从小往大用**：重置卡和周额度都是到点作废，先用掉快作废的；卡要撞到额度才能用，所以有卡的号先用满。两个窗口任一用满就派不出去；api 号是真钱，订阅号有额度时优先用。
+- **同族副本不算独立视角**：`family` 相同的几个号互相验证，只是花几份钱得一个结论。
+- **别把活派回本号**：本号是 `basename "$CLAUDE_CONFIG_DIR"`。
 - 非 Claude 号和其他号一样能收代码、日志、内部文档，只是交办里不放凭据。
+
+### ACP 号
+
+`kind` 是 `acp 订阅（…）` 的号不是 Claude Code，是通过 ACP 协议接进来的别家代理（例如跑 Gemini 的 Antigravity CLI `agy`）。
+
+- 派新活、追问（实例全名）、插话、打断、干完回报，都和 Claude 号一样；它干到一半也能 `sideagent_send` 给你发消息。
+- **不带上下文**：`include_context` / `context` 会被拒，交办要写全。
+- **不换号、不交互**：不能 `cca handoff` 换走，不能 `cca <号>` 起交互会话；自动换号只在 `family` 相同的号之间进行，它额度满了不会被换到 Claude 号，要你换个家族重派。
 
 ## 2. 并行与团队
 
@@ -53,7 +63,7 @@ sideagent 是 cca 在另一个号上起的完整 Claude Code 会话：自己的�
 | 场景 | 怎么拆 |
 | --- | --- |
 | 调研 / 选型 | 每个方向一个实例，各交「事实 + 来源」 |
-| 重要问题要多份独立答案（团队式） | **每个家族派一个**，同一份交办；本机默认 `gemini`、`ds`、`cc`、`gpt` 四家，`usable: false` 的少一个也行 |
+| 重要问题要多份独立答案（团队式） | **每个家族派一个**，同一份交办；按 `sideagent_accounts` 里能用的家族各挑一个 |
 | 方案 / 设计 | 2–3 个实例各给一个侧重（最小改动、风险优先、性能优先） |
 | 代码审查 | 按维度拆：正确性、安全、性能、兼容性 |
 | 批量改动 | 每个文件或目录一个实例，写入范围不重叠 |
@@ -111,11 +121,10 @@ cca 跨号找到它现在挂的号，没在跑就唤醒（那个号额度满了�
 
 - 发话会唤醒没在跑的会话、烧它那个号的额度（api 号是真钱）：确实需要它做事时再发。
 - `sideagent_attach` 只在要**持续在面板上看它**时用（进度会一直进你的上下文）；用完 `sideagent_detach`。
-- `sideagent_send` 回「要给 account 和 message」= 这个会话起得早，MCP 还是旧版：请用户重启会话；急的话先 `sideagent_attach` → `sideagent_send {account: <返回的名字>}` → `sideagent_detach`。
 
 ### 分出一条独立会话：`cca fork`
 
-一块要独立负责好几天的活（实现一个模块、长期负责一条线），别自己硬扛、也别等用户去终端开会话——自己分出去：
+一块要独立负责好几天的活（实现一个模块、长期负责一条线），或者用户说「fork / 分个会话出去」，别自己硬扛、也别等用户去终端开会话——自己分出去。**用 `cca fork`，不用 Agent 工具的 `subagent_type: "fork"`**：后者开在本号、挤本号额度、名字是自动生成的「⑂ …」，用户在 `cca agents` 里找不到你说的那个名字。
 
 ```bash
 cca fork <名字> - <<'TASK'
@@ -128,11 +137,11 @@ TASK
 - 和 sideagent 的分工：sideagent 是你名下的帮手（干完回报、闲置退出、进度进你的面板）；fork 出来的和你平级、独立跑，你只在它回报时处理。
 - 分完告诉用户：新会话的名字、在哪个号、交给它的是什么。
 
-换号（`cca handoff`）、额度撞墙（`watchdog` / `wake`）、`blocked`、误唤醒副本的补救，见 `references/sessions.md`。
+换号（`cca handoff`）、额度撞墙（`watchdog` / `wake`）、`blocked` 的处理，见 `references/sessions.md`。
 
 ## 5. 本号额度快满：cca 会替你换号
 
-换号由 cca 的常驻进程 watchdog 统一负责（自动拉起，不用管）。本号 5 小时额度到 95% 或 7 天额度到 98% 时，它会在**这一轮结束**时把还在干活的后台会话换到有余量的号（同一编号、同一名字），续上后你会收到一句「接着做」；撞墙停下的会立刻换。换号时停掉还在跑的后台任务（多是等待、监控循环），续上后会收到通知，需要就重起。
+换号由 cca 的常驻进程 watchdog 统一负责（自动拉起，不用管）。本号 5 小时额度到 95% 或 7 天额度用满（100%）时，它会在**这一轮结束**时把还在干活的后台会话换到有余量的号（同一编号、同一名字），续上后你会收到一句「接着做」；撞墙停下的会立刻换。换号时停掉还在跑的后台任务（多是等待、监控循环），续上后会收到通知，需要就重起。
 
 装了面板插件的会话会在某次工具结果后收到【cca 额度提醒】，告诉你这一轮结束后会换到哪个号。你要做的只有：
 
@@ -146,4 +155,4 @@ TASK
 
 工具通常延迟加载，用 ToolSearch 按关键词找：`sideagent_send sideagent_result sideagent_status sideagent_accounts sideagent_attach`。找不到 = 这个号没注册：请用户 `cca mcp install --all` 后**重启会话**（新建的号会自动注册）。
 
-想知道它在干什么：`sideagent_status` 的 `doing`，或面板横条。没回报、`stale`、Gemini 的 `400 tool_use.signature` 等见 `references/troubleshooting.md`；机制见 cca 仓库 `platform/claude-acct` 的 README「sideagent」一节和 `docs/internals.md`。
+想知道它在干什么：`sideagent_status` 的 `doing`，或面板横条。工具报错、没回报、`stale` 等见 `references/troubleshooting.md`；机制见 cca 仓库 `platform/claude-acct` 的 README「sideagent」一节和 `docs/internals.md`。

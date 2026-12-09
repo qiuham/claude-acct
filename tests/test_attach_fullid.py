@@ -13,14 +13,14 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
-from cca.session import attach  # noqa: E402
+from cca.session import native  # noqa: E402
 
 
 class FullIdTest(unittest.TestCase):
     def test_short_id_is_refused_without_running_claude(self):
         row = {"session_id": "e20732a0", "kind": "background", "account": "003", "cwd": ""}
-        with mock.patch.object(attach.subprocess, "run") as run:
-            error = attach._wake(row)  # noqa: SLF001
+        with mock.patch.object(native.subprocess, "run") as run:
+            error = native.wake(row)
         self.assertIn("不完整", error)
         run.assert_not_called()
 

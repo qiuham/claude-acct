@@ -23,7 +23,8 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
-from cca.session import inbox, roster, sideagent, sideagent_cli  # noqa: E402
+from cca.dispatch import inbox, roster, sideagent, sideagent_cli  # noqa: E402
+from cca.session import native  # noqa: E402
 
 sys.path.insert(0, str(REPO / "tests"))
 from sidehelp import use_temp_root, write_roster, write_state  # noqa: E402
@@ -870,10 +871,11 @@ class WorkflowTranscriptTest(_ServerCase):
         (found / "agent-abc123.jsonl").write_text("{}\n", encoding="utf-8")
         sideagent._write_state("ds#w", {"pid": 1, "session_id": "s-1"})  # noqa: SLF001
         out = io.StringIO()
-        with mock.patch.object(Path, "home", return_value=home), contextlib.redirect_stdout(out):
+        accounts_dir = mock.patch.object(native, "profile_dir", side_effect=lambda n: home / ".claude-accounts" / n)
+        with accounts_dir, contextlib.redirect_stdout(out):
             self.assertEqual(sideagent_cli._workflow_transcript_command(["ds#w", "abc123"]), 0)  # noqa: SLF001
         self.assertTrue(out.getvalue().strip().endswith("agent-abc123.jsonl"))
-        with mock.patch.object(Path, "home", return_value=home):
+        with accounts_dir:
             self.assertEqual(sideagent_cli._workflow_transcript_command(["ds#w", "../x"]), 1)  # noqa: SLF001
 
 
@@ -1269,7 +1271,7 @@ class LifecycleTest(unittest.TestCase):
 
     def test_transcript_exists(self):
         with tempfile.TemporaryDirectory() as folder, \
-                mock.patch.object(sideagent, "profile_dir", return_value=Path(folder)):
+                mock.patch.object(native, "profile_dir", return_value=Path(folder)):
             (Path(folder) / "projects" / "-w").mkdir(parents=True)
             (Path(folder) / "projects" / "-w" / "s-1.jsonl").write_text("{}", encoding="utf-8")
             self.assertTrue(sideagent.transcript_exists("ds#a1", "s-1"))
@@ -1454,7 +1456,7 @@ class CallerAgentTest(_ServerCase):
             raise OSError(msg)
 
         caller = {"pid": 77, "procStart": "s", "sessionId": "会话-1"}
-        with mock.patch.object(sideagent, "profile_dir", return_value=self.root), \
+        with mock.patch.object(native, "profile_dir", return_value=self.root), \
                 mock.patch.object(sideagent, "caller_now", return_value=caller), \
                 mock.patch.object(sideagent, "_ensure_inbound_setting"), \
                 mock.patch.object(sideagent, "running", return_value=False), \

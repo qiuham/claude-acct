@@ -34,6 +34,7 @@ from cca.api.usage import (
     local_subscription,
     profile_subscription,
     read_subscription_cache,
+    read_usage_cache,
     usage_roominess,
     usage_snapshot,
 )
@@ -303,12 +304,32 @@ def subscription_label(sub: dict) -> str:
         parts.append(status)
     return "·".join(parts) or "-"
 
+UNKNOWN_FAMILY = "其他"
+
+
+def model_family(kind: str, model: str, provider: str) -> str:
+    """号用的模型家族：订阅号一律 Claude；api 号先看模型名，认不出再看供应商；都认不出是 UNKNOWN_FAMILY
+    （只用来显示，换号不会把两个认不出的号当成同一家族）。"""
+    if kind != "api":
+        return "Claude"
+    for text in (model.lower(), provider.lower()):
+        for word, family in (("deepseek", "DeepSeek"), ("gpt", "GPT"), ("claude", "Claude"),
+                             ("gemini", "Gemini"), ("qwen", "Qwen"), ("kimi", "Kimi"), ("glm", "GLM")):
+            if word in text:
+                return family
+    return UNKNOWN_FAMILY
+
+
 def _profile_row(name: str) -> dict:
     ident = read_identity(name)
-    marker = read_marker(name)[0] if profile_kind(name) == "api" else None
+    kind = profile_kind(name)
+    marker = read_marker(name)[0] if kind == "api" else None
+    model = str(((marker or {}).get("env") or {}).get("ANTHROPIC_MODEL") or "")
     return {
         "profile": name,
-        "kind": profile_kind(name),
+        "kind": kind,
+        "model": model,
+        "family": model_family(kind, model, (marker or {}).get("provider", "")),
         "provider": (marker or {}).get("provider", ""),
         "base_url": (marker or {}).get("base_url", ""),
         "api_label": api_display((marker or {}).get("provider", ""), (marker or {}).get("base_url", "")),
@@ -668,7 +689,9 @@ def _pick_profiles(words: list) -> list:
     """位置参数里的号：写全名，或者带通配符（`cca ls 'b*'` 只看 b 开头的号）。按号的原有顺序、去重。"""
     import fnmatch  # noqa: PLC0415
 
-    known = discover_profiles()
+    from cca.account import acp  # noqa: PLC0415
+
+    known = discover_profiles() + acp.discover()
     picked: list = []
     for word in words:
         hits = [n for n in known if fnmatch.fnmatchcase(n, word)] if any(c in word for c in "*?[") else \
@@ -690,8 +713,13 @@ def subscription_problem(row: dict) -> str:
       常常是 null）都算能用；已取消、过期、欠费、暂停算无效；
     - 只有本地凭据里的套餐类型、没取到过实时订阅（没登录、取失败）：状态未知。
     """
-    if row.get("kind") == "api":
-        return "API 号"
+    from cca.account import off  # noqa: PLC0415
+
+    if off.why(row.get("profile") or ""):
+        return "已停用"
+    no_subscription = {"api": "API 号", "acp": "ACP 号"}.get(str(row.get("kind") or ""))
+    if no_subscription:
+        return no_subscription
     sub = row.get("subscription") or {}
     status = str(sub.get("status") or "")
     if not row.get("logged_in") or status == "logged_out":
@@ -712,7 +740,7 @@ def _with_cached_subscriptions(rows: list) -> list:
     now = time.time()
     for row in rows:
         entry = cache.get(row["profile"])
-        if row.get("kind") == "api" or not isinstance(entry, dict):
+        if row.get("kind") != "oauth" or not isinstance(entry, dict):
             continue
         if now - float(entry.get("fetched_at") or 0) > CACHED_SUBSCRIPTION_MAX_AGE:
             continue
@@ -737,6 +765,18 @@ def _list_targets(names: list, *, cached_only: bool) -> list:
     if cached_only:
         return []
     return [n for n in names if profile_kind(n) != "api" and credentials_file(n).is_file()]
+
+def _cached_for_failures(failures: dict) -> dict:
+    """实时取失败的号（例如刚用完卡撞 429）：cca 上次取到的值，当旧值和本地快照比谁新，而不是整格「-」。
+
+    只在列表显示这里兜底：watchdog 这类按「取不到就当不知道」做决定的调用方直接用 live_usage，不受影响。
+    """
+    if not failures:
+        return {}
+    cache = read_usage_cache()
+    return {name: {"windows": entry["windows"], "fetched_at": entry.get("fetched_at"), "source": "cache"}
+            for name in failures if isinstance(entry := cache.get(name), dict) and isinstance(entry.get("windows"), dict)}
+
 
 def _fetch_list_rows(names: list, targets: list, *, refresh: bool) -> list:
     """并发取每行的本地信息、实时额度、订阅信息；失败一律降级，不拖垮面板。"""
@@ -763,6 +803,7 @@ def _fetch_list_rows(names: list, targets: list, *, refresh: bool) -> list:
             for row in rows:
                 if subs.get(row["profile"]):
                     row["subscription"] = subs[row["profile"]]
+    live = {**_cached_for_failures(live_failures), **live}
     for row in rows:
         name = row["profile"]
         got = live.get(name)
@@ -784,6 +825,34 @@ def _fetch_list_rows(names: list, targets: list, *, refresh: bool) -> list:
         # 重置卡在额度那次请求里顺手写进了缓存：这里只读缓存，不另发请求
         row["reset_cards"] = reset_cards_payload(name, row["kind"])
     return rows
+
+def acp_list_row(name: str, *, cached_only: bool = False, refresh: bool = False) -> dict:
+    """ACP 号在 cca ls 里的一行（和 report._profile_row 同一套键，订阅、登录、重置卡这些没有的给空）。"""
+    from cca.account import acp  # noqa: PLC0415
+
+    info = acp.read(name)
+    quota = acp.usage(name, force=refresh, cached_only=cached_only) if not info.get("error") else \
+        {"windows": {}, "fetched_at": None, "source": "none", "error": info["error"]}
+    usage = {"profile": name, "email": "", "fetched_at": quota["fetched_at"], "windows": quota["windows"],
+             "source": quota["source"], "extra_disabled_reason": ""}
+    if quota["error"]:
+        usage["live_error"] = quota["error"]
+    command = info.get("command") or []
+    return {"profile": name, "kind": "acp", "agent": command[0] if command else "acp",
+            "family": info.get("family") or "", "error": info.get("error", ""),
+            "provider": "", "base_url": "", "api_label": "acp:" + " ".join(command[:2]),
+            "dir": str(profile_dir(name)), "home": info.get("home", ""), "logged_in": True, "isolated": True,
+            "email": "", "org_type": "", "seat_tier": "", "rate_tier": "", "extra_usage": None,
+            "subscription": {}, "usage": usage, "background": _acp_running(name), "reset_cards": {}}
+
+
+def _acp_running(name: str) -> dict:
+    """这个 ACP 号上在跑几个 sideagent（ACP 号没有 Claude Code 后台会话）。"""
+    from cca.dispatch import api as dispatch  # noqa: PLC0415 - 号这边只经过 dispatch.api 碰派活
+
+    running = dispatch.running_on(name)
+    return {"running": running, "total": running, "sessions": []}
+
 
 def list_rows(names: list, *, cached_only: bool = False, refresh: bool = False) -> list:
     """每个号一行的数据（`cca ls --json` 的 profiles）；handoff 选择框和 cca ls 共用这一个函数。"""
@@ -813,7 +882,7 @@ def _list_cells(row: dict, *, wide: bool, countdown: bool = True) -> tuple:
         cells[("five", "seven")[idx]] = usage_cell_text(
             window, binding=bool(window) and window["percent"] == roominess,
             stale=not _usage_value_is_fresh(snap), countdown=countdown)
-    cells["resets"] = reset_cell_text(row.get("reset_cards") or {}, is_api=row["kind"] == "api",
+    cells["resets"] = reset_cell_text(row.get("reset_cards") or {}, is_api=row["kind"] != "oauth",
                                       countdown=countdown)
     if wide:
         # 后台会话数只在 --wide 里给：它不是"该用哪个号"的判断依据，
@@ -828,10 +897,10 @@ def _list_cells(row: dict, *, wide: bool, countdown: bool = True) -> tuple:
     sub = row.get("subscription") or {}
     # 档位决定额度大小，是选号的关键信息，默认视图就要有。
     cells["tier"] = _plain(
-        rate_tier_label(row["rate_tier"], row.get("org_type", ""), row.get("seat_tier", "")) if row["kind"] != "api" else "-")
+        rate_tier_label(row["rate_tier"], row.get("org_type", ""), row.get("seat_tier", "")) if row["kind"] == "oauth" else "-")
     sub_status = SUBSCRIPTION_STATUS.get(str(sub.get("status") or ""),
                                          str(sub.get("status") or ""))
-    if row["kind"] != "api" and not row.get("logged_in"):
+    if row["kind"] == "oauth" and not row.get("logged_in"):
         sub, sub_status = {"status": "logged_out"}, SUBSCRIPTION_STATUS["logged_out"]   # 没有凭据：没登录
     sub_style = ("green" if sub.get("status") == "active"
                  else "red" if sub.get("status") in ("canceled", "expired", "past_due", "logged_out")
@@ -839,7 +908,11 @@ def _list_cells(row: dict, *, wide: bool, countdown: bool = True) -> tuple:
     cells["substate"] = (_plain(sub_status or "-", style=sub_style) if sub_style
                          else _plain(sub_status or "-"))
     if wide:
-        if row["kind"] == "api":
+        if row["kind"] == "acp":
+            cells["login"] = _plain("-")
+            cells["snap"] = _plain(format_clock(snap["fetched_at"]) if snap["fetched_at"] else "-")
+            cells["extra"] = _plain("-")
+        elif row["kind"] == "api":
             has_key = bool(read_api_key(row["profile"]))
             cells["login"] = _plain("是" if has_key else "否", style="green" if has_key else "yellow")
             cells["snap"] = _plain("-")
@@ -873,14 +946,14 @@ def _collect_list_cells(rows: list, *, wide: bool, countdown: bool = True) -> di
             missing_key.append(row["profile"])
         cells, reset = _list_cells(row, wide=wide, countdown=countdown)
         reset_seen = reset_seen or reset
-        resets_shown = resets_shown or row["kind"] != "api"
-        reset_unclear = reset_unclear or (row["kind"] != "api" and (row.get("reset_cards") or {}).get(
+        resets_shown = resets_shown or row["kind"] == "oauth"
+        reset_unclear = reset_unclear or (row["kind"] == "oauth" and (row.get("reset_cards") or {}).get(
             "status") == "unknown")
         body.append(cells)
     api_rows = [row for row in rows if row["kind"] == "api"]
     return {"body": body, "stale": stale, "extra_on": extra_on, "missing_key": missing_key,
             "reset_seen": reset_seen, "reset_unclear": reset_unclear, "resets_shown": resets_shown,
-            "api_rows": api_rows, "wide": wide, "countdown": countdown,
+            "api_rows": api_rows, "acp_rows": [row["profile"] for row in rows if row["kind"] == "acp"], "wide": wide, "countdown": countdown,
             "cached_only": cached_only, "live_failed": live_failed}
 
 def _column_width(key: str, body: list) -> int:
@@ -973,7 +1046,7 @@ def _print_list_notes(console, data: dict) -> None:
         console.print(_plain("* = 重置时刻已过，百分比是重置前的旧值（claude 下次启动会刷新）", style="dim"))
     if data.get("live_failed"):
         console.print(_plain(
-            f"实时额度没取到: {', '.join(data['live_failed'])}（显示的是 claude 本地快照，旧值标 ~；没有快照显示 -）",
+            f"实时额度没取到: {', '.join(data['live_failed'])}（显示的是上次取到的缓存或 claude 本地快照里较新的那份，旧值标 ~；都没有显示 -）",
             style="yellow"))
     if data.get("cached_only"):
         console.print(_plain(
@@ -985,6 +1058,9 @@ def _print_list_notes(console, data: dict) -> None:
         console.print(_plain(f"额外用量可用: {', '.join(data['extra_on'])}（其余号已关闭）", style="yellow"))
     if data["api_rows"]:
         console.print(_plain("api 号没有订阅额度缓存（按量计费），用量看供应商控制台", style="dim"))
+    if data.get("acp_rows"):
+        console.print(_plain(f"ACP 号（{', '.join(data['acp_rows'])}）：额度用它自己的 /usage 查（{USAGE_LIVE_TTL // 60} 分钟缓存），"
+                             "只能派活，不能 cca <号> 起会话", style="dim"))
     for profile in data["missing_key"]:
         console.print(_plain(f"key 缺失: {profile}（修复: cca login {profile} --key …）", style="yellow"))
     console.print(_plain("档位 = claude 的限流等级（max 5x = Max 5 倍额度）；"
@@ -1007,8 +1083,8 @@ def _render_list_table(rows: list, data: dict, console) -> None:
         head = [_plain(row["profile"])]
         if include_email:
             head.append(
-                _plain(row["api_label"] if row["kind"] == "api" else (row["email"] or "-"),
-                       style="dim" if row["kind"] == "api" else "")
+                _plain(row["api_label"] if row["kind"] != "oauth" else (row["email"] or "-"),
+                       style="dim" if row["kind"] != "oauth" else "")
             )
         table.add_row(*head, *(cells[k] for k in cols))
     console.print(_plain("现在 " + format_clock(time.time()) + "（" + tz_label() + "）", style="dim"))
@@ -1026,8 +1102,10 @@ def cmd_list(args: list) -> int:
     就**静默裁掉尾列**（实测 72~96 列下 `ls` 的登录/后台整列消失过）。窄的时候按
     "邮箱先省略 → 最空闲列让位 → 邮箱整列让位"的顺序牺牲，绝不裁列。
     """
+    from cca.account import acp  # noqa: PLC0415
+
     as_json, wide, cached_only, refresh, only, active = _list_options(args)
-    names = only or discover_profiles()
+    names = only or discover_profiles() + acp.discover()
     if not names:
         if as_json:
             print(json.dumps({"profiles": []}, ensure_ascii=False, indent=2))  # noqa: T201 - CLI JSON 输出边界
@@ -1037,7 +1115,9 @@ def cmd_list(args: list) -> int:
     # 两件慢事并发做：① 每个号要跑一次 `claude agents --json`（约 0.3s/号）；
     # ② 实时额度要打网络（每个号 0.6–1s）。它们互不依赖 —— 逐个等是 1.7s + 1.4s，
     # 并发之后只等最慢的那一个（实测 3.1s → 1.9s；缓存命中时 ~0.4s）。
-    rows = list_rows(names, cached_only=cached_only, refresh=refresh)
+    acp_names = [n for n in names if profile_kind(n) == "acp"]
+    rows = list_rows([n for n in names if n not in acp_names], cached_only=cached_only, refresh=refresh) \
+        + [acp_list_row(n, cached_only=cached_only, refresh=refresh) for n in acp_names]
     hidden: dict = {}
     if active:
         rows, hidden = keep_active(rows, cached_only=cached_only)

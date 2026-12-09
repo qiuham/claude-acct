@@ -61,15 +61,9 @@ def post(session: str, notice: dict) -> Path | None:
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    from cca.proc import pid_alive  # noqa: PLC0415 - 线程号不算活进程（见 cca.proc）
+
+    return pid_alive(pid)
 
 
 def _orphan_claims(folder: Path) -> None:
@@ -132,7 +126,7 @@ def settle_dead(sessions: list) -> None:
     把它还在跑的任务记成失败、各存一条通知，并标成已结束。面板来取件时先做这一步，
     所以主会话关着时死掉的 sideagent，会话续上后也能收到通知。
     """
-    from cca.session import roster  # noqa: PLC0415
+    from cca.dispatch import roster  # noqa: PLC0415
 
     for session in dict.fromkeys(str(one) for one in sessions if one):
         for name, entry in (roster.read(session).get("agents") or {}).items():
@@ -147,7 +141,7 @@ def settle_one(name: str, session: str) -> bool:
     进程还在、还没起来、已经结束的，不动，返回 False。起新进程前（同名续上）也先调它，
     免得面板之后把新进程误当成旧的死进程。
     """
-    from cca.session import sideagent as core  # noqa: PLC0415
+    from cca.dispatch import sideagent as core  # noqa: PLC0415
 
     state = core._read_state(name)  # noqa: SLF001
     pid = int(state.get("pid") or 0)
@@ -172,7 +166,7 @@ def owner_ending_path(name: str) -> Path:
 
     单独一个文件：不和 state.json 的读改写混在一起，免得被常驻进程频繁的状态写入盖掉。
     """
-    from cca.session import sideagent as core  # noqa: PLC0415
+    from cca.dispatch import sideagent as core  # noqa: PLC0415
 
     return core.agent_dir(name) / "owner_ending"
 
@@ -267,7 +261,7 @@ def finalize(name: str, job: str, *, session: str, status: str, notice: dict, no
     谁先到谁存；后到的什么都不做。返回存下的通知文件（不用通知、已经通知过时是 None）。
     settle：顺手把还在 running 的任务记成结束（没有别人会写它时用：被停、进程崩了、卡住、调用方断了）。
     """
-    from cca.session import sideagent as core  # noqa: PLC0415 - sideagent 反过来要用本模块
+    from cca.dispatch import sideagent as core  # noqa: PLC0415 - sideagent 反过来要用本模块
 
     real = bool(job)
     job = job or f"turn-{uuid.uuid4().hex[:8]}"

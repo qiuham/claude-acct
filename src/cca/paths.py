@@ -7,6 +7,8 @@ from pathlib import Path
 
 from cca.config import (
     ACCOUNT_PROXY_FILE,
+    ACP_MARKER,
+    ACP_USAGE_FILE,
     KEY_FILE,
     LAUNCHER_ARGV,
     PROFILE_MARKER,
@@ -69,6 +71,14 @@ def marker_file(name: str) -> Path:
     """API 号的清单文件（工具自有的真相来源）。订阅号没有这个文件。"""
     return profile_dir(name) / PROFILE_MARKER
 
+def acp_marker_file(name: str) -> Path:
+    """ACP 号的清单文件（启动命令、隔离用的 HOME）。别的号没有这个文件。"""
+    return profile_dir(name) / ACP_MARKER
+
+def acp_usage_file(name: str) -> Path:
+    """ACP 号额度的缓存（agy -p /usage 的结果）。"""
+    return profile_dir(name) / ACP_USAGE_FILE
+
 def key_file(name: str) -> Path:
     """API 号的密钥文件（0600，一行裸 key）。"""
     return profile_dir(name) / KEY_FILE
@@ -91,6 +101,14 @@ def prompt_rules_file() -> Path:
 
 def usage_cache_file() -> Path:
     return accounts_root() / "_usage-cache.json"
+
+def renew_cache_file() -> Path:
+    """续令牌没续上的号和时刻（每号一条 fetched_at）；不存令牌。"""
+    return accounts_root() / "_renew-cache.json"
+
+def renew_lock_file(name: str) -> Path:
+    """同一个号同时只有一个 cca 起 claude 续令牌。"""
+    return accounts_root() / f"_renew-{name}.lock"
 
 def subscription_cache_file() -> Path:
     return accounts_root() / "_subscription-cache.json"

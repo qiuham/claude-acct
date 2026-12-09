@@ -21,7 +21,7 @@ from sidehelp import use_temp_root, write_roster, write_state  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
-from cca.session import permission, roster, sideagent  # noqa: E402
+from cca.dispatch import permission, roster, sideagent  # noqa: E402
 
 SESSION = "6b6dd1ed-90aa-433f-b4ce-95584e83d015"
 NAME = "ds2#bg-6b6dd1ed"
@@ -158,16 +158,16 @@ class HookTest(unittest.TestCase):
 class CliAndSyncTest(HookTest):
     def test_install_needs_explicit_target(self):
         # 先载入 sideagent，sideagent_cli 才不会循环导入（和其他测试一样从 sideagent 拿）
-        from cca.session import sideagent  # noqa: PLC0415
+        from cca.dispatch import sideagent  # noqa: PLC0415
 
-        sideagent_cli = sideagent.sys.modules["cca.session.sideagent_cli"]
+        sideagent_cli = sideagent.sys.modules["cca.dispatch.sideagent_cli"]
 
         # 装钩子影响这个号上每个会话：不写 --profile/--all 就不装
         with self.assertRaises(SystemExit):
             sideagent_cli._hook_command(["install"])  # noqa: SLF001
 
     def test_sync_exposes_first_pending(self):
-        from cca.session import attach  # noqa: PLC0415
+        from cca.dispatch import attach  # noqa: PLC0415
 
         self._take_over()
         self.assertIsNone(attach._first_pending(NAME))  # noqa: SLF001

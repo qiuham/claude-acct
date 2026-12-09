@@ -126,7 +126,7 @@ class SubscriptionProfilesTest(unittest.TestCase):
 # ---------------------------------------------------------------- v2：决策、循环、意图、单例、展示
 
 HOUR = 3600
-LIMITS = {"five_hour": 95, "seven_day": 98}
+LIMITS = {"five_hour": 95, "seven_day": 98}  # 测试沿用显式阈值，与默认值无关
 
 
 def win(five: int = 10, seven: int = 10, *, five_in: float = 2 * HOUR, seven_in: float = 72 * HOUR) -> dict:
@@ -136,7 +136,8 @@ def win(five: int = 10, seven: int = 10, *, five_in: float = 2 * HOUR, seven_in:
 
 
 def row(name: str, five: int = 10, seven: int = 10, **kw) -> dict:
-    return {"profile": name, "kind": "oauth", "logged_in": True, "usage": {"windows": win(five, seven, **kw)}}
+    return {"profile": name, "kind": "oauth", "family": "Claude", "logged_in": True,
+            "usage": {"windows": win(five, seven, **kw)}}
 
 
 def obs(**kw) -> watchdog.Obs:
@@ -182,6 +183,18 @@ class DecideTest(unittest.TestCase):
                  "seven_day": {"percent": 10, "resets_at": time.time() + HOUR, "reset_passed": False}}
         self.assertEqual(self.action(turn="walled", windows=reset), watchdog.WAKE_NOW)
 
+    def test_logged_out_session_moves_now_even_if_quota_is_fine(self):
+        """号的登录失效（12-05 b003 上的 portfolio-base 停在 Please run /login）：当场搬，不交给 wake 等额度。"""
+        decision = watchdog.decide(obs(turn="logged_out", windows=win(five=0, seven=10), last_active=0))
+        self.assertEqual((decision.action, decision.logged_out), (watchdog.MOVE_NOW, True))
+        self.assertIn("登录失效", decision.reason)
+
+    def test_login_error_recognised_by_text_alone(self):
+        record = {"type": "assistant", "isApiErrorMessage": True,
+                  "message": {"content": [{"type": "text", "text": "OAuth token expired · Please run /login"}]}}
+        self.assertTrue(watchdog.needs_login(record))
+        self.assertFalse(watchdog.needs_login({**record, "isApiErrorMessage": False}))   # 正文里提到 /login 不算
+
     def test_walled_with_unknown_quota_still_moves(self):
         self.assertEqual(self.action(turn="walled", windows={}), watchdog.MOVE_NOW)
 
@@ -225,6 +238,10 @@ class DecideTest(unittest.TestCase):
 LIMIT = {"type": "assistant", "isApiErrorMessage": True,
          "message": {"content": [{"type": "text", "text": "You've hit your 5-hour limit"}]}}
 REPLY = {"type": "assistant", "message": {"content": [{"type": "text", "text": "好"}]}}
+LOGIN = {"type": "assistant", "isApiErrorMessage": True, "error": "authentication_failed",
+         "message": {"content": [{"type": "text", "text": "Login reached its time limit · Please run /login"}]}}
+OVERLOADED = {"type": "assistant", "isApiErrorMessage": True,
+              "message": {"content": [{"type": "text", "text": "API Error: 529 overloaded"}]}}
 NOTICE = {"type": "user", "message": {"content": "<task-notification>…</task-notification>"}}
 END = {"type": "system", "subtype": "turn_duration"}
 NOISE = ({"type": "system", "subtype": "away_summary"}, {"type": "queue-operation"},
@@ -244,7 +261,9 @@ class TurnStateTest(unittest.TestCase):
                  ([REPLY, END, NOTICE], "running"),  # 通知进来、新一轮开始
                  ([NOTICE, LIMIT], "walled"),
                  ([NOTICE, LIMIT, END], "walled"),   # 撞墙后跟一条 turn_duration 也是撞墙
-                 ([NOTICE, REPLY], "running")]
+                 ([NOTICE, REPLY], "running"),
+                 ([NOTICE, LOGIN], "logged_out"),    # 号的登录失效：停在这里
+                 ([NOTICE, OVERLOADED], "ended")]    # 别的 API 错误：这一轮也结束了（后面不一定有 turn_duration）
         for records, expected in cases:
             self.assertEqual(self.state(records), expected, records)
 
@@ -412,6 +431,13 @@ class SnapshotTest(AccountsCase):
         self.assertEqual({d.action for d in plans}, {watchdog.SKIP})
         self.assertTrue(all(d.notable and "全满" in d.reason for d in plans))
 
+    def test_logged_out_with_nowhere_to_go_asks_for_login_not_wake(self):
+        self.session("cccccccc-3", records=[NOTICE, LOGIN])
+        plans, _rows = self.snapshot([row("b005", 10), row("b004", 97)])
+        (decision,) = plans
+        self.assertEqual((decision.action, decision.notable), (watchdog.SKIP, True))
+        self.assertIn("cca login b005", decision.reason)
+
     def test_requested_target_is_preferred(self):
         self.session("cccccccc-3")
         (self.root / "b003").mkdir()
@@ -419,6 +445,16 @@ class SnapshotTest(AccountsCase):
                                  "moves": {"cccccccc-3": {"account": "b005", "target": "b003", "at": time.time()}}})
         plans, _rows = self.snapshot([row("b005", 96), row("b004", 10), row("b003", 20)])
         self.assertEqual((plans[0].action, plans[0].target), (watchdog.ARMED, "b003"))
+
+
+    def test_target_that_failed_before_is_not_picked_again(self):
+        """b004 最空，但这条会话搬进 b004 失败过：先试 b003，不能因为重新排序又把 b004 放回第一个。"""
+        self.session("cccccccc-3")
+        (self.root / "b003").mkdir()
+        watchdog._write_intents({"version": 1, "stays": {}, "moves": {},  # noqa: SLF001
+                                 "fails": {"cccccccc-3": {"account": "b005", "n": 1, "until": 0, "bad": ["b004"]}}})
+        plans, _rows = self.snapshot([row("b005", 96), row("b004", 10), row("b003", 20)])
+        self.assertEqual(plans[0].target, "b003")
 
 
 class DuplicateSessionTest(SnapshotTest):
@@ -778,7 +814,7 @@ class LoopTest(AccountsCase):
         loop.armed["sid-1"] = {"decision": self.decision(), "idle": 0, "settled": 0}
         executed = []
         turns = iter(["ended", "ended"])
-        with mock.patch("cca.session.attach.registry_entry", return_value={"status": "shell"}), \
+        with mock.patch("cca.session.native.registry_entry", return_value={"status": "shell"}), \
              mock.patch.object(watchdog, "turn_state", side_effect=lambda *_: next(turns)), \
              mock.patch.object(watchdog, "execute", side_effect=lambda d, **_k: executed.append(d.action) or True):
             loop.poll_armed()
@@ -786,7 +822,7 @@ class LoopTest(AccountsCase):
             loop.poll_armed()
         self.assertEqual(executed, [watchdog.ARMED])
         loop.armed["sid-1"] = {"decision": self.decision(), "idle": 0, "settled": 0}
-        with mock.patch("cca.session.attach.registry_entry", return_value={"status": "busy"}), \
+        with mock.patch("cca.session.native.registry_entry", return_value={"status": "busy"}), \
              mock.patch.object(watchdog, "turn_state", return_value="walled"), \
              mock.patch.object(watchdog, "execute", side_effect=lambda d, **_k: executed.append(d.action) or True):
             loop.poll_armed()
@@ -795,7 +831,7 @@ class LoopTest(AccountsCase):
     def test_poll_armed_drops_a_session_that_vanished(self):
         loop = watchdog.Loop()
         loop.armed["sid-1"] = {"decision": self.decision(), "idle": 1, "settled": 0}
-        with mock.patch("cca.session.attach.registry_entry", return_value={}):
+        with mock.patch("cca.session.native.registry_entry", return_value={}):
             loop.poll_armed()
         self.assertEqual(loop.armed, {})
 
@@ -803,10 +839,12 @@ class LoopTest(AccountsCase):
 class ExecuteTest(AccountsCase):
     SID = "abcdef12-0000"
 
-    def go(self, action=watchdog.ARMED, *, rows=None, turn="ended", live=True, problems=None, code=0, intents=None, outcome=None):  # noqa: PLR0913 - 夹具造数据的开关
+    def go(self, action=watchdog.ARMED, *, rows=None, turn="ended", live=True, problems=None, code=0, intents=None, outcome=None,  # noqa: PLR0913 - 夹具造数据的开关
+           logged_out=False):
         from cca.account import lifecycle  # noqa: PLC0415
 
-        decision = watchdog.Decision(action, self.SID, "b005", "dagset", "5h 96%", target="b004", cwd="/w")
+        decision = watchdog.Decision(action, self.SID, "b005", "dagset", "5h 96%", target="b004", cwd="/w",
+                                     logged_out=logged_out)
         rows = rows or [row("b005", 96), row("b004", 10), row("b003", 20)]
         problems = problems or {}
         moved, notices, armed, forgotten = [], [], [], []
@@ -885,6 +923,12 @@ class ExecuteTest(AccountsCase):
         result, moved, _, armed, _ = self.go(watchdog.MOVE_NOW, rows=[row("b005", 30, 30), row("b004", 10)])
         self.assertEqual((result, moved), (False, []))
         self.assertEqual(armed[0][0], ("b005", self.SID))
+
+    def test_logged_out_source_moves_even_though_quota_looks_recovered(self):
+        """源号登录失效：额度看着恢复了也照样搬（叫醒回没登录的号没用），不排叫醒。"""
+        result, moved, _, armed, _ = self.go(watchdog.MOVE_NOW, rows=[row("b005", 30, 30), row("b004", 10)],
+                                             turn="logged_out", logged_out=True)
+        self.assertEqual((result, moved[0][0][:2], armed), (True, ("b005", "b004"), []))
 
 
 class SingletonTest(AccountsCase):
@@ -1000,7 +1044,7 @@ class StatusTest(AccountsCase):
                 ("3da86403-y", {"account": "b001", "name": "name", "wake_time": "10-12 08:00",
                                 "only_if_limited": True})]):
             text = self.render(plans, rows, process="watchdog: 没在跑")
-        for needle in ("watchdog: 没在跑", "额度（阈值 5h 95 / 7d 98）", "b005  5h 96%  7d 61%  → 到提醒点",
+        for needle in ("watchdog: 没在跑", "额度（阈值 5h 95 / 7d 100）", "b005  5h 96%  7d 61%  → 到提醒点",
                        "b004  5h 23%  7d 40%  余量充足", "下一步",
                        "dagset (3da86403)  b005 → b004   这一轮结束后搬；原因：5h 96%；目标：余量充足",
                        "x (aaaa1111)  b005 → b003   立即搬；原因：撞墙", "不搬", "--stay 至 14:30",

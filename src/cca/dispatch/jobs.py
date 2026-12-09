@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import time
 
-from cca.session import roster, sideagent
+from cca.dispatch import roster, sideagent
 
 
 def fill_record(info: dict, record: dict) -> None:

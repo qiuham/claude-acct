@@ -36,4 +36,4 @@ max-complexity = 12
 # 不当包导入；给它加 `tests/__init__.py` 反而会让 discover 按包名去找模块。
 "tests/*" = ["ARG", "B011", "INP001", "SIM117", "S101", "S603", "S607"]
 # sideagent_*.py 是从 sideagent.py 拆出来的同一个模块的几部分，互相用对方的内部函数（core._x）
-"src/cca/session/sideagent_*.py" = ["SLF001"]
+"src/cca/dispatch/sideagent_*.py" = ["SLF001"]

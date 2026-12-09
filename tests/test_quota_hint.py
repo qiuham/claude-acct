@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
@@ -18,18 +19,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
 from cca.account import lifecycle
+from cca.paths import accounts_root
 from cca.session import quota_hint
 
 HOUR = 3600
 
 
 def row(name: str, five: int, seven: int, *, seven_in: float = 72, kind: str = "oauth",  # noqa: PLR0913
-        logged_in: bool = True) -> dict:
+        logged_in: bool = True, family: str = "Claude") -> dict:
     now = time.time()
     windows = {} if kind == "api" else {
         "five_hour": {"percent": five, "resets_at": now + 2 * HOUR, "reset_passed": False},
         "seven_day": {"percent": seven, "resets_at": now + seven_in * HOUR, "reset_passed": False}}
-    return {"profile": name, "kind": kind, "logged_in": logged_in, "usage": {"windows": windows}}
+    return {"profile": name, "kind": kind, "family": family, "logged_in": logged_in, "usage": {"windows": windows}}
 
 
 def everyone_shares(_name: str) -> bool:
@@ -37,6 +39,22 @@ def everyone_shares(_name: str) -> bool:
 
 
 class AdviseTest(unittest.TestCase):
+    """换号逻辑：周阈值显式定成 98（默认已改成 100，用满再换），下面的用例按 98 写。"""
+
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"CCA_QUOTA_HINT_WEEKLY_PERCENT": "98"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_default_weekly_threshold_is_full(self):
+        """默认周额度用满（100%）才换：周的余量大，换走后这一周作废。"""
+        with mock.patch.dict(os.environ, {"CCA_QUOTA_HINT_WEEKLY_PERCENT": ""}):
+            self.assertEqual(quota_hint.thresholds(), {"five_hour": 95, "seven_day": 100})
+            self.assertFalse(quota_hint.advise("b004", "s", rows=[row("b004", 10, 99), row("b001", 0, 0)],
+                                               shares=everyone_shares, kind="bg")["warn"])
+            self.assertTrue(quota_hint.advise("b004", "s", rows=[row("b004", 10, 100), row("b001", 0, 0)],
+                                              shares=everyone_shares, kind="bg")["warn"])
+
     def advise(self, rows, *, account="b004", kind="bg", env=None):
         with mock.patch.dict(os.environ, env or {}, clear=False):
             return quota_hint.advise(account, "s-full-id", rows=rows, shares=everyone_shares, kind=kind)
@@ -46,6 +64,29 @@ class AdviseTest(unittest.TestCase):
 
     def test_api_account_is_never_warned(self):
         self.assertFalse(self.advise([row("ds", 0, 0, kind="api")], account="ds")["warn"])
+
+    def test_account_with_reset_cards_goes_first(self):
+        """有重置卡的号先用（卡到期作废、要撞到额度才能用），卡越早到期越先；过期的卡不算；再按周额度早重置。"""
+        def cards(r: dict, days: float) -> dict:
+            expires = datetime.fromtimestamp(time.time() + days * 86400, tz=UTC).isoformat()
+            return {**r, "reset_cards": {"status": "cards", "count": 2, "first_expires_at": expires}}
+
+        rows = [row("b004", 97, 20),
+                row("b002", 5, 10, seven_in=5),                       # 周额度最早重置，但没卡
+                cards(row("b001", 10, 30, seven_in=100), days=20),
+                cards(row("b003", 10, 30, seven_in=120), days=7),     # 卡最早到期
+                cards(row("b005", 10, 30, seven_in=6), days=-1)]      # 卡已过期：当没卡
+        ranked = quota_hint.ranked_targets(rows, "b004", limits=quota_hint.thresholds(),
+                                           shares=everyone_shares, now=time.time())
+        self.assertEqual([r["profile"] for r in ranked], ["b003", "b001", "b002", "b005"])
+        self.assertIn("有重置卡", quota_hint.target_why(ranked[0], quota_hint.thresholds(), time.time()))
+        self.assertIn("周额度较早重置", quota_hint.target_why(rows[4], quota_hint.thresholds(), time.time()))
+
+        # 余量优先于卡：快满的有卡号排在余量充足的没卡号后面
+        tight = cards(row("b006", 90, 30, seven_in=100), days=7)
+        ranked = quota_hint.ranked_targets([row("b004", 97, 20), tight, row("b007", 5, 10, seven_in=100)], "b004",
+                                           limits=quota_hint.thresholds(), shares=everyone_shares, now=time.time())
+        self.assertEqual([r["profile"] for r in ranked], ["b007", "b006"])
 
     def test_warns_and_picks_earliest_weekly_reset_with_room(self):
         rows = [row("b004", 97, 20),
@@ -65,6 +106,42 @@ class AdviseTest(unittest.TestCase):
         self.assertIn("`cca handoff --stay`", result["text"])
         self.assertTrue(result["key"].startswith("b004:five_hour:"))
 
+    def test_move_targets_are_same_kind_and_family(self):
+        """换号只换到同一种号、同一模型家族：订阅号换订阅号，DeepSeek 换 DeepSeek；隔离号、停用的、
+        没配 key 的都不行（11-20 b007#9f7501 撞墙后追问两次都在 b007 上接着开、都失败）。"""
+        rows = [row("b007", 97, 20), row("b006", 0, 0), row("b005", 10, 10),
+                row("ds", 0, 0, kind="api", family="DeepSeek"), row("ds2", 0, 0, kind="api", family="DeepSeek"),
+                row("ds3", 0, 0, kind="api", family="DeepSeek"), row("gpt", 0, 0, kind="api", family="GPT"),
+                row("agy", 0, 0, kind="acp", family="Gemini")]
+        limits, now = quota_hint.thresholds(), time.time()
+
+        def ranked(account: str) -> list:
+            with mock.patch("cca.account.off.read", return_value={"ds3": "手动停用"}), \
+                    mock.patch.object(quota_hint, "has_api_key", side_effect=lambda n: n != "ds"):
+                return [r["profile"] for r in quota_hint.ranked_targets(
+                    rows, account, limits=limits, shares=lambda n: n != "b006", now=now, loads={})]
+
+        self.assertEqual(ranked("b007"), ["b005"])          # b006 隔离号；api、ACP 号不同类
+        self.assertEqual(ranked("ds"), ["ds2"])             # ds3 停用；gpt 家族不同；订阅号不同类
+        self.assertEqual(ranked("gpt"), [])                 # 没有别的 GPT 号：不换
+        self.assertEqual(ranked("b006"), [])                # 源号是隔离号：对话带不走
+
+    def test_accounts_of_unknown_family_are_never_swapped(self):
+        """两个认不出模型的 api 号都显示成“其他”，但不一定是同一家：不自动互换。"""
+        from cca.report import UNKNOWN_FAMILY  # noqa: PLC0415
+
+        rows = [row("gw1", 0, 0, kind="api", family=UNKNOWN_FAMILY), row("gw2", 0, 0, kind="api", family=UNKNOWN_FAMILY)]
+        with mock.patch.object(quota_hint, "has_api_key", return_value=True):
+            self.assertEqual(quota_hint.ranked_targets(rows, "gw1", limits=quota_hint.thresholds(),
+                                                       shares=everyone_shares, now=time.time(), loads={}), [])
+
+    def test_family_looks_at_the_model_before_the_provider(self):
+        from cca.report import UNKNOWN_FAMILY, model_family  # noqa: PLC0415
+
+        self.assertEqual(model_family("api", "gpt-6-astra", "deepseek"), "GPT")
+        self.assertEqual(model_family("api", "", "deepseek"), "DeepSeek")
+        self.assertEqual(model_family("api", "mystery-1", "generic"), UNKNOWN_FAMILY)
+
     def test_weekly_window_also_counts(self):
         result = self.advise([row("b004", 10, 98), row("b001", 0, 0)])
         self.assertIn("7 天额度已用 98%", result["text"])
@@ -83,17 +160,50 @@ class AdviseTest(unittest.TestCase):
         self.assertIn(result["target"], {"005", "b004"})
         self.assertIn("余量充足", result["text"])
 
-    def test_sessions_of_one_account_spread_over_roomy_targets(self):
-        """同一个号上的一批会话一起换号：分散到排前面的几个余量充足的号，同一条会话答案固定。"""
+    def test_batch_is_packed_by_load_not_piled_on_one_account(self):
+        """一批会话依次换号：周额度先重置的号先接，接到每条分不到 MIN_SHARE 个点就轮到下一个（不再 9 条挤一个号）。"""
         rows = [row("b005", 46, 98), row("005", 9, 34, seven_in=80), row("b004", 6, 38, seven_in=120),
-                row("006", 0, 28, seven_in=121), row("b001", 0, 12, seven_in=160), row("b003", 16, 89, seven_in=60)]
-        picks = {}
-        for index in range(40):
-            sid = f"session-{index}"
-            picks[sid] = quota_hint.advise("b005", sid, rows=rows, shares=everyone_shares, kind="bg")["target"]
-        self.assertEqual(set(picks.values()), {"005", "b004", "006"})   # 前三个余量充足的，不含 b003 和更晚的 b001
-        again = quota_hint.advise("b005", "session-7", rows=rows, shares=everyone_shares, kind="bg")["target"]
-        self.assertEqual(again, picks["session-7"])
+                row("006", 0, 28, seven_in=121), row("b001", 0, 12, seven_in=160)]
+        loads = {"005": 0, "b004": 0, "006": 0, "b001": 0}
+        picks = []
+        for _ in range(8):
+            target = quota_hint.pick_target(rows, "b005", limits=quota_hint.thresholds(), shares=everyone_shares,
+                                            now=time.time(), loads=loads)["profile"]
+            picks.append(target)
+            loads[target] += 1
+        self.assertEqual(picks[:4], ["005"] * 4)                            # 周额度最早重置的 005 先接满
+        self.assertEqual(picks[4:], ["b004"] * 4)                           # 再轮到下一个
+        self.assertLessEqual(max(picks.count(name) for name in set(picks)), 4)
+
+    def test_busy_account_loses_to_a_quieter_one(self):
+        """周额度更早重置，但已经有 4 条会话在干活：让给空闲的号。"""
+        rows = [row("b005", 46, 98), row("005", 9, 34, seven_in=80), row("b004", 6, 38, seven_in=120)]
+        target = quota_hint.pick_target(rows, "b005", limits=quota_hint.thresholds(), shares=everyone_shares,
+                                        now=time.time(), loads={"005": 4, "b004": 0})
+        self.assertEqual(target["profile"], "b004")
+
+    def test_earlier_weekly_reset_wins_while_it_has_room(self):
+        """5 小时已用 30% 但周额度明天就重置：只要装得下，先用它（周额度到点作废）。"""
+        rows = [row("b005", 46, 98), row("005", 30, 34, seven_in=20), row("b004", 0, 38, seven_in=120)]
+        target = quota_hint.pick_target(rows, "b005", limits=quota_hint.thresholds(), shares=everyone_shares,
+                                        now=time.time(), loads={"005": 1, "b004": 0})
+        self.assertEqual(target["profile"], "005")        # 65 ÷ 2 = 32.5 ≥ 20：装得下
+
+    def test_same_band_still_prefers_earlier_weekly_reset(self):
+        rows = [row("b005", 46, 98), row("005", 9, 34, seven_in=80), row("b004", 6, 38, seven_in=120)]
+        target = quota_hint.pick_target(rows, "b005", limits=quota_hint.thresholds(), shares=everyone_shares,
+                                        now=time.time(), loads={"005": 0, "b004": 0})
+        self.assertEqual(target["profile"], "005")
+
+    def test_five_hour_resetting_soon_counts_as_full_room(self):
+        now = time.time()
+        soon = row("b002", 80, 30)
+        soon["usage"]["windows"]["five_hour"]["resets_at"] = now + 600
+        self.assertEqual(quota_hint.headroom(soon, quota_hint.thresholds(), now), 95.0)
+        self.assertEqual(quota_hint.headroom(row("b003", 80, 30), quota_hint.thresholds(), now), 15.0)
+        later = row("b004", 79, 30)
+        later["usage"]["windows"]["five_hour"]["resets_at"] = now + 50 * 60     # 50 分钟后才重置：按实际余量
+        self.assertEqual(quota_hint.headroom(later, quota_hint.thresholds(), now), 16.0)
 
     def test_person_in_terminal_sees_the_first_choice(self):
         rows = [row("b005", 46, 98), row("005", 9, 34, seven_in=80), row("b004", 6, 38, seven_in=120)]
@@ -219,6 +329,16 @@ class PollingTest(unittest.TestCase):
         self.assertEqual(self.rows(85, age=60)[0], [])
         self.assertEqual(self.rows(85, age=150)[0], [(["b004"], ["b004"], True)])
 
+    def test_other_accounts_use_the_cache_when_newer(self):
+        """别的号的快照十几天没更新（重置早过了、算成 0%）：缓存里有新的就用缓存那份，挑目标号才不会挑到撞墙的号。"""
+        cache = {"b001": {"fetched_at": time.time() - 60,
+                          "windows": {"five_hour": {"percent": 3, "resets_at": time.time() + HOUR},
+                                      "seven_day": {"percent": 100, "resets_at": time.time() + 3 * HOUR}}}}
+        _, out = self.rows(50, age=200, cache=cache)
+        other = next(r for r in out if r["profile"] == "b001")
+        self.assertEqual(other["usage"]["windows"]["seven_day"]["percent"], 100)
+        self.assertEqual(other["usage"]["source"], "cache")
+
     def test_someone_else_just_read_it_into_the_cache(self):
         """快照旧、但别的会话刚现取写了缓存：不再取，直接用缓存那份。"""
         cache = {"b004": {"fetched_at": time.time() - 30,
@@ -237,7 +357,7 @@ class EnsureWatchdogTest(unittest.TestCase):
     """cca quota-hint 被调用时顺手保证 watchdog 在跑：只在订阅号的后台会话里，终端里看不拉起。"""
 
     def call(self, args, *, kind="bg", profile_kind="oauth", session="sid-1"):
-        with mock.patch.object(quota_hint, "current_account", return_value="b004"), \
+        with mock.patch("cca.session.native.current_account", return_value="b004"), \
              mock.patch.object(quota_hint, "account_rows", return_value=[]), \
              mock.patch.object(quota_hint, "_session_kind", return_value=kind), \
              mock.patch.object(quota_hint, "advise", return_value={"warn": False}), \
@@ -276,7 +396,7 @@ class RequestSelfMoveTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "abcdef12-0000"}), \
              mock.patch.object(lifecycle, "require_profile"), \
              mock.patch("cca.session.push.shares_sessions", return_value=shares), \
-             mock.patch("cca.session.attach.registry_entry", return_value=entry), \
+             mock.patch("cca.session.native.registry_entry", return_value=entry), \
              mock.patch.object(lifecycle.subprocess, "Popen") as popen, \
              mock.patch("cca.session.watchdog.request_move") as request, \
              mock.patch.object(lifecycle, "say"):
@@ -325,8 +445,8 @@ class RequestStayTest(unittest.TestCase):
     def stay(self, args, entry=None, windows=None):
         entry = {"kind": "bg"} if entry is None else entry
         said = []
-        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "abcdef12-0000", "CLAUDE_CONFIG_DIR": "/x/b004"}), \
-             mock.patch("cca.session.attach.registry_entry", return_value=entry), \
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "abcdef12-0000", "CLAUDE_CONFIG_DIR": str(accounts_root() / "b004")}), \
+             mock.patch("cca.session.native.registry_entry", return_value=entry), \
              mock.patch("cca.session.watchdog.request_stay",
                         return_value={"five_hour": 1.0} if windows is None else windows) as request, \
              mock.patch.object(lifecycle, "say", said.append):
@@ -468,9 +588,9 @@ class CurrentWithoutTargetTest(unittest.TestCase):
 
     def run_handoff(self, args, *, kind="bg"):
         entry = {"kind": kind, "sessionId": "sid-full"}
-        env = {"CLAUDE_CONFIG_DIR": "/x/b005"}
+        env = {"CLAUDE_CONFIG_DIR": str(accounts_root() / "b005")}
         with mock.patch.dict(os.environ, env), \
-             mock.patch("cca.session.attach.registry_entry", return_value=entry), \
+             mock.patch("cca.session.native.registry_entry", return_value=entry), \
              mock.patch("cca.session.watchdog.request_move") as move, \
              mock.patch.object(lifecycle, "require_profile"), \
              mock.patch("cca.session.push.shares_sessions", return_value=True), \

@@ -1,0 +1,57 @@
+"""把一个号暂时停用：`cca set off <号> [原因]` / `cca set on <号>`。
+
+停用的号仍然在，配置、对话都不动，只是 cca 不再往它上面派活：sideagent_accounts 报 usable: false、
+派新活直接拒、追问时原号停用就换号接着开、watchdog 换号和 cca fork 不选它。人自己 `cca <号>` 照样能起
+（方便排查），只打一行提示。记在 ~/.cca/off.json。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+
+from cca.paths import state_dir
+
+
+def _path():
+    return state_dir() / "off.json"
+
+
+def read() -> dict:
+    try:
+        data = json.loads(_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def why(name: str) -> str:
+    """停用了返回原因（没写原因也返回「已停用」），没停用返回空串。"""
+    entry = read().get(name)
+    if not isinstance(entry, dict):
+        return ""
+    return str(entry.get("why") or "已停用")
+
+
+def _write(data: dict) -> None:
+    path = _path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def turn_off(name: str, reason: str) -> None:
+    data = read()
+    data[name] = {"why": reason or "已停用", "at": int(time.time())}
+    _write(data)
+
+
+def turn_on(name: str) -> bool:
+    data = read()
+    if name not in data:
+        return False
+    del data[name]
+    _write(data)
+    return True

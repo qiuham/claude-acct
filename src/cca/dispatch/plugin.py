@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import subprocess
 
+from cca import accounts_api
 from cca.config import (
     LEGACY_MARKETPLACES,
     LEGACY_PLUGINS,
@@ -20,7 +21,7 @@ from cca.config import (
     PLUGIN_NAME,
 )
 from cca.errors import die, say
-from cca.paths import profile_dir, repo_root
+from cca.paths import repo_root
 
 
 def _claude() -> str:
@@ -37,7 +38,7 @@ def _run(name: str, args: list, cwd: str | None = None) -> tuple[bool, str]:
     import os  # noqa: PLC0415
 
     env = dict(os.environ)
-    env["CLAUDE_CONFIG_DIR"] = str(profile_dir(name))
+    env["CLAUDE_CONFIG_DIR"] = str(accounts_api.config_dir(name))
     result = subprocess.run(  # noqa: S603 - 参数由本模块拼好
         [_claude(), *args], env=env, capture_output=True, text=True, check=False, cwd=cwd,
         stdin=subprocess.DEVNULL,
@@ -56,7 +57,7 @@ def _drop_legacy_settings(name: str) -> bool:
     """
     import json  # noqa: PLC0415
 
-    path = profile_dir(name) / "settings.json"
+    path = accounts_api.settings_path(name)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -96,13 +97,8 @@ def _drop_legacy(name: str) -> None:
 
 def _installed_scopes(name: str, package: str) -> list[tuple[str, str | None]]:
     """这个号把插件装在了哪些范围：[(范围, 项目目录或 None)]；读不到就只更新 user。"""
-    import json  # noqa: PLC0415
-
-    path = profile_dir(name) / "plugins" / "installed_plugins.json"
-    try:
-        entries = json.loads(path.read_text(encoding="utf-8")).get("plugins", {}).get(package, [])
-    except (OSError, ValueError, AttributeError):
-        entries = []
+    entries = accounts_api.installed_plugins(name).get(package)
+    entries = entries if isinstance(entries, list) else []
     scopes = [(str(item.get("scope") or "user"), item.get("projectPath")) for item in entries
               if isinstance(item, dict)]
     return scopes or [("user", None)]
@@ -132,29 +128,18 @@ def install(name: str) -> bool:
 
 def profiles(args: list) -> list[str]:
     """要装哪些号：--all、--profile=<号>，默认当前号。"""
-    import os  # noqa: PLC0415
-
     if "--all" in args:
         # 和 cca ls 同一套列号方式：不把 .cache、wait 这类不是号的目录算进来
-        from cca.account.model import discover_profiles  # noqa: PLC0415
-
-        return discover_profiles()
+        return accounts_api.profiles()
     for index, item in enumerate(args):
         if item.startswith("--profile="):
             return [item.split("=", 1)[1]]
         if item == "--profile" and index + 1 < len(args):
             return [args[index + 1]]
-    folder = os.environ.get("CLAUDE_CONFIG_DIR") or ""
-    name = profile_dir_name(folder)
+    name = accounts_api.current_account()
     if not name:
         die("不知道是哪个号：用 --profile <号>，或在某个号的会话里运行")
     return [name]
-
-
-def profile_dir_name(folder: str) -> str:
-    from pathlib import Path  # noqa: PLC0415
-
-    return Path(folder).name if folder else ""
 
 
 def cmd_plugin(args: list) -> int:
@@ -169,7 +154,7 @@ def cmd_plugin(args: list) -> int:
         import json  # noqa: PLC0415
 
         for name in profiles(args[1:] or ["--all"]):
-            config = profile_dir(name) / "settings.json"
+            config = accounts_api.settings_path(name)
             try:
                 data = json.loads(config.read_text(encoding="utf-8"))
             except (OSError, ValueError):

@@ -17,7 +17,7 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录
 
-from cca.session import inbox, sideagent  # noqa: E402
+from cca.dispatch import inbox, sideagent  # noqa: E402
 
 
 class InboxCase(unittest.TestCase):

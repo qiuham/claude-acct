@@ -18,8 +18,9 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
-from cca import mcp_sideagent  # noqa: E402
-from cca.session import attach, inbox, roster, sideagent  # noqa: E402
+from cca.dispatch import attach, inbox, roster, sideagent  # noqa: E402
+from cca.dispatch import mcp_server as mcp_sideagent  # noqa: E402
+from cca.session import native  # noqa: E402
 
 sys.path.insert(0, str(REPO / "tests"))
 from sidehelp import write_roster  # noqa: E402
@@ -68,7 +69,7 @@ class SyncTest(unittest.TestCase):
         self.transcript = root / "t.jsonl"
         self.lines = (FIXTURES / "bg-transcript.jsonl").read_text(encoding="utf-8").splitlines()
         self.patches = [mock.patch.object(sideagent, "SIDEAGENT_DIR", self.side),
-                        mock.patch.object(attach, "profile_dir", return_value=self.account_dir)]
+                        mock.patch.object(native, "profile_dir", return_value=self.account_dir)]
         for patch in self.patches:
             patch.start()
         self.name = "003#bg-36709e4a"
@@ -132,10 +133,10 @@ class SyncTest(unittest.TestCase):
                  "messagingSocketPath": "/nonexistent.sock"}
         (other / "sessions" / f"{os.getpid()}.json").write_text(json.dumps(entry), encoding="utf-8")
         dirs = {"003": self.account_dir, "b005": other}
-        with mock.patch.object(attach, "profile_dir", side_effect=lambda name: dirs[name]), \
-             mock.patch.object(attach, "discover_profiles", return_value=["003", "b005"]):
+        with mock.patch.object(native, "profile_dir", side_effect=lambda name: dirs[name]), \
+             mock.patch.object(native, "discover_profiles", return_value=["003", "b005"]):
             state = attach.sync_one(self.name)
-            self.assertEqual(attach.registry_entry("003", "s-1")["account"], "b005")
+            self.assertEqual(native.registry_entry("003", "s-1")["account"], "b005")
         self.assertEqual((state["account"], state["label"], state["status"]), ("b005", "ham-fa", "idle"))
         self.assertEqual(state["pid"], os.getpid())
 
@@ -214,7 +215,7 @@ class SummaryTest(SyncTest):
             calls.append((model, env.get("CLAUDE_CONFIG_DIR")))
             return {"ok": True, "text": "Running the bash command"}
 
-        with mock.patch("cca.session.attach.summary.configured_model", return_value="haiku"):
+        with mock.patch("cca.dispatch.attach.summary.configured_model", return_value="haiku"):
             self.assertEqual(attach.summarize_once(self.name, runner), "ok")
         state = sideagent._read_state(self.name)  # noqa: SLF001
         self.assertEqual(state["summary"], "Running the bash command")
@@ -230,7 +231,7 @@ class SummaryTest(SyncTest):
         self.transcript.write_text("\n".join(self.lines) + "\n", encoding="utf-8")
         self._registry("busy")
         attach.sync_one(self.name)
-        with mock.patch("cca.session.attach.summary.configured_model", return_value=""):
+        with mock.patch("cca.dispatch.attach.summary.configured_model", return_value=""):
             self.assertEqual(attach.summarize_once(self.name, lambda *a: {}), "skip off")
 
 
@@ -251,7 +252,7 @@ class TellTest(unittest.TestCase):
             thread = threading.Thread(target=accept)
             thread.start()
             with mock.patch.object(sideagent, "_read_state", return_value={"account": "003", "session_id": "s"}), \
-                 mock.patch.object(attach, "registry_entry", return_value={"messagingSocketPath": path}):
+                 mock.patch.object(native, "registry_entry", return_value={"messagingSocketPath": path}):
                 error = attach.tell("003#bg-x", "run: echo A > b", {"messagingSocketPath": "/me.sock",
                                                                     "name": "ham-76"})
             thread.join(5)
@@ -265,7 +266,7 @@ class TellTest(unittest.TestCase):
 
     def test_not_running_says_so(self):
         with mock.patch.object(sideagent, "_read_state", return_value={"account": "003", "session_id": "s"}), \
-             mock.patch.object(attach, "registry_entry", return_value={}):
+             mock.patch.object(native, "registry_entry", return_value={}):
             self.assertIn("没在跑", attach.tell("003#bg-x", "hi", {}))
 
 
@@ -278,10 +279,10 @@ ROWS = (
 class FindTest(unittest.TestCase):
 
     def test_exact_name_and_prefix(self):
-        self.assertEqual([row["account"] for row in attach.find("train", list(ROWS))], ["006"])
-        self.assertEqual([row["id"] for row in attach.find("36709", list(ROWS))], ["36709e4a"])
-        self.assertEqual(len(attach.find("367", list(ROWS))), 2)
-        self.assertEqual(attach.find("", list(ROWS)), [])
+        self.assertEqual([row["account"] for row in native.find("train", list(ROWS))], ["006"])
+        self.assertEqual([row["id"] for row in native.find("36709", list(ROWS))], ["36709e4a"])
+        self.assertEqual(len(native.find("367", list(ROWS))), 2)
+        self.assertEqual(native.find("", list(ROWS)), [])
 
     def test_mcp_lists_takeover_tools(self):
         names = [tool["name"] for tool in mcp_sideagent.TOOLS]
@@ -313,8 +314,8 @@ class PickerTest(unittest.TestCase):
         ]
         side = root / "sideagents"
         side.mkdir()
-        self.patches = [mock.patch.object(attach, "PROJECTS_DIR", root / "projects"),
-                        mock.patch.object(attach, "candidates", return_value=rows),
+        self.patches = [mock.patch.object(native, "PROJECTS_DIR", root / "projects"),
+                        mock.patch.object(native, "candidates", return_value=rows),
                         mock.patch.object(sideagent, "SIDEAGENT_DIR", side)]
         for patch in self.patches:
             patch.start()
@@ -361,7 +362,7 @@ class CardTest(unittest.TestCase):
         folder = Path(self.tmp.name) / "projects" / "-w"
         folder.mkdir(parents=True)
         self.path = folder / "s1.jsonl"
-        patch = mock.patch.object(attach, "PROJECTS_DIR", Path(self.tmp.name) / "projects")
+        patch = mock.patch.object(native, "PROJECTS_DIR", Path(self.tmp.name) / "projects")
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -386,7 +387,7 @@ class CardTest(unittest.TestCase):
             self.ask("第三件"), self.say("三的答"),
             self.ask("第四件"),
         ])
-        self.assertEqual(attach.recent_rounds("s1", 3),
+        self.assertEqual(native.recent_rounds("s1", 3),
                          [("第二件", "二的答"), ("第三件", "三的答"), ("第四件", "")])
 
     def test_card_has_rounds_and_path_without_recap(self):
@@ -409,8 +410,8 @@ class AskTextTest(unittest.TestCase):
     def test_system_injected_user_text_is_not_an_ask(self):
         for text in ("<task-notification>x</task-notification>", "<cross-session-message>hi",
                      "This session is being continued from a previous conversation that ran out of context."):
-            self.assertEqual(attach._ask_text({"type": "user", "message": {"content": text}}), "")  # noqa: SLF001
-        self.assertEqual(attach._ask_text({"type": "user", "message": {"content": " 查一下 "}}), "查一下")  # noqa: SLF001
+            self.assertEqual(native._ask_text({"type": "user", "message": {"content": text}}), "")  # noqa: SLF001
+        self.assertEqual(native._ask_text({"type": "user", "message": {"content": " 查一下 "}}), "查一下")  # noqa: SLF001
 
 
 SID = "3339d1d0-d064-473e-a682-41b731967700"
@@ -427,7 +428,7 @@ class MessageTest(unittest.TestCase):
     SENDER = {"sessionId": "me-0000", "messagingSocketPath": "/me.sock",  # noqa: RUF012 - 只读夹具
               "name": "train", "account": "b004"}
 
-    def send(self, rows, *, live=None, usable=None, wake_error="", account=""):
+    def send(self, rows, *, live=None, usable=None, wake_error="", account="", spare=""):  # noqa: PLR0913
         live = dict(live or {})
         woke, sent = [], []
 
@@ -444,14 +445,15 @@ class MessageTest(unittest.TestCase):
             sent.append((entry.get("messagingSocketPath"), text, sender["name"]))
             return ""
 
-        with mock.patch.object(attach, "candidates", return_value=[dict(r) for r in rows]), \
-             mock.patch.object(attach, "registry_entry", side_effect=registry), \
-             mock.patch.object(attach, "_wake", side_effect=wake), \
-             mock.patch.object(attach, "deliver", side_effect=deliver), \
+        with mock.patch.object(native, "candidates", return_value=[dict(r) for r in rows]), \
+             mock.patch.object(native, "registry_entry", side_effect=registry), \
+             mock.patch.object(native, "wake", side_effect=wake), \
+             mock.patch.object(native, "deliver", side_effect=deliver), \
              mock.patch.object(attach, "_spawned_owner", return_value=""), \
-             mock.patch.object(attach, "WAKE_DELIVER_WAIT", 0):
-            result = attach.message("enhance-pure", "跑 300/500 判官", self.SENDER,
-                                      account=account, usable=usable)
+             mock.patch.object(native, "WAKE_DELIVER_WAIT", 0), \
+             mock.patch.object(attach.accounts, "unusable_reason", side_effect=usable or (lambda _name: "")), \
+             mock.patch.object(attach.accounts, "move_target", return_value=spare):
+            result = attach.message("enhance-pure", "跑 300/500 判官", self.SENDER, account=account)
         return result, woke, sent
 
     def test_running_session_gets_message_without_wake(self):
@@ -485,16 +487,17 @@ class MessageTest(unittest.TestCase):
         self.assertEqual(woke, [("b002", "background")])
         self.assertEqual(result["account"], "b002")
 
-    def test_falls_back_to_my_account_as_plain_session(self):
-        result, woke, _ = self.send([_row("001", "done", 9)],
+    def test_walled_account_moves_like_the_watchdog(self):
+        """挂的号都用不了：按换号规则（accounts_api.move_target）挑号，按普通会话唤醒；不再退回发话人的号。"""
+        result, woke, _ = self.send([_row("001", "done", 9)], spare="b005",
                                     usable=lambda name: "额度用满，等重置" if name == "001" else "")
-        self.assertEqual(woke, [("b004", "session")])
-        self.assertEqual(result["account"], "b004")
+        self.assertEqual(woke, [("b005", "session")])
+        self.assertEqual(result["account"], "b005")
 
     def test_nowhere_to_wake_explains_why(self):
         result, woke, sent = self.send([_row("001", "done", 9)], usable=lambda name: "额度用满，等重置")
         self.assertIn("001（额度用满，等重置）", result["error"])
-        self.assertIn("b004（额度用满，等重置）", result["error"])
+        self.assertIn("没有能换过去的号", result["error"])
         self.assertEqual((woke, sent), ([], []))
 
     def test_explicit_account_does_not_fall_back(self):
@@ -511,9 +514,9 @@ class MessageTest(unittest.TestCase):
 
     def test_refuses_myself_and_spawned_sideagents(self):
         mine = [{**_row("b004", "working", 1, running=True), "session_id": "me-0000"}]
-        with mock.patch.object(attach, "candidates", return_value=mine):
+        with mock.patch.object(native, "candidates", return_value=mine):
             self.assertEqual(attach.message("me-0000", "hi", self.SENDER)["error"], "这是你自己")
-        with mock.patch.object(attach, "candidates", return_value=[_row("ds", "done", 1)]), \
+        with mock.patch.object(native, "candidates", return_value=[_row("ds", "done", 1)]), \
              mock.patch.object(attach, "_spawned_owner", return_value="cca-skill"):
             self.assertIn("派出的 sideagent", attach.message("enhance-pure", "hi", self.SENDER)["error"])
 
@@ -535,10 +538,10 @@ class AttachPicksCurrentAccountTest(unittest.TestCase):
         """handoff 后旧号上是 stopped：不写 account 时接的是新号上那条，不去唤醒旧副本。"""
         rows = [_row("001", "stopped", 9), _row("b004", "done", 1)]
         woke = []
-        with mock.patch.object(attach, "candidates", return_value=rows), \
+        with mock.patch.object(native, "candidates", return_value=rows), \
              mock.patch.object(attach, "_spawned_owner", return_value=""), \
-             mock.patch.object(attach, "registry_entry", return_value={}), \
-             mock.patch.object(attach, "_wake", side_effect=lambda row: woke.append(row["account"]) or "停在这"):
+             mock.patch.object(native, "registry_entry", return_value={}), \
+             mock.patch.object(native, "wake", side_effect=lambda row: woke.append(row["account"]) or "停在这"):
             result = attach.attach("enhance-pure", {"session": "me", "account": "005"})
         self.assertEqual(woke, ["b004"])
         self.assertIn("b004/", result["error"])
@@ -555,19 +558,19 @@ class NarrowByNameTest(unittest.TestCase):
     def test_single_live_session_wins_over_stale_namesakes(self):
         hits = [self.row("e77b8edb-x", "002", running=False), self.row("bb183830-x", "b002", running=True),
                 self.row("bb183830-x", "004", running=False), self.row("e77b8edb-x", "004", running=False)]
-        rows, why = attach.narrow_by_name(hits)
+        rows, why = native.narrow_by_name(hits)
         self.assertEqual(why, "")
         self.assertEqual({r["session_id"] for r in rows}, {"bb183830-x"})
         self.assertEqual(len(rows), 2)        # 这段对话的全部登记都留着，后面按 _registration_rank 挑号
 
     def test_none_live_picks_most_recent_activity(self):
         hits = [self.row("old-1", "002", running=False), self.row("new-2", "004", running=False)]
-        with mock.patch.object(attach, "_last_activity", side_effect=lambda sid: {"old-1": 1.0, "new-2": 2.0}[sid]):
-            rows, why = attach.narrow_by_name(hits)
+        with mock.patch.object(native, "_last_activity", side_effect=lambda sid: {"old-1": 1.0, "new-2": 2.0}[sid]):
+            rows, why = native.narrow_by_name(hits)
         self.assertEqual((why, rows[0]["session_id"]), ("", "new-2"))
 
     def test_several_live_is_still_ambiguous(self):
-        rows, why = attach.narrow_by_name([self.row("a-1", "002", running=True), self.row("b-2", "004", running=True)])
+        rows, why = native.narrow_by_name([self.row("a-1", "002", running=True), self.row("b-2", "004", running=True)])
         self.assertEqual(rows, [])
         self.assertIn("都在跑", why)
 
@@ -604,7 +607,7 @@ class LabelNameTest(unittest.TestCase):
 
 class ShellStatusTest(unittest.TestCase):
     def test_shell_is_idle_not_ended(self):
-        from cca.session import backends  # noqa: PLC0415
+        from cca.dispatch import backends  # noqa: PLC0415
         state = {"status": "shell", "account": "b005", "session_id": "s", "label": "ham-fa"}
         with mock.patch.object(attach, "sync_one", return_value=state):
             self.assertEqual(backends.BACKENDS[roster.ATTACHED].status("005#bg-13ca09b7")["state"], "idle")
@@ -629,7 +632,7 @@ class ReuseAttachedTest(unittest.TestCase):
         self.assertEqual(attach._attached_name_for("other"), "")  # noqa: SLF001
 
     def test_detach_command_removes_from_roster(self):
-        from cca.session import sideagent_cli  # noqa: PLC0415
+        from cca.dispatch import sideagent_cli  # noqa: PLC0415
         with mock.patch.object(attach, "detach", return_value=0) as detach:
             self.assertEqual(sideagent_cli._detach_command(["005#bg-13ca09b7", "owner"]), 0)  # noqa: SLF001
         detach.assert_called_once_with("005#bg-13ca09b7", "owner")

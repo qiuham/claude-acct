@@ -35,17 +35,32 @@ def header(*, parent_name: str, parent_id: str, name: str, target: str, forked: 
 
 
 def pick_account(rows: list) -> str:
-    """不写 --to：订阅号里余量充足、周额度最早重置的那个（和 watchdog 换号同一套排序）。"""
+    """不写 --to：和 watchdog 换号同一套排序挑订阅号，再逐个过目标号预检（现取额度），过不了换下一个。
+
+    11-21 portfolio-comove 被分到了周额度已经用满的 b004：当时只看缓存里的旧额度（b004 还写着 51%），
+    一起来就撞墙，靠 watchdog 一分钟后搬走。
+    """
+    from cca.account.lifecycle import target_problem  # noqa: PLC0415
     from cca.session.push import shares_sessions  # noqa: PLC0415
     from cca.session.quota_hint import ranked_targets, thresholds  # noqa: PLC0415
 
-    ranked = ranked_targets(rows, "", limits=thresholds(), shares=shares_sessions, now=time.time())
-    return ranked[0]["profile"] if ranked else ""
+    for row in ranked_targets(rows, "", limits=thresholds(), shares=shares_sessions, now=time.time()):
+        problem = target_problem(row["profile"])
+        if not problem:
+            return str(row["profile"])
+        say(f"{row['profile']} 不行（{problem}），换下一个")
+    return ""
+
+
+def _target_problem(target: str) -> str:
+    from cca.account.lifecycle import target_problem  # noqa: PLC0415
+
+    return target_problem(target)
 
 
 def _name_taken(name: str) -> str:
     """同名的会话还在跑就不分：名字是别人找它的地址，撞了按名字发话会分不清。"""
-    from cca.session.attach import candidates  # noqa: PLC0415
+    from cca.session.native import candidates  # noqa: PLC0415
 
     live = [row for row in candidates() if row.get("name") == name and row.get("running")]
     return f"{live[0]['account']}/{live[0]['id']}" if live else ""
@@ -53,7 +68,7 @@ def _name_taken(name: str) -> str:
 
 def session_id_for(key: str) -> str:
     """--from 给的名字 / 编号前缀 → 完整编号；按名字找的规则和 sideagent_send {session} 一样。"""
-    from cca.session.attach import candidates, find, narrow_by_name  # noqa: PLC0415
+    from cca.session.native import candidates, find, narrow_by_name  # noqa: PLC0415
 
     hits, ambiguous = narrow_by_name(find(key, candidates()))
     if ambiguous:
@@ -106,7 +121,7 @@ def cmd_fork(args: list) -> int:
     from cca.account.model import discover_profiles, require_profile  # noqa: PLC0415
     from cca.api.client import api_launch_args  # noqa: PLC0415
     from cca.env import LaunchBlocked  # noqa: PLC0415
-    from cca.report import _fetch_list_rows  # noqa: PLC0415
+    from cca.report import _fetch_list_rows, _list_targets  # noqa: PLC0415
     from cca.session.push import _run_claude, shares_sessions  # noqa: PLC0415
 
     name, message, flags = parse_args(args)
@@ -122,8 +137,13 @@ def cmd_fork(args: list) -> int:
     target = str(flags.get("--to") or "")
     if target:
         require_profile(target, usage=FORK_USAGE)
+        problem = _target_problem(target)
+        if problem:
+            die(f"{target} 现在起不了会话（{problem}）；换个号，或者不写 --to 让 cca 按额度挑")
     else:
-        target = pick_account(_fetch_list_rows(discover_profiles(), [], refresh=False))
+        names = discover_profiles()
+        # 额度按 cca ls 的规则取（5 分钟内的缓存，过期就现取），不只看本地旧快照
+        target = pick_account(_fetch_list_rows(names, _list_targets(names, cached_only=False), refresh=False))
         if not target:
             die("现在没有两个窗口都还有余量的订阅号；用 --to 指定一个号（API 号也行）")
     if forked and not shares_sessions(target):

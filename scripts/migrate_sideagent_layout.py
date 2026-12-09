@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from cca.config import SIDEAGENT_KEEP_DAYS
-from cca.session import roster, sideagent
+from cca.dispatch import roster, sideagent
 
 # 等别的进程迁移完最多几秒
 MIGRATE_LOCK_SECONDS = 30

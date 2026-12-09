@@ -2,19 +2,24 @@
 
 **什么时候搬**（只对订阅号的后台会话；交互会话搬不了，由提醒请人处理）：
 
-- 号上某个窗口到了提醒点（`quota_hint.thresholds()`：5 小时 95%、7 天 98%），这个号上还在干活的会话，
+- 号上某个窗口到了提醒点（`quota_hint.thresholds()`：5 小时 95%、7 天 100%），这个号上还在干活的会话，
   在**这一轮结束时**搬走：登记表连续两次 idle，或对话记录末尾是 turn_duration（后台 shell 还在跑时登记表是
   shell，只看 idle 抓不到）连续两次。不等后台任务：换号时它们会被停掉，续上后会话会收到通知。
 - 已经撞墙的会话：不看阈值和下面的例外，立刻搬（源号额度已经恢复的除外，交给 wake 叫醒）。
+- 号的登录失效、会话停在「Please run /login」：同样立刻搬，不等额度（恢复了也还是没登录）。
 - 例外，不搬：卡住的窗口不到 15 分钟就重置 · 会话闲了 30 分钟以上（不耗额度）· 会话里运行过
   `cca handoff --stay`（同一个重置时刻内有效）。
-- 搬去哪：`quota_hint.pick_target`（带会话编号，一批会话分散开）。全都满、没有可去的号：撞墙的会话
+- 搬去哪：`quota_hint.ranked_targets` 的第一个（按负载装箱，一批会话分散开；搬进去失败过的号跳过）。全都满、没有可去的号：撞墙的会话
   排进 wake（`wake.json`），等最早的重置后叫醒。
 
 **怎么跑**：`ensure_running()` 由 `cca quota-hint`（面板插件定时调）、`cca <号>` 启动订阅号会话、
 `cca wake` 排期、`cca handoff --current/--stay` 顺手调；全机靠 `watchdog.lock` 的 flock 保证只有一个，
 崩了内核自动放锁，下次调用再拉起；订阅号上没有活着的后台会话、也没有待叫醒的条目和意图，连续 10 轮
 （且启动满 5 分钟）后自己退出。
+
+**内存守护**（`memguard`）：常驻进程里另开一个线程，每 2 秒看一眼容器内存，快满时提醒、再杀掉占得最多
+的那组进程——容器开着 memory.oom.group，一次 OOM 会把所有会话一起重启。看门狗退出时它也跟着停
+（内存快满时看门狗不退）。
 
 **意图**写在 `watchdog.json`：`moves`（`--current`：会话要求这一轮结束就搬）、`stays`（`--stay`）。
 续跑一律走 `lifecycle.move_session` → `run_handoff` → `_move_one`，用 `/rename` 保名，绝不给 `--resume` 加 `--name`。
@@ -45,7 +50,8 @@ from cca.account.store import profile_kind
 from cca.api.usage import live_usage, usage_snapshot
 from cca.errors import die, say
 from cca.paths import accounts_root, profile_dir
-from cca.session.attach import process_config_dir
+from cca.session import memguard
+from cca.session.native import process_config_dir
 from cca.session.push import session_name, session_transcript, shares_sessions
 
 FULL = 100                       # 窗口用量到这个数就算用满
@@ -176,6 +182,18 @@ def notify_move(source: str, target: str, title: str) -> None:
     })
 
 
+def memory_report(text: str, entry: dict) -> None:
+    """内存守护的提醒 / 杀进程：写日志、面板横幅；找得到主人会话就直接发给它。"""
+    from cca.session.native import deliver  # noqa: PLC0415
+
+    log(text)
+    _append_jsonl(sideagent_dir() / "notices.jsonl", {"at": _now_iso(), "text": text})
+    if entry.get("messagingSocketPath"):
+        problem = deliver(entry, text, {"name": "cca 内存守护"})
+        if problem:
+            log(f"内存守护没发到 {entry.get('name') or entry.get('sessionId')}：{problem}")
+
+
 def session_title(account: str, session: str) -> str:
     """展示用标题：规范取名（push.session_name）；没有就用短编号。"""
     path = session_transcript(profile_dir(account), str(session)[:8])
@@ -188,6 +206,9 @@ def session_title(account: str, session: str) -> str:
 # 只在「明确是错误记录」里认这些词；裸 "429" 太松（正文里也可能出现），不用
 LIMIT_WORDS = ("usage limit", "rate limit", "you've hit your", "hit your weekly",
                "hit your 5-hour", "hit your 7-day", "api error: 429")
+
+
+STOPPED_TURNS = frozenset({"walled", "logged_out", "ended"})   # 这一轮已经停下（可以搬）
 
 
 def hits_limit(record: dict) -> bool:
@@ -205,6 +226,16 @@ def hits_limit(record: dict) -> bool:
         return False
     # 老版本不带这个字段：文字命中也算，但必须整条只是那句错误
     return bool(record.get("isApiErrorMessage")) or text.lstrip().startswith("api error")
+
+
+def needs_login(record: dict) -> bool:
+    """这条记录是不是「这个号登录失效」的 API 错误（`error: authentication_failed`，文字是 Please run /login）。
+
+    号的登录失效了，会话在这个号上一步也走不动：和撞墙一样当场搬，而且不等额度恢复（恢复了也还是没登录）。
+    """
+    if not isinstance(record, dict) or record.get("type") != "assistant" or not record.get("isApiErrorMessage"):
+        return False
+    return record.get("error") == "authentication_failed" or "/login" in _assistant_text(record).lower()
 
 
 def _assistant_text(record: dict) -> str:
@@ -376,11 +407,9 @@ def gc_intents(live: set, now: float, absent: dict | None = None) -> bool:
 # ---------------------------------------------------------------- 观察
 
 def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
+    from cca.proc import pid_alive  # noqa: PLC0415 - 线程号不算活进程（见 cca.proc）
+
+    return pid_alive(pid)
 
 
 def live_bg_sessions(account: str) -> list[dict]:
@@ -417,10 +446,13 @@ _TURN_CACHE: dict = {}
 
 
 def turn_state(account: str, full: str) -> str:
-    """看对话记录末尾最后一条有意义的记录：running（这一轮还在进行）、ended（这一轮结束了）、walled（撞墙停下）。
+    """看对话记录末尾最后一条有意义的记录：running（这一轮还在进行）、ended（这一轮结束了）、
+    walled（撞墙停下）、logged_out（号的登录失效，停下）。
 
     - system/turn_duration：这一轮结束了（后台任务可能还在跑，登记表会一直是 busy / shell，不管它）；
-    - assistant 且是额度错误：撞墙停下；
+    - assistant 且是额度错误：撞墙停下；登录失效的错误：logged_out；
+    - 别的 API 错误（重试用完了）：这一轮也结束了——出错的一轮后面不一定有 turn_duration，
+      后台任务又让登记表一直是 shell，不这样认，「这一轮结束就搬」会一直等下去；
     - 其它 user / assistant：这一轮还在进行。
     排队、附件、away_summary、标题之类的记录跳过。按文件修改时间缓存：没变就沿用上次的答案。
     """
@@ -459,7 +491,11 @@ def _read_turn(path: Path) -> str:
         if kind == "system" and record.get("subtype") == "turn_duration":
             ended = True              # 继续往前找：撞墙之后也可能跟一条 turn_duration
         elif kind == "assistant":
-            return "walled" if hits_limit(record) else ("ended" if ended else "running")
+            if hits_limit(record):
+                return "walled"
+            if needs_login(record):
+                return "logged_out"
+            return "ended" if ended or record.get("isApiErrorMessage") else "running"
         elif kind == "user":
             return "ended" if ended else "running"
     return "ended" if ended else "running"
@@ -585,6 +621,7 @@ class Decision:
     resets_at: float = 0.0     # 排叫醒用：撞墙的窗口重置时刻
     cwd: str = ""
     explicit: bool = False     # 会话自己要求换号（--current）
+    logged_out: bool = False   # 源号登录失效：不看额度恢复没有，没处可去也不排叫醒（叫醒了也没登录）
     drops: tuple = ()          # DUPLICATE：要停掉的那几份，每份 {"account", "job", "pid"}
 
 
@@ -614,7 +651,7 @@ def _clock(moment: float) -> str:
 
 
 def decide(obs: Obs) -> Decision:  # noqa: PLR0911
-    """搬还是不搬（纯函数）。顺序：撞墙 → 会话自己要求（不看阈值） → 没到提醒点 → 快重置 → stay → 闲置 → 这一轮结束时搬。"""
+    """搬还是不搬（纯函数）。顺序：登录失效 / 撞墙 → 会话自己要求（不看阈值） → 没到提醒点 → 快重置 → stay → 闲置 → 这一轮结束时搬。"""
     from cca.session import quota_hint  # noqa: PLC0415
 
     def make(action: str, reason: str, **extra) -> Decision:
@@ -622,6 +659,8 @@ def decide(obs: Obs) -> Decision:  # noqa: PLR0911
                         idle=obs.idle, settled=obs.turn == "ended", **extra)
 
     hot = quota_hint.at_limit(obs.windows, obs.limits, obs.now)
+    if obs.turn == "logged_out":
+        return make(MOVE_NOW, f"{obs.account} 登录失效", explicit=bool(obs.move), logged_out=True)
     if obs.turn == "walled":
         if source_recovered(obs.windows, obs.limits, obs.now):
             return make(WAKE_NOW, f"撞墙停下，但 {obs.account} 的额度已经恢复：交给 wake 叫醒", notable=True)
@@ -650,29 +689,15 @@ def decide(obs: Obs) -> Decision:  # noqa: PLR0911
     return make(ARMED, why)
 
 
-def _target_why(row: dict, limits: dict, now: float) -> str:
-    from cca.session import quota_hint  # noqa: PLC0415
-
-    return ("余量充足、周额度较早重置" if quota_hint.roomy(row, limits, now)
-            else "各号余量都不多，这个周额度最早重置")
-
-
 def target_candidates(rows: list, decision: Decision, move: dict | None, limits: dict, now: float) -> list:
-    """这条会话的目标号候选，先试哪个在前：会话指定的（--current）、pick_target 的挑法、其余按 ranked_targets。"""
+    """这条会话的目标号候选，先试哪个在前：会话指定的（--current）在前，其余按 ranked_targets。"""
     from cca.session import quota_hint  # noqa: PLC0415
 
     ranked = quota_hint.ranked_targets(rows, decision.account, limits=limits, shares=shares_sessions, now=now)
     # 这条会话之前搬进去失败过的号不再试（例如在那个号上总被 CC 复制成副本）：下一轮换别的号
     bad = set((read_intents()["fails"].get(decision.session) or {}).get("bad") or [])
     names = [row["profile"] for row in ranked if row["profile"] not in bad]
-    first = []
-    if move and move.get("target") in names:
-        first = [move["target"]]
-    else:
-        picked = quota_hint.pick_target(rows, decision.account, limits=limits, shares=shares_sessions,
-                                        now=now, session=decision.session)
-        if picked:
-            first = [picked["profile"]]
+    first = [move["target"]] if move and move.get("target") in names else []
     return first + [name for name in names if name not in first]
 
 
@@ -680,7 +705,12 @@ def _with_target(decision: Decision, rows: list, move: dict | None, limits: dict
     names = target_candidates(rows, decision, move, limits, now)
     if names:
         row = next(r for r in rows if r.get("profile") == names[0])
-        return replace(decision, target=names[0], target_why=_target_why(row, limits, now))
+        from cca.session import quota_hint  # noqa: PLC0415
+
+        return replace(decision, target=names[0], target_why=quota_hint.target_why(row, limits, now))
+    if decision.action == MOVE_NOW and decision.logged_out:
+        return replace(decision, action=SKIP, notable=True,
+                       reason=f"{decision.reason}；没有可去的号：请重新登录（cca login {decision.account}）")
     if decision.action == MOVE_NOW:
         return replace(decision, action=WAIT_WAKE, notable=True,
                        reason=f"{decision.reason}；全满，没有可去的号：排叫醒，等重置")
@@ -760,7 +790,7 @@ def recheck(decision: Decision, entry: dict, rows: list, limits: dict, now: floa
     """
     source, full = decision.account, decision.session
     turn = turn_state(source, full)
-    if turn not in {"walled", "ended"} and entry.get("status") != "idle":
+    if turn not in STOPPED_TURNS and entry.get("status") != "idle":
         return "新的一轮已经开始了"
     intents = read_intents()
     move = intents["moves"].get(full)
@@ -796,7 +826,7 @@ def execute(decision: Decision, *, now: float | None = None, outcome: dict | Non
     limits = quota_hint.thresholds()
     rows = quota_hint.account_rows(source)
     if decision.action == MOVE_NOW:
-        if source_recovered(_windows_of(rows, source), limits, now):
+        if not decision.logged_out and source_recovered(_windows_of(rows, source), limits, now):
             log(f"不搬：{short} 撞墙后 {source} 的额度已经恢复，交给 wake 叫醒")
             wake.arm(source, full, resets_at=now - wake.RESET_MARGIN_SECONDS, name=decision.name, cwd=decision.cwd)
             outcome["abandoned"] = True
@@ -856,7 +886,24 @@ def _stop_copy(account: str, drop: dict, full: str) -> tuple[bool, str]:
             return False, f"没停掉 {account} 上的 {job}：{(r.stderr or r.stdout or '').strip()[:120]}"
         if not lifecycle._wait_stopped(account, full):  # noqa: SLF001
             return False, f"停了 {lifecycle.HANDOFF_STOP_WAIT_SECONDS} 秒 {account} 上的 {job} 进程还在，没清面板"
-    return True, lifecycle.drop_entry(account, job, full, why="重复会话")
+    said = lifecycle.drop_entry(account, job, full, why="重复会话")
+    _restore_where_live(full)
+    if not said.startswith(("已清", "没清")):
+        # 清不掉（例如 CC 说这个号上根本没有这条：登记表里那份是认错的进程）：按没处理掉算，
+        # 走 DUP_RETRY_SECONDS 限频，不每轮都写日志、弹通知
+        return False, said
+    return True, said
+
+
+def _restore_where_live(full: str) -> None:
+    """重复的那份清掉了：它 tmp 里的东西（drop_entry 暂存了）放到留下来那份所在的号。"""
+    from cca.session import job_tmp  # noqa: PLC0415
+    from cca.session.push import live_session_ids  # noqa: PLC0415
+
+    for account in subscription_profiles():
+        if full in live_session_ids(account):
+            job_tmp.restore(account, full)
+            return
 
 
 _DUP_TRIED: dict = {}      # (会话, 号) → 上次没处理掉的时刻；限频用，只在常驻进程内存里
@@ -1026,7 +1073,7 @@ class Loop:
 
     # -- 两秒一次，只复查「这一轮结束就搬」的那几条
     def poll_armed(self) -> None:
-        from cca.session.attach import registry_entry  # noqa: PLC0415
+        from cca.session.native import registry_entry  # noqa: PLC0415
 
         now = time.time()
         for session, entry in list(self.armed.items()):
@@ -1037,8 +1084,9 @@ class Loop:
                 continue
             turn = turn_state(decision.account, session)
             seen = replace(decision, idle=registry.get("status") == "idle", settled=turn == "ended")
-            if turn == "walled":
-                self._run(replace(seen, action=MOVE_NOW, reason="撞墙"), now)
+            if turn in {"walled", "logged_out"}:
+                self._run(replace(seen, action=MOVE_NOW, reason="撞墙" if turn == "walled" else "登录失效",
+                                  logged_out=turn == "logged_out"), now)
             elif self._seen_end(entry, seen):
                 self._run(decision, now)
 
@@ -1110,12 +1158,12 @@ def running() -> bool:
 
 
 def has_work() -> bool:
-    """还有没有理由留着：订阅号上有活着的后台会话、有待叫醒的条目、有意图。"""
+    """还有没有理由留着：订阅号上有活着的后台会话、有待叫醒的条目、有意图、容器内存快满了（内存守护得在）。"""
     from cca.session import wake  # noqa: PLC0415
 
     intents = read_intents()
     return bool(any(live_bg_sessions(account) for account in subscription_profiles())
-                or wake.pending() or intents["moves"] or intents["stays"])
+                or wake.pending() or intents["moves"] or intents["stays"] or memguard.under_pressure())
 
 
 def daemon() -> int:
@@ -1127,6 +1175,7 @@ def daemon() -> int:
     _pid_path().write_text(str(os.getpid()) + "\n", encoding="utf-8")
     signal.signal(signal.SIGTERM, lambda *_: setattr(loop, "stopping", True))
     log(f"看门狗启动 pid {os.getpid()}（每 {ROUND_SECONDS} 秒一轮）")
+    memguard.start(memory_report, log, lambda: loop.stopping)
     for old in ("watchdog.sessions", "watchdog.order"):
         if (accounts_root() / old).exists():
             log(f"发现旧文件 {old}：v2 不再读它，可以删掉")

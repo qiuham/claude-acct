@@ -21,6 +21,7 @@ from cca.config import (
 from cca.errors import die
 from cca.paths import (
     account_proxy_file,
+    acp_marker_file,
     credentials_file,
     global_config_file,
     key_file,
@@ -33,7 +34,9 @@ MIN_MASK_KEY_LENGTH = 16
 
 
 def profile_kind(name: str) -> str:
-    """`api`（有清单）或 `oauth`（订阅号）。清单坏掉也算 api —— 要让上层报错，而不是当订阅号混过去。"""
+    """`acp`（有 ACP 清单）、`api`（有清单）或 `oauth`（订阅号）。清单坏掉也算 api —— 要让上层报错，而不是当订阅号混过去。"""
+    if acp_marker_file(name).is_file():
+        return "acp"
     return "api" if marker_file(name).is_file() else "oauth"
 
 def read_marker(name: str) -> tuple:

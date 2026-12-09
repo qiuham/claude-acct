@@ -193,6 +193,21 @@ def no_browser_env(name: str) -> dict:
         return {}
     return {"BROWSER": NO_BROWSER}
 
+def _login_acp(name: str, extra: list) -> int:
+    """ACP 号登录：号是哪类代理看它的清单（不看号名），跑清单里的登录命令，带这个号的 HOME 和代理。"""
+    from cca.account import acp  # noqa: PLC0415
+
+    if extra:
+        die(f"{name} 是 ACP 号：登录只用 cca login {name}，不带别的参数（收到 {' '.join(extra)}）")
+    info = acp.read(name)
+    if info.get("error"):
+        die(info["error"])
+    if not info["login_command"]:
+        die(f"{name} 的清单里没写 login_command（不认识的代理没有默认的登录命令）")
+    acp.prepare_home(info)
+    return subprocess.run(info["login_command"], env=acp.launch_env(info), check=False).returncode  # noqa: S603
+
+
 def cmd_login(args: list) -> int:
     if not args:
         die("用法: cca login <profile> [--email X|--console|--sso]")
@@ -203,6 +218,8 @@ def cmd_login(args: list) -> int:
             f"  建号 + 登录一步到位: cca add {name}\n"
             f"  或者分开两步: cca new {name} → cca login {name}"
         )
+    if profile_kind(name) == "acp":
+        return _login_acp(name, args[1:])
     if profile_kind(name) == "api":
         marker, error = read_marker(name)
         if marker is None:
@@ -528,10 +545,10 @@ def _install_panel(name: str) -> None:
     """建号后顺手把面板装上；装不上只说一声，不挡建号。"""
     if os.environ.get("CCA_AUTO_PLUGIN", "1") == "0":
         return
-    from cca.plugin import install  # noqa: PLC0415 - 只有建号要
+    from cca.dispatch import api as dispatch  # noqa: PLC0415 - 只有建号要
 
     try:
-        install(name)
+        dispatch.install_panel(name)
     except Exception:  # noqa: BLE001 - 装插件失败不该让建号失败
         note(f"{name}: 面板没装上，之后可以手动 cca plugin install --profile {name}")
 
@@ -540,10 +557,10 @@ def _install_mcp(name: str) -> None:
     """建号后顺手注册 sideagents MCP；失败只说一声，不挡建号。"""
     if os.environ.get("CCA_AUTO_MCP", "1") == "0":
         return
-    from cca.mcp_sideagent import register  # noqa: PLC0415 - 只有建号要
+    from cca.dispatch import api as dispatch  # noqa: PLC0415 - 只有建号要
 
     try:
-        ok = register(name) is not None
+        ok = dispatch.register_mcp(name) is not None
     except Exception:  # noqa: BLE001 - 注册失败不该让建号失败
         ok = False
     if not ok:
@@ -559,12 +576,46 @@ def cmd_add(args: list) -> int:
     if not args:
         say(ADD_USAGE)
         return 0
+    if "--acp" in args:
+        return _add_acp([a for a in args if a != "--acp"])
     name, api, passthrough = parse_add_flags(args)
     code = _add_oauth(name, passthrough) if not api else _add_api(name, api, passthrough)
     if code == 0:
         _install_mcp(name)
         _install_panel(name)
     return code
+
+def _add_acp(args: list) -> int:
+    """`cca add <号> --acp [--home=<目录>] [--family=<家族>] [-- 启动命令…]`：建 ACP 号，只写清单、建 HOME。
+
+    不登录、不起 agy：登录要人在终端里做，命令照打出来。
+    """
+    from cca.account import acp  # noqa: PLC0415
+
+    command = args[args.index("--") + 1:] if "--" in args else []
+    head = args[:args.index("--")] if "--" in args else args
+    from cca.cli import parse_flags  # noqa: PLC0415
+
+    rest, flags = parse_flags(head, (), ("--home", "--family", "--agent"), usage=ADD_USAGE)
+    if len(rest) != 1 or not valid_name(rest[0]):
+        die(f"用法: cca add <号> --acp [--agent=<代理>] [--home=<目录>] [--family=<家族>] [-- 启动命令…]\n{ADD_USAGE}")
+    agent = str(flags.get("--agent") or "")
+    if agent and agent not in acp.AGENTS:
+        die(f"--agent={agent}：cca 不认识（认识的：{', '.join(acp.AGENTS)}）；不认识的代理不写 --agent，"
+            "在 -- 后面给启动命令，再在清单里写 usage_command / login_command")
+    name = rest[0]
+    if profile_dir(name).exists():
+        die(f"{name} 已经存在（{profile_dir(name)}）")
+    path = acp.write(name, command=command or None, home=str(flags.get("--home") or ""),
+                     family=str(flags.get("--family") or ""), agent=agent)
+    info = acp.read(name)
+    if info.get("error"):
+        die(info["error"])
+    say(f"✓ ACP 号 {name}：清单 {path}")
+    say(f"   启动: {' '.join(info['command'])}（HOME={info['home']}）")
+    say(f"   登录（在终端里做一次）: cca login {name}（带上这个号的 HOME 和代理）")
+    say(f'   派活: 在对话里 sideagent_send {{account: "{name}", message: ...}}；额度: cca ls {name}')
+    return 0
 
 def cmd_logout(args: list) -> int:
     if not args:
@@ -729,7 +780,9 @@ def cmd_rename(args: list) -> int:
         if error:
             die(f"{new} 的清单读不了：{error}")
         write_marker(new, marker)          # 重渲染：apiKeyHelper 里的旧路径跟着换掉
-    moved = _rename_sideagent_state(old, new)
+    from cca.dispatch import api as dispatch  # noqa: PLC0415 - 只在改号名时用
+
+    moved = dispatch.rename_account(old, new)
     say(f"已改名：{old} → {new}")
     say(f"  目录: {dst}")
     if moved:
@@ -744,52 +797,6 @@ def _kill_profile_processes(name: str) -> None:
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(["pkill", "-f", marker], check=False, timeout=20)  # noqa: S603, S607
         time.sleep(1)
-
-
-def _rename_sideagent_state(old: str, new: str) -> int:
-    """把 `~/.cca/sideagents/<旧号>`、`<旧号>#…` 文件夹改成新名字，校正里面的 account 字段，
-    并把各主会话名单（~/.cca/sessions/*.json）里指向它们的条目改过来。"""
-    from cca.session import roster, sideagent  # noqa: PLC0415 - 只在改号名时用
-
-    root = sideagent.SIDEAGENT_DIR
-    if not root.is_dir():
-        return 0
-    renamed: dict = {}
-    for path in sorted(root.iterdir()):
-        if not path.is_dir() or not (path.name == old or path.name.startswith(old + "#")):
-            continue
-        target = root / (new + path.name[len(old):])
-        if target.exists():
-            continue
-        path.rename(target)
-        renamed[path.name] = target.name
-        for inner in ("state.json", "result.json"):
-            _fix_account_fields(target / inner, old, new)
-    if renamed:
-        for path in sorted(roster.sessions_dir().glob("*.json")):
-            with contextlib.suppress(OSError, json.JSONDecodeError):
-                data = json.loads(path.read_text(encoding="utf-8"))
-                agents = data.get("agents") if isinstance(data, dict) else None
-                if isinstance(agents, dict) and set(agents) & set(renamed):
-                    data["agents"] = {renamed.get(name, name): entry for name, entry in agents.items()}
-                    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return len(renamed)
-
-
-def _fix_account_fields(target: Path, old: str, new: str) -> None:
-    """state.json / result.json 里以旧号名开头的 account、owner_account 改成新号名。"""
-    with contextlib.suppress(OSError, json.JSONDecodeError):
-        data = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return
-        for key in ("account", "owner_account"):
-            if isinstance(data.get(key), str) and data[key].startswith(old):
-                data[key] = new + data[key][len(old):]
-        for job in data.get("jobs") or []:
-            if isinstance(job, dict) and isinstance(job.get("account"), str) \
-                    and job["account"].startswith(old):
-                job["account"] = new + job["account"][len(old):]
-        target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def cmd_rm(args: list) -> int:
@@ -952,6 +959,12 @@ def drop_entry(account: str, job: str, full: str, *, why: str) -> str:
     tree = job_worktree(account, job)
     if tree:
         return f"没清 {account} 面板里的 {job}：这条 job 有 worktree（{tree}），rm 会把续跑还要用的 worktree 一起删掉"
+    from cca.session import job_tmp  # noqa: PLC0415
+
+    # rm 会连 jobs/<短编号>/tmp 一起删：会话的临时文件先挪去暂存，续上后再放回；挪不动的就不删
+    _count, stuck = job_tmp.stash(account, full)
+    if stuck:
+        return f"没清 {account} 面板里的 {job}：临时文件挪不走（{', '.join(stuck[:3])}），留着免得删掉"
     try:
         r = _run_claude(["rm", job], account, capture=True, timeout=RM_TIMEOUT_SECONDS)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -960,6 +973,32 @@ def drop_entry(account: str, job: str, full: str, *, why: str) -> str:
         detail = (r.stderr or r.stdout or "").strip()[:160]
         return f"清 {account} 面板里的 {job} 失败（{why}）：{detail}"
     return f"已清 {account} 面板里的 {job}（{why}）"
+
+
+def _resume_carrying_tmp(item: dict, target: str, launch: list) -> str:
+    """在目标号续上，同时把源号的 $CLAUDE_JOB_DIR/tmp 带过去的前半步：返回失败原因，成功返回空。
+
+    源号已停：它的 tmp 先挪去暂存（job_tmp）。会话的工作目录就在这个 tmp 里时不先挪（续跑要在那个
+    目录里起），续上以后再挪。没搬成、或出异常，都放回源号。放进目标号由调用方在续上之后做。
+    """
+    from cca.session import job_tmp  # noqa: PLC0415
+
+    full = item["full"]
+    source_tmp = job_tmp.job_tmp(item["profile"], full)
+    cwd_inside = bool(item.get("cwd")) and Path(item["cwd"]).resolve().is_relative_to(source_tmp.resolve())
+    if not cwd_inside:
+        job_tmp.stash(item["profile"], full, primary=True)
+    try:
+        problem = _resume_on(item, target, launch)
+    except Exception:
+        job_tmp.restore(item["profile"], full)
+        raise
+    if problem:
+        job_tmp.restore(item["profile"], full)
+        return problem
+    if cwd_inside:
+        job_tmp.stash(item["profile"], full, primary=True)
+    return ""
 
 
 def _move_one(item: dict, target: str, prompt: str = "") -> str:
@@ -991,12 +1030,16 @@ def _move_one(item: dict, target: str, prompt: str = "") -> str:
                 say(f"{item['id']}: 清掉了 {stripped} 处 tool_use.signature（Gemini 历史）")
         # prompt：续上后先说的一句话（自己换号时让它接着做，不然它会停在等输入）。
         # 有原名：启动提示是 /rename <原名>（保住名字），prompt 等目标号登记好再以消息送到。
-        from cca.session.attach import deliver_after_resume, resume_launch  # noqa: PLC0415
+        from cca.session import job_tmp  # noqa: PLC0415
+        from cca.session.native import deliver_after_resume, resume_launch  # noqa: PLC0415
 
         launch, pending = resume_launch(target, full, prompt)
-        problem = _resume_on(item, target, launch)
+        problem = _resume_carrying_tmp(item, target, launch)
         if problem:
             return problem
+        carried = job_tmp.restore(target, full)    # 先放好临时文件，再让它接着做
+        if carried:
+            say(f"{item['id']}: 把 {carried} 项临时文件（$CLAUDE_JOB_DIR/tmp）带到了 {target}")
         error = deliver_after_resume(target, full, pending)
         if error:
             _redeliver_by_prompt(item, target, full, pending, error)
@@ -1016,7 +1059,7 @@ def _resume_on(item: dict, target: str, launch: list) -> str:
     续之前先清掉目标号上的旧登记（只删面板条目，对话记录不动；带 worktree 的不删）；
     续完要是还复制了，把副本停掉删掉，按失败算（源号已停的由调用方回源号续上）。
     """
-    from cca.session.attach import clear_stale_registrations  # noqa: PLC0415
+    from cca.session.native import clear_stale_registrations  # noqa: PLC0415
 
     full = item["full"]
     if (profile_dir(target) / "jobs" / item["id"]).is_dir() and full not in live_session_ids(target):
@@ -1072,7 +1115,7 @@ def _redeliver_by_prompt(item: dict, target: str, full: str, pending: str, error
     目标号上已经没有它的进程（续上就退出了）：再用原提示当启动提示续一次（名字可能被 CC 按提示改掉，
     总比停着强）。进程还在只是套接字不通：续不得（会复制一份），只能喊出来让人手动说一句。
     """
-    from cca.session.attach import registry_entry  # noqa: PLC0415
+    from cca.session.native import registry_entry  # noqa: PLC0415
 
     manual = f"它会停在等输入，需要手动说一句（话是：{pending}）"
     if registry_entry(target, full):
@@ -1170,12 +1213,14 @@ def _handoff_selection(console, items: list, target: str, opts: tuple):
     --all / --only / --dry-run 先打印计划表就返回；否则弹选择框，选完打印计划表再确认。
     """
     only, take_all, dry_run, source = opts
-    if take_all:
-        selected = set(range(1, len(items) + 1))
-        handoff_plan(console, items, target, selected)
-        return selected
+    # --only 点了名就只搬点名的；和 --all 一起写时 --all 不许把范围扩大成全部
+    # （11-19 `--only=<一条> --all` 把 ds 上 27 条会话全搬去了 gpt-ds）
     if only:
         selected = _handoff_only_selection(items, only, source)
+        handoff_plan(console, items, target, selected)
+        return selected
+    if take_all:
+        selected = set(range(1, len(items) + 1))
         handoff_plan(console, items, target, selected)
         return selected
     # 默认一个都不勾：回车就搬走"所有能搬的"太容易误伤，交给人挑；
@@ -1230,9 +1275,10 @@ def _attach_session(target: str, short_id: str) -> None:
     cmd_run(target, ["attach", short_id])
 
 def _current_profile() -> str:
-    """当前会话属于哪个号：看 CLAUDE_CONFIG_DIR 的最后一段。"""
-    folder = os.environ.get("CLAUDE_CONFIG_DIR") or ""
-    name = Path(folder).name if folder else ""
+    """当前会话属于哪个号。"""
+    from cca.session.native import current_account  # noqa: PLC0415
+
+    name = current_account()
     if not name:
         die("认不出当前号：这个会话没有 CLAUDE_CONFIG_DIR；改用 cca handoff <源号> <目标号>")
     return name
@@ -1263,17 +1309,17 @@ def _report_handoff(source: str, target: str, taken: list, failures: list) -> in
     return 0 if not failures else 1
 
 def _pick_handoff_pair():
-    """弹框选源号和目标号；额度数据用 cca ls --json 背后的同一个函数。取消返回空列表。"""
+    """弹框选源号和目标号；号行和 watchdog 换号同一份（quota_hint.cached_rows）。取消返回空列表。"""
     pick_pair = _load_handoff_picker().pick_pair
-    from cca.report import list_rows  # noqa: PLC0415
+    from cca.session.quota_hint import cached_rows  # noqa: PLC0415
 
-    names = discover_profiles()
-    if not names:
+    if not discover_profiles():
         say("没有发现任何 profile")
         return []
-    # 不等实时额度（每号起一次 claude /usage，要 5 秒左右）：先用本地快照马上弹框，每个号标出数据是多久以前的；
+    # 不等实时额度（每号起一次 claude /usage，要 5 秒左右）：用本地快照和 cca ls、watchdog 写下的缓存里
+    # 新的那份马上弹框（只看快照的话，没快照的号会被灰成“额度读不到”），每个号标出数据是多久以前的；
     # 同时在后台刷一遍，下次打开就是新的
-    rows = list_rows(names, cached_only=True)
+    rows = cached_rows()
     _refresh_usage_in_background(rows)
     return list(pick_pair(rows, shares_sessions) or [])
 
@@ -1313,7 +1359,7 @@ def _request_self_move(source: str, target: str) -> int:
     交互会话不是后台任务，`--bg --resume` 只会复制一份，不搬。
     """
     from cca.session import watchdog  # noqa: PLC0415
-    from cca.session.attach import registry_entry  # noqa: PLC0415
+    from cca.session.native import registry_entry  # noqa: PLC0415
     from cca.session.push import shares_sessions  # noqa: PLC0415
 
     full = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
@@ -1343,7 +1389,7 @@ def _request_stay() -> int:
     只免「到提醒点」的搬迁；真撞墙了照样搬。
     """
     from cca.session import watchdog  # noqa: PLC0415
-    from cca.session.attach import registry_entry  # noqa: PLC0415
+    from cca.session.native import registry_entry  # noqa: PLC0415
 
     source = _current_profile()
     full = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
@@ -1425,7 +1471,7 @@ def target_problem(target: str) -> str:
 
 def _tell_session(account: str, full: str, text: str) -> None:
     """给一条还活着的会话说一句（原生跨会话消息），让它接着干。"""
-    from cca.session.attach import deliver, registry_entry  # noqa: PLC0415
+    from cca.session.native import deliver, registry_entry  # noqa: PLC0415
 
     error = deliver(registry_entry(account, full), text, {"name": "cca"})
     if error:
@@ -1438,7 +1484,7 @@ def _resume_back(account: str, full: str, text: str, *, cwd: str = "") -> None:
         path = session_transcript(profile_dir(account), full[:8])
         cwd = _scan_transcript(path).get("cwd", "") if path is not None else ""
     cwd = launch_dir(cwd) if cwd else ""
-    from cca.session.attach import deliver_after_resume, resume_launch  # noqa: PLC0415
+    from cca.session.native import deliver_after_resume, resume_launch  # noqa: PLC0415
 
     launch, pending = resume_launch(account, full, text)
     try:
@@ -1718,6 +1764,9 @@ def _write_oauth_model_policy(name: str, env_changes: dict, changes: dict) -> No
         data["env"] = env
     if changes.get("main"):
         data["model"] = changes["main"]
+        from cca.account import model_pin  # noqa: PLC0415
+
+        model_pin.record_pin(name, changes["main"])   # 起会话时按它对回，会话里的 /model 不再改得动
     profile_dir(name).joinpath("settings.json").write_text(
         json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -2059,22 +2108,22 @@ def _set_tui(args: list) -> int:
 
 def _set_summary(args: list) -> int:
     """`cca set summary <号> [模型|off|default]`：sideagent 横条进度短语用这个号的哪个模型。"""
-    from cca.session import summary  # noqa: PLC0415 - 只有这个子命令要
+    from cca.dispatch import api as dispatch  # noqa: PLC0415 - 只有这个子命令要
 
     if not args:
         say("用法: cca set summary <号> [模型|off|default]")
         return 0
     name = require_profile(args[0], usage="cca set summary <号> [模型|off|default]")
-    path = summary.model_file(profile_dir(name))
+    path = dispatch.summary_model_file(profile_dir(name))
     if len(args) == 1:
-        model = summary.configured_model(profile_dir(name))
+        model = dispatch.summary_model(profile_dir(name))
         say(f"{name}: 进度短语用 {model or 'off（不写，横条显示工具的活动描述）'}"
             + ("（默认）" if not path.exists() else ""))
         return 0
     value = args[1].strip()
     if value == "default":
         path.unlink(missing_ok=True)
-        say(f"{name}: 进度短语用默认模型 {summary.DEFAULT_MODEL}（这个号自己的小模型）")
+        say(f"{name}: 进度短语用默认模型 {dispatch.DEFAULT_SUMMARY_MODEL}（这个号自己的小模型）")
         return 0
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(value + "\n", encoding="utf-8")
@@ -2156,7 +2205,6 @@ def cmd_prompt(argv: list) -> int:
     只改写命中的字符串，长度不变，其余 27k 提示和动态内容（工作目录、记忆路径）都不动。
     默认带自动：每次启动比对文件指纹，升级换了新文件就自动重做一次。
     """
-    from cca import prompt_patch as pp  # noqa: PLC0415
 
     action = (argv[0] if argv else "status").lower()
     if action not in ("status", "replace", "restore"):
@@ -2172,9 +2220,29 @@ def cmd_prompt(argv: list) -> int:
     return 0
 
 
+def _set_off(argv: list) -> int:
+    """cca set off <号> [原因…]：暂时停用，cca 不再往这个号派活。"""
+    from cca.account import off  # noqa: PLC0415
+
+    name = require_profile(argv[0] if argv else "", usage="cca set off <号> [原因]")
+    reason = " ".join(argv[1:]).strip()
+    off.turn_off(name, reason)
+    say(f"{name} 已停用{f'（{reason}）' if reason else ''}：sideagent 不再派到它、换号和 cca fork 不选它；"
+        f"恢复用 cca set on {name}")
+    return 0
+
+
+def _set_on(argv: list) -> int:
+    from cca.account import off  # noqa: PLC0415
+
+    name = require_profile(argv[0] if argv else "", usage="cca set on <号>")
+    say(f"{name} 已恢复" if off.turn_on(name) else f"{name} 本来就没停用")
+    return 0
+
+
 def cmd_set(argv: list) -> int:
     """`cca set proxy …` 代理；`cca set tui` 渲染模式。"""
-    handlers = {"tui": _set_tui, "summary": _set_summary}
+    handlers = {"tui": _set_tui, "summary": _set_summary, "off": _set_off, "on": _set_on}
     if argv[:1] and argv[0] in handlers:
         return handlers[argv[0]](argv[1:])
     if not argv or argv[0] != "proxy":

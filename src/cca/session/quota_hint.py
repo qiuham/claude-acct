@@ -9,25 +9,24 @@ Claude Code 二进制里有一句给模型的「Usage limit approaching. Checkpo
 2026-11 在本机共享池里 311 个撞过额度的会话中一次都没出现过；界面上给人看的「已用 N%」模型看不到。
 所以模型要知道额度快满，只能靠这里。
 
-提醒点按窗口分：5 小时默认 95%，7 天默认 98%。越晚本号剩下的越少，但不等到撞墙（撞墙后模型调不了
-API，没法自己换号）。周窗口涨得慢（一个百分点够跑很久），98% 也来得及换号；5 小时窗口几条会话一起用时
-几分钟就能涨几个点，所以早一点。离阈值不远时查得勤一点（2 分钟一问、额度超过 2 分钟就现取），免得提醒晚到；远的时候 5 分钟一问。
+提醒点按窗口分：5 小时默认 95%，7 天默认 100%（用满再换）。5 小时窗口的余量折成 token 很少，提前一点
+换号、让会话在一轮做完时干净地换过去更划算；周额度的余量大得多，而号在周阈值被换走后这一周不会再被
+选作目标号，留下的部分直接作废，所以周额度用满、撞墙后由 watchdog 换号。离阈值不远时查得勤一点（2 分钟一问、额度超过 2 分钟就现取），免得提醒晚到；远的时候 5 分钟一问。
 """
 
 from __future__ import annotations
 
 import contextlib
 import fcntl
-import hashlib
 import json
 import os
 import time
 from pathlib import Path
 
-# 用到多少开始提醒（%），按窗口分：越晚本号剩下的越少（浪费越少），但要留出做完这一步、换号的余地。
-# 不等到撞墙：撞墙后模型调不了 API，没法自己换号，「撞墙」的报错也不一定每次都有。
-# 5 小时窗口涨得快（几条会话一起用，几分钟就是几个点），95%；7 天窗口涨得慢，98% 也来得及。
-DEFAULT_THRESHOLDS = {"five_hour": 95, "seven_day": 98}
+# 用到多少开始换号（%），按窗口分。5 小时 95%：余量折成 token 很少，换来在一轮做完时干净地换号。
+# 7 天 100%：周额度的 2% 相当于一个 5 小时窗口的一大块，号在周阈值被换走后这一周不会再被选作目标，
+# 留下的直接作废（11-20 起改成用满）；撞墙由 watchdog 当场换号（11-13 以来 153 次换号里 20 次是撞墙，处理稳）。
+DEFAULT_THRESHOLDS = {"five_hour": 95, "seven_day": 100}
 THRESHOLD_ENV = {"five_hour": "CCA_QUOTA_HINT_PERCENT", "seven_day": "CCA_QUOTA_HINT_WEEKLY_PERCENT"}
 WINDOWS = ("five_hour", "seven_day")
 # 远的时候按 cca ls 的缓存规则（5 分钟），插件 5 分钟问一次就够：从 80% 涨到 95% 一般要几十分钟。
@@ -36,7 +35,6 @@ WINDOWS = ("five_hour", "seven_day")
 NEAR_MARGIN = 15
 # 同一个号上的会话一起到提醒点、一起换号时，分散到这么多个余量充足的号上（按周额度重置先后取前几个），
 # 免得一窝蜂搬到同一个号、把它的 5 小时窗口几十分钟就打满、再集体搬一次。
-SPREAD_TARGETS = 3
 NEAR_FRESH_SECONDS = 120
 POLL_NEAR_SECONDS = 120
 POLL_FAR_SECONDS = 300
@@ -48,7 +46,7 @@ MINUTES_SHOWN = 90           # 超过这么多分钟改用小时说
 
 
 def thresholds() -> dict:
-    """每个窗口的提醒阈值（%）：默认 5 小时 95、7 天 98，环境变量可调，夹在 50~99。"""
+    """每个窗口的换号阈值（%）：默认 5 小时 95、7 天 100，环境变量可调，夹在 50~100。"""
     limits = {}
     for key, default in DEFAULT_THRESHOLDS.items():
         raw = os.environ.get(THRESHOLD_ENV[key], "")
@@ -56,7 +54,7 @@ def thresholds() -> dict:
             value = int(raw) if raw else default
         except ValueError:
             value = default
-        limits[key] = min(99, max(50, value))
+        limits[key] = min(100, max(50, value))
     return limits
 
 
@@ -73,13 +71,6 @@ def at_limit(windows: dict, limits: dict, now: float) -> list:
     """用到各自阈值的窗口：[(窗口名, 窗口)]。"""
     return [(key, w) for key in WINDOWS
             if (w := live_window(windows.get(key), now)) and _percent_of(w) >= limits[key]]
-
-
-def current_account() -> str:
-    """这条命令在哪个号的会话里：看 CLAUDE_CONFIG_DIR。没设就不属于任何号，返回空串
-    （别把终端里随手跑的命令当成某个号的）。"""
-    folder = os.environ.get("CLAUDE_CONFIG_DIR") or ""
-    return Path(folder).name if folder else ""
 
 
 def live_window(window: dict | None, now: float) -> dict | None:
@@ -107,25 +98,75 @@ def _near(windows: dict, limits: dict, now: float) -> bool:
 
 
 def pick_target(rows: list, account: str, *, limits: dict, shares, now: float,  # noqa: PLR0913 - 后四个都是关键字参数
-                session: str = "") -> dict | None:
-    """换到哪个号。
+                loads: dict | None = None) -> dict | None:
+    """换到哪个号：ranked_targets 的第一个（按负载装箱，见 ranked_targets）。
 
-    不给 session（终端里人看）：ranked_targets 的第一个。给了 session：在排前面的几个余量充足的号里
-    按会话编号固定挑一个——同一个号上的一批会话分散开，同一条会话每次问都是同一个答案。
+    以前在排前面的 3 个号里按会话编号分散，不看各号上已经有多少会话：11-16~11-20 订阅号之间换号
+    119 次，七成多落在 b004 / 006 / b008，30 分钟内最多 9 条会话挤进同一个号，5 小时很快打满又整批搬走，
+    87 次再搬里 30 次隔不到 3 小时（每搬一次整段上下文在新号上重读一遍，缓存作废）。现在按负载挑：
+    watchdog 一条一条地搬，搬过去的会话马上算进那个号的负载，下一条自然挑别的号。
     """
-    ranked = ranked_targets(rows, account, limits=limits, shares=shares, now=now)
-    if not ranked:
-        return None
-    spread = [row for row in ranked if roomy(row, limits, now)][:SPREAD_TARGETS]
-    if not session or len(spread) < 2:  # noqa: PLR2004 - 少于两个就没得分
-        return ranked[0]
-    return spread[int(hashlib.sha256(session.encode()).hexdigest(), 16) % len(spread)]
+    ranked = ranked_targets(rows, account, limits=limits, shares=shares, now=now, loads=loads)
+    return ranked[0] if ranked else None
+
+
+# 5 小时窗口这么快就重置的号：按重置后的满额算空间。和 watchdog 的「快重置就不搬」同一个口径（15 分钟）：
+# 再长的话，已经用得很满的号会被当成空号接一批会话，没等重置就又到提醒点、整批再搬
+RESET_SOON_SECONDS = 15 * 60
+# 每条会话至少能分到这么多个点的 5 小时空间，才算「装得下」。装得下的号里周额度先重置的先用
+# （它剩下的周额度到点就作废）；一个号接的会话多了，每条分到的空间掉到这以下，就轮到下一个号。
+# 95 点的空号大约能接 4 条（95 ÷ 5 = 19 < 20 时停）
+MIN_SHARE = 20
+
+
+def busy_loads(names: list) -> dict:
+    """各号上正在干活的会话数（进程活着、登记不是 idle 的；读登记表，不起 claude）。"""
+    from cca.proc import pid_alive  # noqa: PLC0415
+    folder_of = {name: profile_dir_of(name) / "sessions" for name in names}
+    loads = {}
+    for name, folder in folder_of.items():
+        count = 0
+        for path in folder.glob("*.json") if folder.is_dir() else []:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict) or not data.get("sessionId") or data.get("status") == "idle":
+                continue
+            pid = int(data.get("pid") or 0)
+            if pid > 0 and not pid_alive(pid):
+                continue
+            count += 1
+        loads[name] = count
+    return loads
+
+
+def profile_dir_of(name: str) -> Path:
+    from cca.paths import profile_dir  # noqa: PLC0415
+
+    return profile_dir(name)
+
+
+def headroom(row: dict, limits: dict, now: float) -> float:
+    """5 小时窗口离提醒点还有几个点；15 分钟内就重置的按满额算。"""
+    window = live_window(((row.get("usage") or {}).get("windows") or {}).get("five_hour"), now)
+    if not window:
+        return float(limits["five_hour"])
+    resets = window.get("resets_at")
+    if resets and float(resets) - now <= RESET_SOON_SECONDS:
+        return float(limits["five_hour"])
+    return max(0.0, limits["five_hour"] - _percent_of(window))
+
+
+def capacity(row: dict, limits: dict, now: float, loads: dict) -> float:
+    """再放一条会话进去，每条会话分到的 5 小时空间：空间 ÷（正在干活的会话数 + 1）。"""
+    return headroom(row, limits, now) / (int(loads.get(row.get("profile"), 0)) + 1)
 
 
 def roomy(row: dict, limits: dict, now: float) -> bool:
     """两个窗口离各自的提醒点都还差 NEAR_MARGIN 个点以上：搬一批会话过去也撑得住。
 
-    只差几个点的号（例如周额度 89%、提醒点 98%）接一批会话，几小时就又到提醒点，会话得再搬一次；
+    只差几个点的号（例如周额度 89%、提醒点 100%）接一批会话，几小时就又到提醒点，会话得再搬一次；
     每搬一次都要把整段上下文重读一遍（不走缓存），代价付两次。
     """
     windows = (row.get("usage") or {}).get("windows") or {}
@@ -133,32 +174,88 @@ def roomy(row: dict, limits: dict, now: float) -> bool:
                    for key in WINDOWS if (w := live_window(windows.get(key), now)))
 
 
-def ranked_targets(rows: list, account: str, *, limits: dict, shares, now: float) -> list:
-    """能换过去的号，按先用谁排：两个窗口都还没到各自阈值的订阅号里，余量充足的（roomy）在前，
-    同一档里周额度最早重置的先用。都不充足时照样给出最好的那个，总比没有强。"""
-    from cca.api.usage import weekly_reset_key  # noqa: PLC0415
+def move_problem(row: dict, source: dict | None, *, limits: dict, shares, now: float,  # noqa: PLR0913
+                 stopped: dict) -> str:
+    """会话从源号换到这个号行不行：行返回空串，不行返回原因。所有自动换号（watchdog、handoff 挑号框、
+    唤醒、sideagent 接着开、fork）都按这一条判断。
 
-    def room(row: dict) -> bool:
-        windows = (row.get("usage") or {}).get("windows") or {}
-        # 两个窗口的数据都要有：不知道就别推荐（和 usage_roominess 一样，不参与比较）；
-        # 周窗口缺了也没法按「周额度最早重置」排
-        if not all(key in windows for key in WINDOWS):
-            return False
-        return not at_limit(windows, limits, now)
+    同一种号、同一模型家族才换：会话记录不变、只换跑它的号，派活的人是按模型挑的号
+    （例如特意派 ds 做外审），订阅号的额度和 api 号的按量计费也不能悄悄互换。认不出家族的 api 号
+    不自动换（两个认不出的号不一定是同一家）。ACP 号的会话在代理自己那里、对话目录隔离，不换。
+    source 是源号那一行；没有源号（fork 新开）按订阅号算。
+    """
+    from cca.report import UNKNOWN_FAMILY  # noqa: PLC0415
 
+    name = row.get("profile")
+    kind = (source or {}).get("kind") or "oauth"
+    family = (source or {}).get("family") or "Claude"
+    problem = ""
+    if source is not None and name == source.get("profile"):
+        problem = "这是源号"
+    elif name in stopped:
+        problem = "已停用"
+    elif row.get("kind") != kind or row.get("family") != family:
+        problem = "不是同一种号、同一模型家族"
+    elif family == UNKNOWN_FAMILY:
+        problem = "认不出模型家族，不自动换"
+    elif not shares(name):
+        problem = "隔离号，对话不和别的号共用"
+    elif kind == "api":
+        problem = "" if has_api_key(name) else "没配 key"
+    elif kind != "oauth":
+        problem = "这种号不换"
+    elif not row.get("logged_in"):
+        problem = "没登录"
+    if problem or kind != "oauth":
+        return problem
+    windows = (row.get("usage") or {}).get("windows") or {}
+    # 两个窗口的数据都要有：不知道就别推荐；周窗口缺了也没法按「周额度最早重置」排
+    if not all(key in windows for key in WINDOWS):
+        return "额度读不到"
+    return "额度到提醒点" if at_limit(windows, limits, now) else ""
+
+
+def has_api_key(name: str) -> bool:
+    from cca.account.store import read_api_key  # noqa: PLC0415
+
+    return bool(read_api_key(name))
+
+
+def ranked_targets(rows: list, account: str, *, limits: dict, shares, now: float,  # noqa: PLR0913
+                   loads: dict | None = None) -> list:
+    """能换过去的号（move_problem 为空的），按先用谁排。
+
+    订阅号：余量充足的（roomy）在前；其中「装得下」的（再放一条，每条会话还能分到 MIN_SHARE 个点的
+    5 小时空间，见 `capacity`）在前；装得下的号里按 use_first_key：有重置卡的先用（卡越早到期越先），
+    再是周额度最早重置的（剩下的周额度到点作废），同样的再看谁每条分得多。一个号接满了自然轮到下一个，不会整批挤进同一个号。
+    都不充足时照样给出最好的那个，总比没有强。loads 不给就读各号登记表现数（busy_loads）。
+    api 号没有这套额度：按登记顺序。ACP 号不换。源号自己是隔离号（对话带不走）就没有能换的号。
+    """
+    from cca.account import off  # noqa: PLC0415
+    from cca.api.usage import use_first_key  # noqa: PLC0415
+
+    source = next((row for row in rows if row.get("profile") == account), None) if account else None
+    if source is not None and not shares(account):
+        return []
+    stopped = off.read()
     candidates = [row for row in rows
-                  if row.get("profile") != account and row.get("kind") != "api"
-                  and row.get("logged_in") and shares(row["profile"]) and room(row)]
+                  if not move_problem(row, source, limits=limits, shares=shares, now=now, stopped=stopped)]
+    if ((source or {}).get("kind") or "oauth") != "oauth":
+        return candidates
+
+    if loads is None:
+        loads = busy_loads([row["profile"] for row in candidates])
 
     def key(row: dict) -> tuple:
         windows = (row.get("usage") or {}).get("windows") or {}
         fullness = max((int(w.get("percent") or 0) for w in windows.values()), default=0)
-        return (not roomy(row, limits, now), weekly_reset_key(windows, now), fullness)
+        share = capacity(row, limits, now, loads)
+        return (not roomy(row, limits, now), share < MIN_SHARE, use_first_key(row, now), -share, fullness)
 
     return sorted(candidates, key=key)
 
 
-def target_choices(rows: list, account: str, *, shares, session: str = "") -> list:
+def target_choices(rows: list, account: str, *, shares) -> list:
     """换号挑选框用：能换过去的号（和自动换号同一套排序），每个带两个窗口已用多少。
 
     `auto` 标出不指定号时会选哪个（和 watchdog / --current 不写号时一致）。
@@ -166,7 +263,7 @@ def target_choices(rows: list, account: str, *, shares, session: str = "") -> li
     now = time.time()
     limits = thresholds()
     ranked = ranked_targets(rows, account, limits=limits, shares=shares, now=now)
-    pick = pick_target(rows, account, limits=limits, shares=shares, now=now, session=session)
+    pick = ranked[0] if ranked else None
     out = []
     for row in ranked:
         windows = (row.get("usage") or {}).get("windows") or {}
@@ -176,11 +273,14 @@ def target_choices(rows: list, account: str, *, shares, session: str = "") -> li
     return out
 
 
-def _why(target: dict, limits: dict, now: float) -> str:
-    """为什么推荐这个号（一句，放进括号里）。"""
+def target_why(target: dict, limits: dict, now: float) -> str:
+    """为什么挑这个号（一句，放进括号里、写进日志）：先后照 use_first_key。"""
+    from cca.api.usage import use_first_key  # noqa: PLC0415
+
+    reason = "有重置卡" if use_first_key(target, now)[0] != float("inf") else "周额度较早重置"
     if roomy(target, limits, now):
-        return "余量充足、周额度较早重置的订阅号"
-    return "各号余量都不多，这个周额度最早重置"
+        return f"余量充足、{reason}"
+    return f"各号余量都不多，这个号{reason}"
 
 
 def _until(seconds: float) -> str:
@@ -214,10 +314,10 @@ def advise(account: str, session: str, *, rows: list, shares, kind: str) -> dict
     resets = window.get("resets_at")
     percent = int(window.get("percent") or 0)
     when = f"{format_clock(resets)} 重置（{_until((resets or now) - now)}）"
-    target = pick_target(rows, account, limits=limits, shares=shares, now=now, session=session)
+    target = pick_target(rows, account, limits=limits, shares=shares, now=now)
     facts = ""
     if target is not None:
-        facts = (f"{target['profile']}（{_why(target, limits, now)}，5 小时已用 {_percent(target, 'five_hour', now)}、"
+        facts = (f"{target['profile']}（{target_why(target, limits, now)}，5 小时已用 {_percent(target, 'five_hour', now)}、"
                  f"7 天已用 {_percent(target, 'seven_day', now)}）")
     used = f"{account} 的 {WINDOW_LABELS[name]}额度已用 {percent}%，{when}。"
     # 撞墙后要等到哪个点：到阈值的窗口里最晚重置的那个（两个都快满时，只等短窗口会再撞一次）
@@ -275,7 +375,7 @@ def overview(rows: list, *, shares) -> dict:
     else:
         first, rest = ranked[0], [row["profile"] for row in ranked[1:]]
         text = (f"不在哪个号的会话里（看某个号：cca quota-hint <号>）。现在要换号的话，首选 {first['profile']}"
-                f"（{_why(first, thresholds(), now)}，5 小时已用 {_percent(first, 'five_hour', now)}、"
+                f"（{target_why(first, thresholds(), now)}，5 小时已用 {_percent(first, 'five_hour', now)}、"
                 f"7 天已用 {_percent(first, 'seven_day', now)}）"
                 + (f"，其次 {'、'.join(rest)}。" if rest else "。"))
     return {"account": "", "warn": False, "targets": [row["profile"] for row in ranked],
@@ -317,11 +417,11 @@ def _last_read(account: str, row: dict) -> float:
 
 
 def cached_rows() -> list:
-    """每号一行，全部走缓存和本地快照（不起 claude，不现取）。"""
+    """每号一行，全部走缓存和本地快照（不起 claude，不现取）：每个号取两者里新的那份（_with_cache）。"""
     from cca.account.model import discover_profiles  # noqa: PLC0415
     from cca.report import _fetch_list_rows  # noqa: PLC0415
 
-    return _fetch_list_rows(discover_profiles(), [], refresh=False)
+    return _with_cache(_fetch_list_rows(discover_profiles(), [], refresh=False))
 
 
 def account_rows(account: str) -> list:
@@ -331,37 +431,47 @@ def account_rows(account: str) -> list:
     每个会话每隔一会儿就跑一次，所以现取按号共享：拿锁、拿到锁后再看一眼别人是不是刚取过、
     取之前记一笔（失败了也不会每次重试）；同一个号不管开着几个会话，一段时间里最多现取一次。
     """
-    from cca.account.model import discover_profiles  # noqa: PLC0415
     from cca.config import USAGE_LIVE_TTL  # noqa: PLC0415
     from cca.report import _fetch_list_rows  # noqa: PLC0415
 
-    rows = _fetch_list_rows(discover_profiles(), [], refresh=False)
+    rows = cached_rows()
     mine = next((row for row in rows if row.get("profile") == account), None)
     if mine is None or mine.get("kind") == "api":
         return rows
     near = _near((mine.get("usage") or {}).get("windows") or {}, thresholds(), time.time())
     max_age = NEAR_FRESH_SECONDS if near else USAGE_LIVE_TTL
     if time.time() - _last_read(account, mine) <= max_age:
-        return _with_cache(rows, account)          # 别人刚取过（或刚试过）：只读，不起 claude
+        return rows                                # 别人刚取过（或刚试过）：只读，不起 claude
     with _refresh_slot(account) as got:
         if not got or time.time() - _last_read(account, mine) <= max_age:
-            return _with_cache(rows, account)
+            return rows
         _slot_path(account).with_suffix(".tried").touch()   # 先记一笔：取失败了也不会每次重试
         # 近的时候强制现取（缓存还没过 5 分钟也取）；远的时候按缓存规则，过期才取
         fresh = _fetch_list_rows([account], [account], refresh=near)
     return [fresh[0] if fresh and row.get("profile") == account else row for row in rows]
 
 
-def _with_cache(rows: list, account: str) -> list:
-    """快照之外，cca 现取写下的缓存要是更新，就用缓存那份（读文件，不起 claude）。"""
+def _with_cache(rows: list) -> list:
+    """每个号：本地快照之外，cca 现取写下的缓存要是更新，就用缓存那份（读文件，不起 claude）。
+
+    **每个号都要看**，不能只看当前号：别的号的本地快照只在那个号上有会话启动 / 结束时才更新，
+    可能是十几天前的（12-02 实测 b007 的快照是 11-19 的，重置时刻早过了，算成 0%），而 `cca ls`、
+    watchdog 每隔几分钟把所有号现取进缓存。只看快照的话，换号挑选框里各号全是 0%、周额度已用满的
+    b007 被标成「自动会选」，没快照的 005 干脆不出现；watchdog 选目标号也会选到撞墙的号。
+    """
     from cca.api.usage import read_usage_cache  # noqa: PLC0415
 
-    cached = read_usage_cache().get(account) or {}
+    cache = read_usage_cache()
 
     def newer(row: dict) -> dict:
         usage = row.get("usage") or {}
-        if (row.get("profile") != account or not isinstance(cached.get("windows"), dict)
-                or float(cached.get("fetched_at") or 0) <= float(usage.get("fetched_at") or 0)):
+        cached = cache.get(row.get("profile"))
+        try:
+            fresher = (isinstance(cached, dict) and isinstance(cached.get("windows"), dict)
+                       and float(cached.get("fetched_at") or 0) > float(usage.get("fetched_at") or 0))
+        except (TypeError, ValueError):
+            fresher = False                     # 缓存里这一条坏了：只影响这个号，用快照
+        if not fresher:
             return row
         return {**row, "usage": {**usage, "windows": cached["windows"],
                                  "fetched_at": cached["fetched_at"], "source": "cache"}}
@@ -373,7 +483,7 @@ def _session_kind(account: str, session: str) -> str:
     """这条会话是后台会话（bg）还是交互会话：看原号登记表。认不出当后台。"""
     if not session:
         return "bg"
-    from cca.session.attach import registry_entry  # noqa: PLC0415
+    from cca.session.native import registry_entry  # noqa: PLC0415
 
     return str(registry_entry(account, session).get("kind") or "bg")
 
@@ -393,9 +503,8 @@ def _ensure_watchdog(account: str) -> None:
 
 def cmd_quota_hint(args: list) -> int:
     """cca quota-hint [<号>] [--json] [--session <编号>]"""
-    from cca.account.model import discover_profiles, require_profile  # noqa: PLC0415
+    from cca.account.model import require_profile  # noqa: PLC0415
     from cca.errors import say  # noqa: PLC0415
-    from cca.report import _fetch_list_rows  # noqa: PLC0415
     from cca.session.push import shares_sessions  # noqa: PLC0415
 
     session, named = os.environ.get("CLAUDE_CODE_SESSION_ID") or "", ""
@@ -407,16 +516,18 @@ def cmd_quota_hint(args: list) -> int:
             session = next(words, "")
         elif not arg.startswith("-"):
             named = require_profile(arg, usage="cca quota-hint [<号>] [--json]")
+    from cca.session.native import current_account  # noqa: PLC0415
+
     account = named or current_account()
     if not account:
-        result = overview(_fetch_list_rows(discover_profiles(), [], refresh=False), shares=shares_sessions)
+        result = overview(cached_rows(), shares=shares_sessions)
     else:
         # 点了号、或者不在会话里：是人在终端里看，不是会话里的模型
         kind = "cli" if named or not session else _session_kind(account, session)
         rows = account_rows(account)
         session = "" if kind == "cli" else session
         result = advise(account, session, rows=rows, shares=shares_sessions, kind=kind)
-        result["targets"] = target_choices(rows, account, shares=shares_sessions, session=session)
+        result["targets"] = target_choices(rows, account, shares=shares_sessions)
         _ensure_watchdog(account)
     if "--json" in args:
         print(json.dumps(result, ensure_ascii=False))  # noqa: T201 - 给面板插件读的 JSON

@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import json
 import re
+import time
 
 from cca.config import PROFILE_RE, RESERVED_NAMES
 from cca.errors import die
-from cca.paths import accounts_root, credentials_file, global_config_file, profile_dir
+from cca.paths import (
+    accounts_root,
+    acp_marker_file,
+    credentials_file,
+    global_config_file,
+    profile_dir,
+)
 
 
 def valid_name(name: str) -> bool:
@@ -16,17 +23,25 @@ def valid_name(name: str) -> bool:
     return bool(re.match(PROFILE_RE, name)) and name not in RESERVED_NAMES and not name.endswith(".lock")
 
 def discover_profiles() -> list:
-    """~/.claude-accounts 下每个合法目录就是一个号，没有内置号。"""
+    """~/.claude-accounts 下每个合法目录就是一个 Claude Code 号（订阅号、API 号），没有内置号。
+
+    ACP 号（目录里有 .cca-acp.json）不算：它不是 Claude Code 的配置目录，起不了 claude；
+    要它们用 account.acp.discover()。
+    """
     root = accounts_root()
     if not root.is_dir():
         return []
-    return [p.name for p in sorted(root.iterdir()) if p.is_dir() and valid_name(p.name)]
+    return [p.name for p in sorted(root.iterdir())
+            if p.is_dir() and valid_name(p.name) and not acp_marker_file(p.name).is_file()]
 
 def require_profile(name, *, usage: str) -> str:
     """要落到某个号的命令都从这里取号：没写号直接报错，不做隐式选择。"""
     if not name:
         die(f"要写清哪个号。用法: {usage}")
     name = str(name)
+    if acp_marker_file(name).is_file():
+        die(f"{name} 是 ACP 号（agy 等），起不了 claude、也不能当换号的目标；"
+            '派活在对话里用 sideagent_send {account: "' + name + '"}')
     if not profile_dir(name).is_dir():
         die(f"profile {name} 不存在（{profile_dir(name)}）；先运行 cca add {name} 或 cca new {name}")
     return name
@@ -75,4 +90,10 @@ def has_subscription_login(name: str) -> bool:
     oauth = data.get("claudeAiOauth") if isinstance(data, dict) else None
     if not isinstance(oauth, dict):
         return False
+    # 刷新令牌在、没过期才算登录着：刷新失败时 Claude Code 会把两个令牌都清成空串（11-26 b005），
+    # 刷新令牌到了自己的有效期也就掉了（001 / 002）。读文件就能判断，不用为此起 claude auth status。
+    refresh = str(oauth.get("refreshToken") or "").strip()
+    if "refreshToken" in oauth:
+        expires = float(oauth.get("refreshTokenExpiresAt") or 0)
+        return bool(refresh) and (not expires or expires / 1000 > time.time())
     return bool(str(oauth.get("accessToken") or "").strip())

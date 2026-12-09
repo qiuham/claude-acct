@@ -209,11 +209,38 @@ class UsageViaHttpTest(HomeCase):
             self.assertNotIn("token", req.full_url)
             self.assertIsNone(req.data)
 
-    def test_expired_token_skips_http(self):
+    def test_expired_token_renewed_by_claude_then_http(self):
+        """令牌过期：起一次 claude -p /usage（Claude Code 续上令牌），再直接请求一次。"""
+        self.seed(expires_in=-60)
+        calls, opener = self.fake_open(body())
+
+        def renew(name, args, **_kw):
+            self.seed(name)                     # Claude Code 写回新令牌
+            return mock.Mock(returncode=0), ""
+        with opener, self.version(), mock.patch.object(usage, "_run_claude", side_effect=renew) as cli:
+            windows, why = usage.fetch_usage_live("b001")
+        self.assertEqual(cli.call_args.args[1][:2], ["-p", "/usage"])
+        self.assertEqual(len(calls), 1)         # 过期时不发请求；续上以后发一次
+        self.assertEqual((why, windows["five_hour"]["percent"]), ("", 41))
+
+    def test_renew_failure_not_retried_within_an_hour(self):
+        """续不上（例：登录失效，凭据没更新）：不发请求、写明原因；1 小时内不再起 claude。"""
+        self.seed(expires_in=-60)
+        calls, opener = self.fake_open(body())
+        with opener, self.version(), \
+                mock.patch.object(usage, "_run_claude", return_value=(mock.Mock(returncode=1), "")) as cli:
+            first = usage.fetch_usage_live("b001")
+            second = usage.fetch_usage_live("b001")
+        self.assertEqual(cli.call_count, 1)
+        self.assertEqual(calls, [])
+        self.assertEqual(first, ({}, "令牌过期，起 claude 也没续上（退出码 1）"))
+        self.assertEqual(second, ({}, "令牌过期（1 小时内起 claude 续过，没续上）"))
+
+    def test_renew_false_never_starts_claude(self):
         self.seed(expires_in=-60)
         calls, opener = self.fake_open(body())
         with opener, self.version(), mock.patch.object(usage, "_run_claude") as cli:
-            windows, why = usage.fetch_usage_live("b001")
+            windows, why = usage.fetch_usage_live("b001", renew=False)
         self.assertEqual(calls, [])
         cli.assert_not_called()
         self.assertEqual((windows, why), ({}, "令牌过期"))

@@ -316,7 +316,7 @@ def _check_session_tz(names: list, report: _Report, *, interactive: bool = True)
     if not interactive or not sys.stdin.isatty():
         report.warns.append("跳过强杀：这里没法交互确认；在终端里跑 cca doctor 会询问")
         return
-    answer = input(f"要强杀上面这些会话吗？（会中断它们）输入 y 或 yes 确认: ").strip().lower()
+    answer = input("要强杀上面这些会话吗？（会中断它们）输入 y 或 yes 确认: ").strip().lower()
     if answer not in ("y", "yes"):
         report.warns.append("已取消，没有杀任何会话")
         return

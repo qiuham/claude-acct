@@ -24,7 +24,8 @@ TOKEN = "sk-ant-oat01-FAKE"  # noqa: S105 - 假令牌
 
 
 class NoCliFallbackTest(unittest.TestCase):
-    """401、403、429、网络错、解析错、没令牌、令牌过期、没代理：都不起 claude，失败原因写对。"""
+    """401、403、429、网络错、解析错、没令牌、没代理：都不起 claude，失败原因写对。
+    令牌过期（凭据里的到期时刻已过）会起 claude 续令牌，见 test_resets.UsageViaHttpTest。"""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -86,7 +87,6 @@ class NoCliFallbackTest(unittest.TestCase):
             "网络错": ({}, {"opener": net}, "网络失败（OSError）"),
             "解析错": ({}, {"opener": bad}, "返回体解析不了"),
             "没令牌": ({"token": ""}, {}, "凭据里没有令牌"),
-            "令牌过期": ({"expires_in": -60}, {}, "令牌过期"),
             "没代理": ({}, {"env": {"CCA_PROXY": ""}}, "没有配置代理"),
         }
         for label, (seed, kw, want) in cases.items():
@@ -102,7 +102,6 @@ class NoCliFallbackTest(unittest.TestCase):
         for attr in ("_usage_via_cli", "_usage_from_report", "_usage_from_fixture"):
             self.assertFalse(hasattr(usage, attr), attr)
         src = Path(usage.__file__).read_text(encoding="utf-8")
-        self.assertNotIn('"/usage"', src)
         self.assertNotIn("allow_cli", src)
 
 

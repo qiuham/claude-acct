@@ -32,6 +32,8 @@ class ForkTest(unittest.TestCase):
              mock.patch.object(fork, "_name_taken", return_value=taken), \
              mock.patch.object(fork, "pick_account", return_value=target), \
              mock.patch("cca.report._fetch_list_rows", return_value=[]), \
+             mock.patch("cca.report._list_targets", return_value=[]), \
+             mock.patch.object(fork, "_target_problem", return_value=""), \
              mock.patch("cca.account.model.discover_profiles", return_value=[]), \
              mock.patch("cca.account.model.require_profile", side_effect=lambda name, **_k: name), \
              mock.patch("cca.session.push.shares_sessions", return_value=shares), \
@@ -78,6 +80,7 @@ class ForkTest(unittest.TestCase):
              mock.patch.object(fork, "_name_taken", return_value=""), \
              mock.patch.object(fork, "pick_account", return_value="b006"), \
              mock.patch("cca.report._fetch_list_rows", return_value=[]), \
+             mock.patch("cca.report._list_targets", return_value=[]), \
              mock.patch("cca.account.model.discover_profiles", return_value=[]), \
              mock.patch("cca.session.push.shares_sessions", return_value=True), \
              mock.patch("cca.session.push._run_claude",
@@ -88,13 +91,30 @@ class ForkTest(unittest.TestCase):
 
     def test_from_accepts_a_session_name(self):
         rows = [{"session_id": PARENT, "id": PARENT[:8], "name": "portfolio-base", "account": "b004", "running": True}]
-        with mock.patch("cca.session.attach.candidates", return_value=rows):
+        with mock.patch("cca.session.native.candidates", return_value=rows):
             self.assertEqual(fork.session_id_for("portfolio-base"), PARENT)
             self.assertEqual(fork.session_id_for("deadbeef"), "deadbeef")   # 找不到名字按编号处理
 
     def test_terminal_without_from_says_how(self):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}), self.assertRaises(SystemExit):
             fork.resolve_source("")
+
+    def test_auto_pick_skips_targets_that_fail_preflight(self):
+        """排第一的号预检不过（周额度其实已经用满）：换下一个，不分到撞墙的号上。"""
+        ranked = [{"profile": "b004"}, {"profile": "b003"}]
+        with mock.patch("cca.session.quota_hint.ranked_targets", return_value=ranked), \
+             mock.patch("cca.account.lifecycle.target_problem",
+                        side_effect=lambda n: "目标号额度已经用满" if n == "b004" else ""):
+            self.assertEqual(fork.pick_account([]), "b003")
+
+    def test_explicit_target_that_cannot_start_is_refused(self):
+        with mock.patch.object(fork, "_target_problem", return_value="目标号额度已经用满"), \
+             mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": PARENT}), \
+             mock.patch.object(fork, "resolve_source", return_value=(PARENT, "p", "/srv/repo")), \
+             mock.patch.object(fork, "_name_taken", return_value=""), \
+             mock.patch("cca.account.model.require_profile", side_effect=lambda name, **_k: name), \
+             self.assertRaises(SystemExit):
+            fork.cmd_fork(["x", "--to", "b004", "活"])
 
     def test_message_from_stdin(self):
         with mock.patch.object(sys, "stdin", mock.Mock(read=lambda: "很长的交办")):

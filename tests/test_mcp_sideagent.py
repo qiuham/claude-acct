@@ -16,8 +16,9 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
-from cca import mcp_sideagent  # noqa: E402
-from cca.session import inbox, jobs, sideagent  # noqa: E402
+from cca import accounts_api  # noqa: E402
+from cca.dispatch import inbox, jobs, sideagent  # noqa: E402
+from cca.dispatch import mcp_server as mcp_sideagent  # noqa: E402
 
 # 格式改了（一个 sideagent 一个文件夹）：sideagents 目录放在临时目录下一层，名单目录 sessions 和它同级
 
@@ -181,7 +182,7 @@ class ResolveTest(unittest.TestCase):
         with mock.patch.object(sideagent, "running", return_value=True), \
                 mock.patch.object(sideagent, "prepare", return_value=("ds#new", True)) as prepare:
             self.assertEqual(mcp_sideagent._route("ds", label="查日志", description="查日志",  # noqa: SLF001
-                                                  model="sonnet"), ("ds#new", True))
+                                                  model="sonnet"), ("ds#new", True, ""))
         prepare.assert_called_once_with("ds", context="", label="查日志", description="查日志", model="sonnet",
                                         caller_agent="")
 
@@ -189,7 +190,7 @@ class ResolveTest(unittest.TestCase):
         self._state("ds#a1b2c3", owner_session="会话-1")
         with mock.patch.object(sideagent, "running", return_value=True), \
                 mock.patch.object(sideagent, "prepare") as prepare:
-            self.assertEqual(mcp_sideagent._route("ds#a1b2c3"), ("ds#a1b2c3", False))  # noqa: SLF001
+            self.assertEqual(mcp_sideagent._route("ds#a1b2c3"), ("ds#a1b2c3", False, ""))  # noqa: SLF001
         prepare.assert_not_called()
 
     def test_exited_instance_is_resumed_from_its_session(self):
@@ -199,10 +200,56 @@ class ResolveTest(unittest.TestCase):
             "owner_session": "会话-1", "jobs": []}), encoding="utf-8")
         with mock.patch.object(sideagent, "running", return_value=False), \
                 mock.patch.object(sideagent, "transcript_exists", return_value=True), \
+                mock.patch.object(accounts_api, "unusable_reason", return_value=""), \
                 mock.patch.object(sideagent, "ensure", return_value=True) as ensure:
-            self.assertEqual(mcp_sideagent._route("ds#a1b2c3"), ("ds#a1b2c3", True))  # noqa: SLF001
+            self.assertEqual(mcp_sideagent._route("ds#a1b2c3"), ("ds#a1b2c3", True, ""))  # noqa: SLF001
         ensure.assert_called_once_with("ds#a1b2c3", cwd="/w", resume="s-123", label="查日志",
                                        description="", model="opus", caller_agent="agent-7")
+
+    def test_exited_instance_on_a_walled_account_resumes_elsewhere(self):
+        """原号额度用满：换一个同类的号，用同一段会话记录接着开（11-20 b007 撞墙，追问两次都失败）。"""
+        _rec(self.root, "b007#9f7501").write_text(json.dumps({
+            "account": "b007#9f7501", "session_id": "s-7", "cwd": "/w", "label": "kit", "model": "",
+            "owner_session": "会话-1", "jobs": []}), encoding="utf-8")
+        with mock.patch.object(sideagent, "running", return_value=False), \
+                mock.patch.object(sideagent, "transcript_exists", return_value=True), \
+                mock.patch.object(accounts_api, "unusable_reason", return_value="额度用满"), \
+                mock.patch.object(accounts_api, "move_target", return_value="b005") as move, \
+                mock.patch.object(sideagent, "_oneshot_name", return_value="b005#abc123"), \
+                mock.patch.object(sideagent, "ensure", return_value=True) as ensure:
+            self.assertEqual(mcp_sideagent._route("b007#9f7501")[:2], ("b005#abc123", True))  # noqa: SLF001
+        self.assertEqual(ensure.call_args.args[0], "b005#abc123")
+        self.assertEqual(ensure.call_args.kwargs["resume"], "s-7")
+        move.assert_called_once_with("b007")
+
+    def test_exited_instance_with_nowhere_to_go_tries_its_own_account(self):
+        """原号看着用不了、也没有同一种号能换：“用不了”可能是旧额度，先在原号上试，说明里写清。"""
+        _rec(self.root, "b007#9f7501").write_text(json.dumps({
+            "account": "b007#9f7501", "session_id": "s-7", "cwd": "/w", "owner_session": "会话-1",
+            "jobs": []}), encoding="utf-8")
+        with mock.patch.object(sideagent, "running", return_value=False), \
+                mock.patch.object(sideagent, "transcript_exists", return_value=True), \
+                mock.patch.object(accounts_api, "unusable_reason", return_value="额度用满") as why, \
+                mock.patch.object(accounts_api, "move_target", return_value=""), \
+                mock.patch.object(sideagent, "ensure", return_value=True) as ensure:
+            name, started, note = mcp_sideagent._route("b007#9f7501")  # noqa: SLF001
+        self.assertEqual((name, started), ("b007#9f7501", True))
+        self.assertIn("b007 看着用不了（额度用满）", note)
+        self.assertEqual(ensure.call_args.args[0], "b007#9f7501")
+        why.assert_called_once_with("b007")
+
+    def test_exited_instance_on_a_stopped_account_is_refused(self):
+        _rec(self.root, "b007#9f7501").write_text(json.dumps({
+            "account": "b007#9f7501", "session_id": "s-7", "cwd": "/w", "owner_session": "会话-1",
+            "jobs": []}), encoding="utf-8")
+        with mock.patch.object(sideagent, "running", return_value=False), \
+                mock.patch.object(sideagent, "transcript_exists", return_value=True), \
+                mock.patch.object(accounts_api, "stopped_reason", return_value="网关不可用"), \
+                mock.patch.object(sideagent, "ensure") as ensure, \
+                self.assertRaises(sideagent.SideagentError) as caught:
+            mcp_sideagent._route("b007#9f7501")  # noqa: SLF001
+        self.assertIn("已停用（网关不可用）", str(caught.exception))
+        ensure.assert_not_called()
 
     def test_exited_instance_without_record_is_an_error(self):
         with mock.patch.object(sideagent, "running", return_value=False), \
@@ -220,7 +267,7 @@ class ResolveTest(unittest.TestCase):
     def test_route_starts_new_when_nothing_runs(self):
         with mock.patch.object(sideagent, "running", return_value=False), \
                 mock.patch.object(sideagent, "prepare", return_value=("ds#new", True)) as prepare:
-            self.assertEqual(mcp_sideagent._route("ds"), ("ds#new", True))  # noqa: SLF001
+            self.assertEqual(mcp_sideagent._route("ds"), ("ds#new", True, ""))  # noqa: SLF001
         prepare.assert_called_once()
 
     def test_all_status_only_shows_this_session(self):
@@ -321,7 +368,7 @@ class JobLifecycleTest(unittest.TestCase):
         raise AssertionError(msg)
 
     def _send(self, ask_result, account="ds", *, started=False, running=True, busy=True, **arguments):
-        with mock.patch.object(mcp_sideagent, "_route", return_value=("ds#a", started)), \
+        with mock.patch.object(mcp_sideagent, "_route", return_value=("ds#a", started, "")), \
                 mock.patch.object(sideagent, "running", return_value=running), \
                 mock.patch.object(sideagent, "status", return_value={"busy": busy, "queued": 0}), \
                 mock.patch.object(sideagent, "ask", return_value=ask_result) as ask:
@@ -573,7 +620,8 @@ class AccountsTest(unittest.TestCase):
         return row
 
     def _run(self, rows, markers, keys):
-        with mock.patch("cca.account.model.discover_profiles", return_value=[r["profile"] for r in rows]), \
+        with mock.patch("cca.accounts_api.discover_profiles", return_value=[r["profile"] for r in rows]), \
+             mock.patch("cca.account.acp.discover", return_value=[]), \
              mock.patch("cca.report._fetch_list_rows", return_value=rows), \
              mock.patch("cca.account.store.read_marker",
                         side_effect=lambda name: (markers.get(name), None)), \
@@ -585,35 +633,44 @@ class AccountsTest(unittest.TestCase):
     def test_lists_names_family_and_quota(self):
         window = {"percent": 100, "resets_at": 0, "reset_passed": False}
         rows = [
-            self._row("003", "oauth", usage={"windows": {"five_hour": {"percent": 45, "resets_at": 0,
-                                                                        "reset_passed": False}}}),
-            self._row("002", "oauth", usage={"windows": {"seven_day": window}}),
-            self._row("ds", "api", provider="deepseek", api_label="api:deepseek", background={"running": 1}),
-            self._row("openai", "api", provider="generic", api_label="api:gateway.example.com"),
-            self._row("nokey", "api", provider="generic"),
+            self._row("003", "oauth", family="Claude",
+                      usage={"windows": {"five_hour": {"percent": 45, "resets_at": 0, "reset_passed": False}}}),
+            self._row("002", "oauth", family="Claude", usage={"windows": {"seven_day": window}}),
+            self._row("ds", "api", provider="deepseek", api_label="api:deepseek", background={"running": 1},
+                      model="deepseek-flash[1m]", family="DeepSeek"),
+            self._row("openai", "api", provider="generic", api_label="api:gateway.example.com",
+                      model="gpt-6-astra", family="GPT"),
+            self._row("nokey", "api", provider="generic", family="其他"),
         ]
-        markers = {"ds": {"env": {"ANTHROPIC_MODEL": "deepseek-flash[1m]"}},
-                   "openai": {"env": {"ANTHROPIC_MODEL": "gpt-6-astra"}}, "nokey": {}}
-        got = self._run(rows, markers, {"ds": "k", "openai": "k"})
+        got = self._run(rows, {}, {"ds": "k", "openai": "k"})
         self.assertEqual(got["003"]["family"], "Claude")
         self.assertEqual(got["003"]["five_hour_used"], "45%")
         self.assertTrue(got["003"]["usable"])
         self.assertFalse(got["002"]["usable"])
         self.assertIn("额度用满", got["002"]["why"])
         self.assertEqual((got["ds"]["family"], got["ds"]["running"]), ("DeepSeek", 1))
-        # GPT 号名字因人而异：按模型名认出家族，不靠号名
         self.assertEqual((got["openai"]["family"], got["openai"]["model"]), ("GPT", "gpt-6-astra"))
         self.assertEqual(got["openai"]["endpoint"], "api:gateway.example.com")
         self.assertFalse(got["nokey"]["usable"])
         self.assertEqual(got["nokey"]["why"], "没配 key")
 
+    def test_family_from_model_name_then_provider(self):
+        """GPT 号名字因人而异：按模型名认出家族，再看供应商，不靠号名；订阅号一律 Claude。"""
+        from cca.report import model_family  # noqa: PLC0415
+
+        self.assertEqual(model_family("api", "gpt-6-astra", "generic"), "GPT")
+        self.assertEqual(model_family("api", "", "deepseek"), "DeepSeek")
+        self.assertEqual(model_family("api", "", "generic"), "其他")
+        self.assertEqual(model_family("oauth", "", ""), "Claude")
+
     def test_no_accounts(self):
-        with mock.patch("cca.account.model.discover_profiles", return_value=[]):
+        with mock.patch("cca.accounts_api.discover_profiles", return_value=[]), \
+             mock.patch("cca.account.acp.discover", return_value=[]):
             self.assertIn("没有号", mcp_sideagent._tool_accounts({}))  # noqa: SLF001
 
 
 class AccountPriorityTest(unittest.TestCase):
-    """sideagent_accounts 的顺序就是推荐顺序：订阅号按周额度最早重置在前。"""
+    """sideagent_accounts 的顺序就是推荐顺序：订阅号有重置卡的在前，再按周额度最早重置。"""
 
     def test_subscriptions_by_weekly_reset_then_api_then_unusable(self):
         import time  # noqa: PLC0415
@@ -627,9 +684,23 @@ class AccountPriorityTest(unittest.TestCase):
 
         api = ({"name": "ds", "kind": "api 按量", "usable": True}, {})
         pairs = [sub("b001", 48), api, sub("001", 70, usable=False), sub("b004", 3), sub("b005", 120)]
-        ranked = mcp_sideagent._by_priority(pairs)  # noqa: SLF001
+        ranked = accounts_api._by_priority(pairs)  # noqa: SLF001
         self.assertEqual([e["name"] for e in ranked], ["b004", "b001", "b005", "ds", "001"])
         self.assertEqual([e.get("priority") for e in ranked], [1, 2, 3, None, None])
+
+    def test_reset_cards_come_before_weekly_reset(self):
+        import time  # noqa: PLC0415
+        from datetime import UTC, datetime  # noqa: PLC0415
+
+        now = time.time()
+        soon = datetime.fromtimestamp(now + 7 * 86400, tz=UTC).isoformat()
+        week = {"usage": {"windows": {"seven_day": {"percent": 50, "resets_at": now + 3 * 3600, "reset_passed": False}}}}
+        late = {"usage": {"windows": {"seven_day": {"percent": 50, "resets_at": now + 90 * 3600, "reset_passed": False}}},
+                "reset_cards": {"status": "cards", "count": 1, "first_expires_at": soon}}
+        pairs = [({"name": "b004", "kind": "claude 订阅", "usable": True}, week),
+                 ({"name": "b001", "kind": "claude 订阅", "usable": True}, late)]
+        ranked = accounts_api._by_priority(pairs)  # noqa: SLF001
+        self.assertEqual([(e["name"], e["priority"]) for e in ranked], [("b001", 1), ("b004", 2)])
 
 
 class StackDumpTest(unittest.TestCase):
@@ -640,7 +711,7 @@ class StackDumpTest(unittest.TestCase):
 
         code = (
             "import os, signal, threading, time\n"
-            "from cca import mcp_sideagent\n"
+            "from cca.dispatch import mcp_server as mcp_sideagent\n"
             "def parked():\n"
             "    time.sleep(30)\n"
             "threading.Thread(target=parked, daemon=True).start()\n"

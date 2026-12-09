@@ -225,8 +225,19 @@ def running_session_tz(name: str, proc_root: Path | None = None) -> list:
     return sorted(found)
 
 
-class LaunchBlocked(RuntimeError):
+class LaunchBlocked(RuntimeError):  # noqa: N818 - 名字是“被拦住”，不是程序错误
     """现在不能起会话（出口地区不支持、没配代理）。消息可以直接给用户看。"""
+
+
+def _pin_model(name: str) -> None:
+    """起会话前把订阅号的默认模型对回 cca 的设定（会话里的 /model 会改掉整个号的默认，见 model_pin）。"""
+    from cca.account import model_pin  # noqa: PLC0415
+    from cca.errors import note  # noqa: PLC0415
+
+    old = model_pin.enforce(name)
+    if old:
+        note(f"{name}: 默认模型被会话里的 /model 改成了 {old}，已按 cca 设定改回 {model_pin.intended_model(name)}"
+             f"（要改这个号的默认：cca model {name} --main <模型>）")
 
 
 def session_env(name: str) -> dict:
@@ -242,14 +253,15 @@ def session_env(name: str) -> dict:
         marker, _error = read_marker(name)
     proxy, proxy_unset = proxy_settings(marker, read_account_proxy(name))
     if proxy is None and proxy_unset and marker is None:
-        raise LaunchBlocked(
-            "没有配置代理：出口不明。先给这个号配代理："
-            f"cca set proxy {name} http://host:port；或设全局：cca set proxy --global http://host:port。"
-            "确认要走本机直连：cca set proxy <号> none。")
+        msg = ("没有配置代理：出口不明。先给这个号配代理："
+               f"cca set proxy {name} http://host:port；或设全局：cca set proxy --global http://host:port。"
+               "确认要走本机直连：cca set proxy <号> none。")
+        raise LaunchBlocked(msg)
     info = egress.probe_cached(proxy)
     if info and marker is None and info.get("country") and not regions.supported(info["country"]):
-        raise LaunchBlocked(f"出口在 {info['country']}（{info.get('ip') or '?'}），"
-                            "Claude 不支持这个地区，已阻止启动。")
+        msg = f"出口在 {info['country']}（{info.get('ip') or '?'}），Claude 不支持这个地区，已阻止启动。"
+        raise LaunchBlocked(msg)
+    _pin_model(name)
     env = build_env(name)
     # 语言固定 en_US，不依赖出口探测是否成功
     env["LANG"] = egress.default_locale()
@@ -264,9 +276,9 @@ def session_env(name: str) -> dict:
              if pid != os.getpid() and tz != env["TZ"]]
     if wrong:
         detail = "、".join(f"pid {pid}（{tz}）" for pid, tz in wrong[:3])
-        raise LaunchBlocked(
-            f"{name} 有正在跑的会话时区不对：{detail}，出口是 {env['TZ']}。"
-            "先运行 cca doctor 处理（它会列出这些会话并问是否强杀），再启动。")
+        msg = (f"{name} 有正在跑的会话时区不对：{detail}，出口是 {env['TZ']}。"
+               "先运行 cca doctor 处理（它会列出这些会话并问是否强杀），再启动。")
+        raise LaunchBlocked(msg)
     return env
 
 

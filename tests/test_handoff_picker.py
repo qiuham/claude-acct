@@ -29,8 +29,8 @@ def session(index: int, *, running: bool = False, movable: bool = True, reason: 
 def row(name: str, *, five: int = 10, seven: int = 20, kind: str = "oauth", logged_in: bool = True) -> dict:
     windows = {} if kind == "api" else {
         "five_hour": {"percent": five}, "seven_day": {"percent": seven}}
-    return {"profile": name, "kind": kind, "logged_in": logged_in,
-            "usage": {"windows": windows}, "background": {"running": 1}}
+    return {"profile": name, "kind": kind, "family": "DeepSeek" if kind == "api" else "Claude",
+            "logged_in": logged_in, "usage": {"windows": windows}, "background": {"running": 1}}
 
 
 class TtyOut(io.StringIO):
@@ -131,16 +131,16 @@ class AccountChoicesTest(unittest.TestCase):
     def test_target_reasons_and_percent(self):
         choices = {c.value: c for c in handoff_picker.target_choices(self.rows, "001", self.shares)}
         self.assertEqual(choices["001"].disabled, "这是源号")
-        self.assertEqual(choices["002"].disabled, "额度用满")
+        self.assertEqual(choices["002"].disabled, "额度到提醒点")
         self.assertIn("隔离号", choices["iso"].disabled)
         self.assertEqual(choices["out"].disabled, "没登录")
         self.assertIsNone(choices["003"].disabled)
         self.assertIn("5 小时 10%", choices["003"].title)
         self.assertIn("7 天 40%", choices["003"].title)
-        self.assertIsNone(choices["ds"].disabled)
+        self.assertEqual(choices["ds"].disabled, "不是同一种号、同一模型家族")   # 和自动换号同一条规则
 
     def test_targets_ordered_by_weekly_reset(self):
-        """订阅号按周额度最早重置排在前面，api 号在订阅号后面。"""
+        """能换的按自动换号的顺序（余量充足的里周额度最早重置的先用）排在前面，换不了的灰掉跟在后面。"""
         import time  # noqa: PLC0415
 
         def at(name: str, hours: float) -> dict:
@@ -320,16 +320,16 @@ class CmdHandoffTest(unittest.TestCase):
             lifecycle.cmd_handoff([])
         pair.assert_not_called()
 
-    def test_pair_picker_uses_ls_rows_and_shares_sessions(self):
+    def test_pair_picker_uses_watchdog_rows_and_shares_sessions(self):
         rows = [row("001"), row("002")]
         with mock.patch.object(lifecycle, "discover_profiles", return_value=["001", "002"]), \
-                mock.patch("cca.report.list_rows", return_value=rows) as listed, \
+                mock.patch("cca.session.quota_hint.cached_rows", return_value=rows) as listed, \
                 mock.patch.object(handoff_picker, "pick_pair", return_value=("001", "002")) as pair, \
                 mock.patch.object(lifecycle, "_refresh_usage_in_background") as refresh, \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(lifecycle._pick_handoff_pair(), ["001", "002"])  # noqa: SLF001
-        # 不等实时额度：只读本地快照，后台再刷
-        listed.assert_called_once_with(["001", "002"], cached_only=True)
+        # 不等实时额度：本地快照合上缓存（和 watchdog 同一份），后台再刷
+        listed.assert_called_once_with()
         refresh.assert_called_once_with(rows)
         pair.assert_called_once_with(rows, lifecycle.shares_sessions)
 

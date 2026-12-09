@@ -16,7 +16,8 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
-from cca import mcp_sideagent, plugin  # noqa: E402
+from cca.dispatch import mcp_server as mcp_sideagent  # noqa: E402
+from cca.dispatch import plugin  # noqa: E402
 
 
 class ProfilesTest(unittest.TestCase):
@@ -43,7 +44,6 @@ class ProfilesTest(unittest.TestCase):
         self.assertNotIn("wait", expected)
         self.assertEqual(expected.count("001"), 1)
         self.assertEqual(plugin.profiles(["--all"]), expected)
-        self.assertEqual(mcp_sideagent._target_profiles(["--all"]), expected)  # noqa: SLF001
 
     def test_register_is_idempotent_and_drops_legacy(self):
         path = self.home / ".claude-accounts" / "002" / ".claude.json"
@@ -116,4 +116,4 @@ class UpdateScopesTest(unittest.TestCase):
 
     def test_unreadable_record_updates_user_only(self):
         package = f"{plugin.PLUGIN_NAME}@{plugin.PLUGIN_MARKETPLACE}"
-        self.assertEqual(plugin._installed_scopes("003", package), [("user", None)])
+        self.assertEqual(plugin._installed_scopes("003", package), [("user", None)])  # noqa: SLF001

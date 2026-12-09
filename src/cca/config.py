@@ -39,6 +39,8 @@ SUBCOMMANDS = (
     "resume-bg",
     "sessions",
     "agents",
+    "accounts",
+    "session",
     "fork",
     "which",
     "sync",
@@ -68,6 +70,9 @@ PROXY_DISABLED = ("none", "off", "-")   # 空串表示"没配置"，不留默认
 PROXY_BUILTIN = "builtin"
 
 PROFILE_MARKER = ".cca-profile.json"
+# ACP 号（agy 等走 ACP 协议的代理程序）的清单：有它就是 ACP 号，不是 Claude Code 配置目录
+ACP_MARKER = ".cca-acp.json"
+ACP_USAGE_FILE = ".cca-acp-usage.json"   # ACP 号额度的缓存
 
 KEY_FILE = ".api-key"
 
@@ -190,11 +195,23 @@ SNAPSHOT_PREFER_SECONDS = USAGE_LIVE_TTL
 # 想更保守/更激进用 CCA_COMPACT_WINDOW_RATIO 覆盖（夹在 0.5 ~ 0.98）。
 COMPACT_WINDOW_RATIO = 0.9
 
-SUBSCRIPTION_LIVE_TTL = 300
+# 令牌过期时起的那次 `claude -p /usage` 只为让 Claude Code 续令牌，别的启动工作都省掉（都是文档里的正式开关）：
+#   --safe-mode：不加载插件、钩子、MCP、CLAUDE.md、技能，登录照常（--bare 不行：它不读订阅登录）
+#   --no-session-persistence：不存这次的对话记录，免得 /resume 里堆满 /usage
+#   ENABLE_CLAUDEAI_MCP_SERVERS=false：不去拉 claude.ai 上的 MCP 列表；DISABLE_AUTOUPDATER=1：不检查自动更新
+# 慢账号上起一次 CLI 要 10 秒以上（11-05 实测首刷 13 秒常超时），给 30 秒。
+# 续不上的号（例：登录已经失效）1 小时内不再起：看门狗每一轮都会来取额度。
+USAGE_RENEW_FLAGS = ("--safe-mode", "--no-session-persistence")
+USAGE_RENEW_ENV = {"ENABLE_CLAUDEAI_MCP_SERVERS": "false", "DISABLE_AUTOUPDATER": "1"}
+USAGE_RENEW_TIMEOUT = 30
+USAGE_RENEW_RETRY = 3600
+
+SUBSCRIPTION_LIVE_TTL = 6 * 3600   # 订阅状态（有效 / 取消 / 过期）很少变；登录与否直接读凭据文件
 
 # 订阅号的额度和重置卡：cca 直接请求 Claude Code 自己 /usage 用的接口（一个号不到 1 秒）。
 # cedar_ember=1 让返回体带上重置卡；skip_spend=1 不要花费明细。
-# 令牌过期或请求失败：这个号这次算没取到（显示本地快照并标出），不退回别的取法；cca 绝不调刷新接口。
+# 请求失败：这个号这次算没取到（显示本地快照并标出）。cca 绝不调刷新接口（刷新令牌只经 Claude Code 换）。
+# 例外是令牌过期：起一次 `claude -p /usage`，让 Claude Code 自己续上令牌，再直接请求一次（见 usage.fetch_usage_live）。
 OAUTH_USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
 OAUTH_USAGE_QUERY = "skip_spend=1"
 OAUTH_RESETS_QUERY = "cedar_ember=1&skip_spend=1"
@@ -205,6 +222,13 @@ OAUTH_PROFILE_SCOPE = "user:profile"
 
 # 重置卡在缓存里放多久（秒）；卡一天变不了几次，1 小时够新。--refresh 强制刷新
 RESETS_TTL = 3600
+
+# 用重置卡：照 Claude Code 2.1.329 自己用卡的请求（程序里的 cedar-ember 那段）。
+# POST {组织}/reset_rate_limits，体 {program, grant_id, request_id}；request_id 是这次用卡的编号，
+# 结果不明时拿同一个编号重发（推断：服务端按它去重，不会多扣一张）。地址的域名和鉴权推断同查卡，没核实。
+OAUTH_RESET_CLAIM_URL = "https://api.anthropic.com/api/organizations/{org}/reset_rate_limits"
+RESET_PROGRAM = "cedar_ember"
+RESET_CLAIM_TIMEOUT = 25
 
 SUBSCRIPTION_BILLING = {
     "apple_subscription": "apple",
@@ -330,7 +354,11 @@ WAIT_PRUNE_DAYS = 7
 WAIT_DETAIL_LABELS = {"session": "会话：", "prompt": "提示词：", "preview": "现在会看：",
                        "runner": "等待器：", "log": "日志：", "note": "", "result": ""}
 
-ADD_USAGE = """cca add —— 建号（订阅号 / API 号）
+ADD_USAGE = """cca add —— 建号（订阅号 / API 号 / ACP 号）
+
+ACP 号（agy 等走 ACP 协议的代理，只能派活，不能 cca <号> 起会话）:
+  cca add <name> --acp [--agent=agy] [--home=<目录>] [--family=Gemini] [-- agy acp --disable-telemetry]
+                                                        HOME 默认 <号目录>/home，登录凭据和会话都隔离在里面
 
 订阅号（OAuth）:
   cca add <name> [--email X] [--console] [--sso]        等价 new + login
@@ -380,6 +408,8 @@ key 的三种给法（从上到下越来越不留痕）:
 
 STATUS_USAGE = "cca status [<profile>] [--json]"
 
+RESET_USAGE = "cca reset <号> [--grant <卡编号>] [--request-id <编号>] [--yes]"
+
 AGENTS_USAGE = "cca agents [--all] [--json]"
 
 SESSIONS_USAGE = "cca sessions [--all] [--json] [--wide]"
@@ -397,6 +427,8 @@ cca set proxy --global <url|none>      给所有号设默认代理（写进 shel
 cca set proxy <profile> / --global     看当前值
 cca set tui fullscreen|default         所有号默认渲染模式（fullscreen 下鼠标能点面板）
 cca set summary <号> [模型|off|default]  sideagent 横条进度短语用这个号的哪个模型（默认 haiku）
+cca set off <号> [原因]                暂时停用这个号：sideagent 不派、换号和 cca fork 不选（配置、对话不动）
+cca set on <号>                        恢复
 
   单号设置优先于全局。none 表示明确直连，inherit 表示不注入、继承 shell 原值。
   全局会改写 shell 启动文件里的一段（bash: ~/.bashrc，zsh: ~/.zshrc，fish: config.fish）。
@@ -470,7 +502,18 @@ PROMPT_USAGE = """cca prompt [status|replace|restore] —— 把系统提示里�
       cca prompt restore  # 还原并停用
 """
 
+ACCOUNTS_USAGE = """cca accounts --json —— 能派活的号，按推荐顺序（给模型、给派活程序挑号用；人看用 cca ls）
+
+  每个号: name、kind（claude 订阅 / api 按量 / acp 订阅（agy））、family（Claude、DeepSeek、Gemini…）、
+  5 小时和 7 天已用、usable（能不能用）、why（不能用的原因）、running（在跑几个 sideagent）、priority"""
+SESSION_USAGE = """cca session find <编号或标题> [--account=<号>] --json —— 会话在哪个号、在不在跑
+cca session wake <编号或标题> [--account=<号>] --deliver=- —— 没在跑就在原号续上，再投一句（从标准输入读）
+
+  会话挂的号用不了（额度用满、没登录）就换一个能用的号唤醒，同一段对话接着跑。"""
+
 COMMAND_USAGE = {
+    "accounts": ACCOUNTS_USAGE,
+    "session": SESSION_USAGE,
     "set": SET_USAGE,
     "prompt": PROMPT_USAGE,
     "models": MODELS_USAGE,
@@ -504,6 +547,9 @@ COMMAND_USAGE = {
 
   看或改"这个号用哪些模型"。**不带号 = 只读汇总**（每个号一行）；写入必须写号，批量要 --all。
   改的是号级默认（新会话生效）；只想改一次，用 `cca <号> --model <slug>` 起会话。
+  订阅号的默认模型以 cca 的设定为准：`--main` 记下的，或 ~/.cca/defaults/settings.json 的 model。
+  会话里 /model 按 Enter 会改整个号的默认、传给之后换到这个号上的会话，所以 cca 起会话前会改回设定；
+  只想改当前会话，在 /model 里按 s。
   值原样收：slug（qwen/qwen3.8-27b:free）、~…-latest 别名、openrouter/free 路由都能填。
   --effort 写进 modelSettings[当前主模型]；--list 只读 OpenRouter 目录（公开、免 key，1 小时缓存）。
   例: cca model or --main openrouter/free
@@ -536,7 +582,7 @@ COMMAND_USAGE = {
   `cca quota-hint`（面板插件定时调）和 `cca <号>` 启动订阅号会话时会顺手拉起；订阅号上没有活着的
   后台会话、也没有待叫醒的条目时自己退出。
   规矩：
-    · 订阅号某个窗口到了提醒点（5 小时 95%、7 天 98%），这个号上还在干活的后台会话，在这一轮结束时
+    · 订阅号某个窗口到了提醒点（5 小时 95%、7 天 100%），这个号上还在干活的后台会话，在这一轮结束时
       搬走（编号、名字不变，后台任务会停掉，续上后会收到通知）。目标号的挑法同 cca quota-hint。
     · 已经撞墙的会话立刻搬，不看阈值也不看下面的例外。
     · 不搬：卡住的窗口不到 15 分钟就重置 · 会话闲了 30 分钟以上 · 会话里运行过 `cca handoff --stay`
@@ -617,9 +663,9 @@ COMMAND_USAGE = {
 
   一行一个号：身份 + 额度（5 小时 / 7 天，已用 % + 重置时刻）+ 重置卡 + 档位 + 订阅。
   额度默认实时取（5 分钟缓存）；--cached 只看本地快照，--refresh 强制刷新。
-  cca 直接请求 Claude Code 的 /usage 接口（一个号不到 1 秒）。没取到的号（令牌过期、限流、网络失败等）
-  显示 claude 本地快照（旧值标 ~，没有快照显示 -），表尾写明哪个号为什么没取到。cca 从不刷新令牌：令牌过期的号，
-  要等在这个号上开一次 Claude Code 会话、令牌续上后才能取到。
+  cca 直接请求 Claude Code 的 /usage 接口（一个号不到 1 秒）。令牌过期的号先起一次
+  claude -p /usage，让 Claude Code 自己续上令牌（这个号慢几秒；续上的令牌能用约 8 小时），再直接请求；cca 自己从不刷新令牌。
+  没取到的号（续不上、限流、网络失败等）显示 claude 本地快照（旧值标 ~，没有快照显示 -），表尾写明哪个号为什么没取到。
   重置卡 = 现在能用的额度重置卡：`2 · 22d`（总张数 · 最早一张到期还剩多久；1～8 天写 `3d 04h`，
   不到 1 天写 `5h 23m`；窄终端写到期日 `2 · 12-01`）、`0` 没有卡或没有领卡资格、`?` 没查到
   （没登录、令牌过期、网络失败、令牌没有 user:profile 权限）、`-` API 号。卡和额度来自同一个请求，
@@ -646,6 +692,7 @@ COMMAND_USAGE = {
 """,
     "login": """cca login <profile> [--email X|--console|--sso] —— 登录订阅号（自动带代理）
             cca login <api号> [--key <key>|--key-stdin] —— 换 API key（不动其它配置）
+            cca login <acp号> —— 登录 ACP 号（agy acp --login，带这个号的 HOME 和代理）
 
   订阅号登录成功后会自动补 hasCompletedOnboarding、继承其它号已信任的目录、注册 sideagent MCP。
 
@@ -696,8 +743,8 @@ COMMAND_USAGE = {
     "version": "cca version —— 打印版本（VERSION 文件）\n",
     "quota-hint": """cca quota-hint [<号>] [--json] [--session <完整会话编号>] —— 额度快满时换不换号、换到哪
 
-  在会话里（CLAUDE_CONFIG_DIR 指着哪个号）：那个号是订阅号、5 小时用到 95% 或 7 天用到 98% 时
-  （CCA_QUOTA_HINT_PERCENT / CCA_QUOTA_HINT_WEEKLY_PERCENT 可调）给提醒：推荐换到哪个号（订阅号里，两个窗口离提醒点都还差 15 个点以上的优先，其中周额度最早重置的）、
+  在会话里（CLAUDE_CONFIG_DIR 指着哪个号）：那个号是订阅号、5 小时用到 95% 或 7 天用满时
+  （CCA_QUOTA_HINT_PERCENT / CCA_QUOTA_HINT_WEEKLY_PERCENT 可调）给提醒：推荐换到哪个号（订阅号里，两个窗口离提醒点都还差 15 个点以上的优先，其中有重置卡的、再是周额度最早重置的）、
   怎么换（后台会话：cca handoff <目标号> --current；交互会话：退出后 cca <目标号> --resume <编号>）。
   给后台会话提醒的同时，替它预约有条件的叫醒：万一撞墙停下，额度重置后自动叫醒它接着做（只叫真撞墙停下的）。
   面板插件在会话里定时跑 --json（远时 5 分钟一次；离阈值 15 个百分点以内 2 分钟一次，额度超过 2 分钟就现取），

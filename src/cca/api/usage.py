@@ -19,17 +19,25 @@ from cca.api.oauth_usage import (
     has_profile_scope,
     oauth_block,
     parse_resets,
+    token_expired,
 )
 from cca.config import (
     RESETS_TTL,
     SNAPSHOT_PREFER_SECONDS,
     SUBSCRIPTION_LIVE_TTL,
     USAGE_LIVE_TTL,
+    USAGE_RENEW_ENV,
+    USAGE_RENEW_FLAGS,
+    USAGE_RENEW_RETRY,
+    USAGE_RENEW_TIMEOUT,
     USAGE_WINDOWS,
 )
 from cca.paths import (
     global_config_file,
+    renew_cache_file,
+    renew_lock_file,
     reset_cache_file,
+    state_dir,
     subscription_cache_file,
     usage_cache_file,
 )
@@ -188,12 +196,55 @@ def fetch_subscription_live(name: str) -> tuple:
 def read_subscription_cache() -> dict:
     return read_cache(subscription_cache_file())
 
+def _subscription_slot(name: str):
+    """同一个号同一时间只让一个进程去跑 claude auth status：拿不到锁返回 None（别人正在查，用缓存）。
+
+    每条会话的面板每几分钟跑一次 cca quota-hint，会话一多，同一个号会有好几个 claude 进程同时查；
+    令牌快过期时它们一起去刷新，刷新令牌一用就换，后到的被拒、Claude Code 随即清空凭据（11-26 b005 掉登录）。
+    """
+    path = state_dir() / "locks" / f"subscription-{name}.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a", encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def _fetch_subscription_once(name: str, *, force: bool, now: float) -> dict:
+    """拿到这个号的锁才查；拿到锁后再看一眼缓存（别人可能刚查过）。查不了返回空。"""
+    handle = _subscription_slot(name)
+    if handle is None:
+        return {}
+    try:
+        entry = read_subscription_cache().get(name)
+        if not force and isinstance(entry, dict) and _has_subscription_data(entry) \
+                and now - float(entry.get("fetched_at") or 0) < SUBSCRIPTION_LIVE_TTL:
+            return {**entry, "source": "cache"}
+        sub, _why = fetch_subscription_live(name)
+        return sub
+    finally:
+        handle.close()
+
+
 def live_subscriptions(names: list, *, force: bool) -> dict:
-    """取订阅信息，和 `live_usage` 同一套：TTL 内用缓存，过期的并行刷新。"""
+    """取订阅信息：TTL（6 小时）内用缓存，过期的并行刷新；同一个号同时只有一个进程在查。
+
+    凭据文件里已经看得出没登录的号不去查（起 claude auth status 只会白白触发一次刷新）。
+    """
+    from cca.account.model import has_subscription_login  # noqa: PLC0415
+
     cache = read_subscription_cache()
     now = time.time()
     result, need, updates = {}, [], {}
     for name in names:
+        if not has_subscription_login(name):
+            continue
         entry = cache.get(name)
         fresh = isinstance(entry, dict) and _has_subscription_data(entry) \
             and now - float(entry.get("fetched_at") or 0) < SUBSCRIPTION_LIVE_TTL
@@ -203,14 +254,18 @@ def live_subscriptions(names: list, *, force: bool) -> dict:
             need.append(name)
     if need:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(need)) as pool:
-            futures = {name: pool.submit(fetch_subscription_live, name) for name in need}
+            futures = {name: pool.submit(_fetch_subscription_once, name, force=force, now=now) for name in need}
             for name, future in futures.items():
                 try:
-                    sub, _why = future.result()
+                    sub = future.result()
                 except Exception:  # noqa: BLE001 - 线程里出什么事都不许拖垮面板
                     sub = {}
-                if _has_subscription_data(sub):
+                if sub.get("source") == "cache":
+                    result[name] = sub
+                elif _has_subscription_data(sub):
                     result[name] = updates[name] = {**sub, "fetched_at": now}
+                elif isinstance(cache.get(name), dict) and _has_subscription_data(cache[name]):
+                    result[name] = {**cache[name], "source": "cache"}   # 别人正在查：先用旧的
         merge_cache(subscription_cache_file(), updates)
     return result
 
@@ -244,9 +299,7 @@ def cached_resets(name: str, now: float | None = None) -> dict | None:
 def _wants_resets(name: str) -> bool:
     """快照比缓存新、本来可以不查额度时，要不要还是查一次：令牌能查卡、没过期、卡的缓存已经旧了。"""
     oauth = oauth_block(name)
-    expires = oauth.get("expiresAt")
-    expired = isinstance(expires, (int, float)) and expires / 1000 <= time.time()
-    return has_profile_scope(oauth) and not expired and cached_resets(name) is None
+    return has_profile_scope(oauth) and not token_expired(oauth) and cached_resets(name) is None
 
 
 def _usage_via_http(name: str) -> tuple:
@@ -265,19 +318,51 @@ def _usage_via_http(name: str) -> tuple:
     return windows, ("" if windows else "返回里没有额度窗口")
 
 
-def fetch_usage_live(name: str) -> tuple:
+def _renew_token(name: str) -> str:
+    """令牌过期：起一次 `claude -p /usage`，让 Claude Code 自己续上令牌。续上返回空串，没续上返回原因。
+
+    cca 不调刷新接口：刷新会换掉刷新令牌，只让 Claude Code 换，免得和这个号上的会话抢。
+    同一个号同时只有一个 cca 在续：拿到锁以后先再看一次，别人已经续上就不起。
+    续不上的号 USAGE_RENEW_RETRY 秒内不再起（看门狗每一轮都会来取额度）。
+    """
+    tried = read_cache(renew_cache_file()).get(name)
+    if isinstance(tried, dict) and time.time() - float(tried.get("fetched_at") or 0) < USAGE_RENEW_RETRY:
+        return "令牌过期（1 小时内起 claude 续过，没续上）"
+    try:
+        renew_lock_file(name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with renew_lock_file(name).open("a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not token_expired(oauth_block(name)):
+                return ""
+            result, reason = _run_claude(name, ["-p", "/usage", *USAGE_RENEW_FLAGS],
+                                         timeout=USAGE_RENEW_TIMEOUT, extra_env=USAGE_RENEW_ENV)
+            if not token_expired(oauth_block(name)):
+                return ""
+    except OSError as exc:
+        return f"令牌过期（续令牌的锁打不开：{exc}）"
+    merge_cache(renew_cache_file(), {name: {"fetched_at": time.time()}})
+    if result is not None and result.returncode != 0:
+        reason = f"退出码 {result.returncode}"
+    return f"令牌过期，起 claude 也没续上（{reason or '凭据没有更新'}）"
+
+
+def fetch_usage_live(name: str, *, renew: bool = True) -> tuple:
     """实时额度：直接请求 /api/oauth/usage（一个号不到 1 秒）：`(windows, 失败原因)`。
 
-    令牌过期（401/403）、限流（429）、网络失败、返回体解析不了、没配代理、凭据里没有令牌，都不退回别的取法：
+    令牌过期且 `renew`：先起一次 `claude -p /usage` 让 Claude Code 续上令牌（_renew_token），再直接请求一次；
+    续上的令牌能用大约 8 小时，这期间这个号又只走快的那条路。
+    限流（429）、网络失败、返回体解析不了、没配代理、凭据里没有令牌：不退回别的取法，
     这个号这次就算"实时额度没取到"，原因照实带回，调用方显示本地快照并标出来（失败时不拿旧缓存兜底）。
-    cca 不调刷新接口（刷新会换掉刷新令牌，把这个号上正在跑的会话踢下线）：令牌过期的号，
-    要等在这个号上开一次 Claude Code 会话、令牌续上后才能取到。
     测试/离线：`CCA_OAUTH_USAGE_FILE` 是 HTTP 那一步的桩。
     """
     marker = read_marker(name)[0] if profile_kind(name) == "api" else None
     if marker is not None:
         return {}, "API 号不查额度"
     windows, why = _usage_via_http(name)
+    if not windows and renew and token_expired(oauth_block(name)):
+        why = _renew_token(name)
+        if not why:
+            windows, why = _usage_via_http(name)
     return (windows, "") if windows else ({}, why)
 
 
@@ -314,7 +399,8 @@ def live_usage(names: list, *, force: bool) -> tuple:
             need.append(name)
     if need:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(need)) as pool:
-            futures = {name: pool.submit(fetch_usage_live, name) for name in need}
+            # 只补卡的号不为补卡去起 claude 续令牌（_wants_resets 已经排除了令牌过期的号）
+            futures = {name: pool.submit(fetch_usage_live, name, renew=name not in cards_only) for name in need}
             for name, future in futures.items():
                 try:
                     windows, why = future.result()
@@ -368,6 +454,25 @@ def weekly_reset_key(windows: dict, now: float | None = None) -> float:
     if not resets or week.get("reset_passed") or resets <= now:
         return float("inf")
     return float(resets)
+
+
+def use_first_key(row: dict, now: float | None = None) -> tuple:
+    """几个都能用的订阅号先用谁（越小越先）：**手上有重置卡的先用**，卡越早到期越先；再按周额度早重置。
+
+    重置卡到期就作废，而且要等号撞到额度才能用（cca reset <号>）：先把有卡的号用满，卡才用得上。
+    没卡的号之间照旧 weekly_reset_key。row 是 `cca ls --json` 那样的一行（reset_cards、usage.windows）。
+    """
+    now = time.time() if now is None else now
+    cards = row.get("reset_cards") or {}
+    expires = float("inf")
+    if cards.get("status") == "cards" and cards.get("count"):
+        try:
+            expires = datetime.fromisoformat(str(cards.get("first_expires_at"))).timestamp()
+        except ValueError:
+            expires = float("inf") - 1          # 有卡但到期时间读不出：仍排在没卡的号前面
+        if expires <= now:
+            expires = float("inf")
+    return (expires, weekly_reset_key((row.get("usage") or {}).get("windows") or {}, now))
 
 
 def usage_roominess(snap: dict):

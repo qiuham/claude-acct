@@ -35,16 +35,15 @@ import threading
 import uuid
 from contextlib import redirect_stderr
 
+from cca import accounts_api as accounts
+from cca.dispatch import attach, backends, inbox, jobs, plugin, sideagent
 from cca.errors import die, say
-from cca.paths import global_config_file, mcp_stack_file
-from cca.session import attach, backends, inbox, jobs, sideagent
+from cca.paths import mcp_stack_file
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "sideagents"
 SERVER_VERSION = "0.1.0"
 SERVER_KEY = "sideagents"
-# 订阅号某个窗口用到这么多就算满，派不了活
-FULL_PERCENT = 100
 
 TOOLS = [
     {
@@ -162,8 +161,8 @@ TOOLS = [
     },
     {
         "name": "sideagent_accounts",
-        "description": ("列出本机能派活的号（不起进程）：号名、类型（claude 订阅号 / api 按量号）、"
-                        "模型家族（Claude、DeepSeek、GPT 等）和模型名、订阅号 5 小时和 7 天已用百分比、"
+        "description": ("列出本机能派活的号（不起进程）：号名、类型（claude 订阅号 / api 按量号 / acp 订阅号，例如 agy）、"
+                        "模型家族（Claude、DeepSeek、GPT、Gemini 等）和模型名、订阅号和 ACP 号（agy）5 小时和 7 天已用百分比、"
                         "额度满没满、后台在跑几个。号名因人而异，派活前用它查，别照搬例子里的名字。"
                         "sideagent_send 的 account 就填这里的 name。"
                         "排序即推荐顺序：能用的订阅号在前，按周额度从早到晚重置排，priority 1 最先用"
@@ -180,6 +179,54 @@ TOOLS = [
         },
     },
 ]
+
+
+# ---------------------------------------------------------------- 实例模式
+# ACP 后端把本服务交给 ACP 代理（agy）时设 CCA_INSTANCE=<实例名>：这时只给一个工具，
+# 让 sideagent 中途给派它的主会话发消息（claude 实例用自带的 SendMessage 做同一件事）。
+
+INSTANCE_ENV = "CCA_INSTANCE"
+INSTANCE_TOOLS = [{
+    "name": "sideagent_send",
+    "description": ("给派你来的主会话发一条消息：中途汇报或提问（卡住了要它拿主意、发现会影响它计划的问题、"
+                    "长任务的阶段进展）。这一轮的最终回答会自动交回，不用用它发。第一行写清楚是什么事，少发。"),
+    "inputSchema": {"type": "object",
+                    "properties": {"message": {"type": "string", "description": "要发给主会话的话"}},
+                    "required": ["message"]},
+}]
+
+
+def _instance() -> str:
+    return os.environ.get(INSTANCE_ENV) or ""
+
+
+def _tool_report(arguments: dict) -> str:
+    """实例模式的 sideagent_send：存进主会话的收件箱，再推到它的消息套接字；推不到面板会来取。"""
+    name = _instance()
+    text = str(arguments.get("message") or "").strip()
+    if not text:
+        return "要给 message"
+    state = sideagent._read_state(name)  # noqa: SLF001
+    owner = {"pid": state.get("owner_pid"), "proc_start": state.get("owner_proc_start"),
+             "session": state.get("owner_session")}
+    entry = sideagent.resolve_owner(sideagent._caller_sessions(), owner) if owner["session"] else {}  # noqa: SLF001
+    session = str(entry.get("sessionId") or owner["session"] or "")
+    if not session:
+        return "不知道派你来的主会话是谁，发不了"
+    job = f"msg-{uuid.uuid4().hex[:8]}"
+    body = (f'<sideagent-message from="{name}">\n{text}\n</sideagent-message>\n'
+            f'（sideagent {name} 中途发来的；回它用 sideagent_send {{account: "{name}", message: ...}}）')
+    path = inbox.post(session, {"key": inbox.key_of(name, job), "name": name, "job": job, "status": "message",
+                                "text": body, "sender": "", "instance_name": name,
+                                "caller_agent": str(state.get("caller_agent") or "")})
+    if path is None:
+        return "没存上（同一条已经在收件箱里）"
+    if inbox.push(path, str(entry.get("messagingSocketPath") or "")):
+        return "已送到主会话"
+    return "主会话现在收不到，已存进它的收件箱，它的面板会来取"
+
+
+INSTANCE_HANDLERS = {"sideagent_send": _tool_report}
 
 
 def cmd_mcp(args: list) -> int:
@@ -218,8 +265,9 @@ def serve() -> int:
 
     # 本会话挂上的原生会话：后台线程定时同步进面板读的文件，面板就不用每次刷新起进程
     stop_sync = threading.Event()
-    threading.Thread(target=backends.sync_loop, args=(stop_sync, jobs.my_session),
-                     daemon=True, name="sideagent-sync").start()
+    if not _instance():
+        threading.Thread(target=backends.sync_loop, args=(stop_sync, jobs.my_session),
+                         daemon=True, name="sideagent-sync").start()
     workers: list = []
     for line in sys.stdin:
         if not line.strip():
@@ -272,7 +320,7 @@ def handle(request: dict) -> dict | None:
     if method == "ping":
         return _ok(request_id, {})
     if method == "tools/list":
-        return _ok(request_id, {"tools": TOOLS})
+        return _ok(request_id, {"tools": INSTANCE_TOOLS if _instance() else TOOLS})
     if method == "tools/call":
         return _call(request_id, request.get("params") or {})
     return _error(request_id, -32601, f"不支持的方法: {method}")
@@ -285,7 +333,7 @@ def _call(request_id, params: dict) -> dict:
     complaints = io.StringIO()
     try:
         with redirect_stderr(complaints):
-            text = TOOL_HANDLERS[name](_named_by_label(name, arguments))
+            text = (INSTANCE_HANDLERS if _instance() else TOOL_HANDLERS)[name](_named_by_label(name, arguments))
     except KeyError:
         return _error(request_id, -32602, f"不存在的工具: {name}")
     except SystemExit:
@@ -374,24 +422,34 @@ def _running_instances(account: str) -> list:
 
 def _route(account: str, context: str = "", label: str = "", *, description: str = "",  # noqa: PLR0913
            model: str = "", caller_agent: str = "") -> tuple:
-    """这句话交给哪个 sideagent：返回（实例名，是不是新起的）。
+    """这句话交给哪个 sideagent：返回（实例名，是不是新起的，要告诉派活人的一句说明，例如换了号）。
 
     号名（ds）= 派新活：一律新开实例，上下文从零开始（像 Agent）。
     实例全名（ds#ff2832）= 追问：在跑就交给它；已经退出就用它的会话记录接着开（像 SendMessage）。
     """
     if "#" not in account:
-        return sideagent.prepare(account, context=context, label=label, description=description, model=model,
-                            caller_agent=caller_agent)
+        stopped = accounts.stopped_reason(account)
+        if stopped:
+            message = f"{account} 已停用（{stopped}）：换一个号，sideagent_accounts 看哪些能用"
+            raise sideagent.SideagentError(message)
+        name, started = sideagent.prepare(account, context=context, label=label, description=description,
+                                          model=model, caller_agent=caller_agent)
+        return name, started, ""
     if not _owned(account):
         message = f"{account} 不是本会话派的，看不到也发不了"
         raise sideagent.SideagentError(message)
     if sideagent.running(account):
-        return account, False
-    return account, _revive(account)
+        return account, False, ""
+    return _revive(account)
 
 
-def _revive(name: str) -> bool:
-    """已经退出的实例：用它的 claude 会话记录接着开，同一个名字、上下文还在。"""
+def _revive(name: str) -> tuple:
+    """已经退出的实例：用它的 claude 会话记录接着开，上下文还在。返回（接着开的实例名，是不是新起的，说明）。
+
+    原号能用就在原号、用原名字；原号看着用不了就换一个同类的号（新名字），对话记录照样接上。
+    没有能换的号时仍在原号上试（“用不了”可能是旧额度数据，试一下起不来会照常报错），说明里写清；
+    原号被 `cca set off` 停用了就不试。
+    """
     record = _read_job_exact(name)
     session = str(record.get("session_id") or "")
     if not session:
@@ -401,11 +459,29 @@ def _revive(name: str) -> bool:
     if not sideagent.transcript_exists(name, session):
         msg = f"{name}: 会话记录 {session} 在 {sideagent.account_of(name)} 号里找不到了，没法接着开"
         raise sideagent.SideagentError(msg)
-    return sideagent.ensure(name, cwd=str(record.get("cwd") or ""), resume=session,
-                       label=str(record.get("label") or ""),
-                       description=str(record.get("description") or ""),
-                       model=str(record.get("model") or ""),
-                       caller_agent=str(record.get("caller_agent") or ""))
+    account = sideagent.account_of(name)
+    # 原号起不了会话（额度用满、没登录）就换号接着开，规则和 watchdog 换号同一条。11-20 algo-design 的
+    # b007#9f7501 撞了 5 小时额度，追问两次都在 b007 上接着开、都失败，只好另派一个，上下文全丢
+    stopped = accounts.stopped_reason(account)
+    if stopped:
+        msg = f"{name}: {account} 已停用（{stopped}），没法接着开；派新活请换一个号"
+        raise sideagent.SideagentError(msg)
+    why = accounts.unusable_reason(account)
+    spare = accounts.move_target(account) if why else ""
+    target = sideagent._oneshot_name(spare) if spare else name  # noqa: SLF001
+    started = sideagent.ensure(target, cwd=str(record.get("cwd") or ""), resume=session,
+                               label=str(record.get("label") or ""),
+                               description=str(record.get("description") or ""),
+                               model=str(record.get("model") or ""),
+                               caller_agent=str(record.get("caller_agent") or ""))
+    if spare:
+        note = (f"{account} 现在用不了（{why}），已换到 {spare} 用同一段会话记录接着开（上下文还在）；"
+                f"以后追问用新名字 {target}。")
+    elif why:
+        note = f"{account} 看着用不了（{why}），也没有同一种号、同一模型家族的号可换：先在 {account} 上试。"
+    else:
+        note = ""
+    return target, started, note
 
 
 def _status_of(name: str) -> dict:
@@ -440,7 +516,7 @@ def _send_job(arguments: dict) -> str:
     if mode not in ("queue", "interject"):
         return "mode 只能是 queue 或 interject"
     was_running = "#" in account and sideagent.running(account)
-    name, started = _route(account, context=str(arguments.get("context") or ""),
+    name, started, note = _route(account, context=str(arguments.get("context") or ""),
                             label=str(arguments.get("name") or ""),
                             description=str(arguments.get("description") or ""),
                             model=str(arguments.get("model") or ""),
@@ -455,8 +531,9 @@ def _send_job(arguments: dict) -> str:
             "notify": bool(arguments.get("notify", True)),
             "interject": interject,
         })
-        return _send_reply(name, job, info, interject=interject,
-                           new="#" not in account, resumed=started and not was_running)
+        reply = _send_reply(name, job, info, interject=interject,
+                            new="#" not in account, resumed=started and not was_running)
+        return f"{note}\n{reply}" if note else reply
     try:
         result = sideagent.ask(name, message, timeout, notify=bool(arguments.get("notify")),
                           interject=interject, keep=keep)
@@ -494,24 +571,13 @@ def _send_to_session(key: str, message: str, account: str) -> str:
     if not entry.get("messagingSocketPath"):
         return "找不到本会话的登记条目，对方回话没处送；重启会话后再试"
     sender = {**entry, "account": sideagent._owner_account()}  # noqa: SLF001
-    result = attach.message(key, message, sender, account=account, usable=_unusable_reason)
+    result = attach.message(key, message, sender, account=account)
     if result.get("error"):
         return str(result["error"])
     where = f"{result['account']}/{result['session_id'][:8]}（{result['label'] or '无标题'}）"
     how = "没在跑，已唤醒并送到" if result["woke"] else "在跑，已送到"
     return (f"{where}{how}。它的回话会作为跨会话消息回到这里；没有挂上，它的进度不会进本会话。"
             "还要说就再用同样的 session 发。")
-
-
-def _unusable_reason(name: str) -> str:
-    """这个号现在能不能起会话：能用返回空串，不能用返回原因（额度用满、没登录、没配 key）。"""
-    from cca.report import _fetch_list_rows, _list_targets  # noqa: PLC0415 - 只在要唤醒时用
-
-    rows = _fetch_list_rows([name], _list_targets([name], cached_only=False), refresh=False)
-    if not rows:
-        return "读不到这个号"
-    entry = _account_entry(rows[0])
-    return "" if entry.get("usable") else str(entry.get("why") or "用不了")
 
 
 def _send_direct(name: str, message: str, backend: backends.Backend) -> str:
@@ -527,7 +593,7 @@ def _tool_attach(arguments: dict) -> str:
     key = str(arguments.get("session") or "").strip()
     account = str(arguments.get("account") or "").strip()
     if not key:
-        rows = attach.candidates([account] if account else None)
+        rows = accounts.candidates([account] if account else None)
         if not rows:
             return "本机没有能挂上的会话"
         return json.dumps([{k: row[k] for k in ("account", "id", "name", "kind", "cwd", "state")}
@@ -594,90 +660,11 @@ def _all_status() -> str:
     return "\n".join(rows) if rows else "本会话没有sideagent在跑"
 
 
-def _model_family(kind: str, model: str, provider: str) -> str:
-    """号用的模型家族：订阅号一律 Claude；api 号看模型名，再看供应商。"""
-    if kind != "api":
-        return "Claude"
-    text = f"{model} {provider}".lower()
-    for word, family in (("deepseek", "DeepSeek"), ("gpt", "GPT"), ("claude", "Claude"),
-                         ("gemini", "Gemini"), ("qwen", "Qwen"), ("kimi", "Kimi"), ("glm", "GLM")):
-        if word in text:
-            return family
-    return "其他"
-
-
-def _account_entry(row: dict) -> dict:
-    """`cca ls` 的一行 → 给模型看的一条：只留挑号要用的字段。"""
-    from cca.account.store import read_api_key, read_marker  # noqa: PLC0415 - 只在列号时用
-    from cca.report import format_clock  # noqa: PLC0415
-
-    name = row["profile"]
-    kind = row["kind"]
-    model = ""
-    if kind == "api":
-        model = str(((read_marker(name)[0] or {}).get("env") or {}).get("ANTHROPIC_MODEL") or "")
-    entry = {"name": name, "kind": "api 按量" if kind == "api" else "claude 订阅",
-             "family": _model_family(kind, model, str(row.get("provider") or ""))}
-    if model:
-        entry["model"] = model
-    if kind == "api":
-        entry["endpoint"] = row.get("api_label") or row.get("base_url") or ""
-        entry["usable"] = bool(read_api_key(name))
-        if not entry["usable"]:
-            entry["why"] = "没配 key"
-    else:
-        windows = (row.get("usage") or {}).get("windows") or {}
-        full = False
-        for key, label in (("five_hour", "five_hour_used"), ("seven_day", "seven_day_used")):
-            window = windows.get(key)
-            if not window:
-                continue
-            percent = 0 if window.get("reset_passed") else int(window.get("percent") or 0)
-            entry[label] = f"{percent}%"
-            entry[label.replace("_used", "_resets")] = format_clock(window.get("resets_at"))
-            full = full or percent >= FULL_PERCENT
-        entry["usable"] = bool(row.get("logged_in")) and not full
-        if not row.get("logged_in"):
-            entry["why"] = "没登录"
-        elif full:
-            entry["why"] = "额度用满，等重置"
-    background = row.get("background") or {}
-    entry["running"] = int(background.get("running") or 0)
-    return entry
-
-
 def _tool_accounts(arguments: dict) -> str:  # noqa: ARG001 - 没有参数
-    from cca.account.model import discover_profiles  # noqa: PLC0415
-    from cca.report import _fetch_list_rows, _list_targets  # noqa: PLC0415
-
-    names = discover_profiles()
-    if not names:
+    rows = accounts.accounts()
+    if not rows:
         return "本机没有号：先用 cca add / cca login 加一个"
-    # 和 cca ls 同一套数据：额度走它的 5 分钟缓存，取不到就用本地快照
-    rows = _fetch_list_rows(names, _list_targets(names, cached_only=False), refresh=False)
-    return json.dumps(_by_priority([(_account_entry(row), row) for row in rows]), ensure_ascii=False)
-
-
-def _by_priority(pairs: list) -> list:
-    """能用的订阅号排最前，按周额度从早到晚重置，并标 priority（1 最先用）；再是 api 号；用不了的最后。
-
-    同样能用时先用周额度早重置的号：它剩下的额度到点就作废，晚重置的号留着不会跑。
-    """
-    from cca.api.usage import weekly_reset_key  # noqa: PLC0415
-
-    def key(pair: tuple) -> tuple:
-        entry, row = pair
-        api = entry["kind"] != "claude 订阅"
-        return (not entry.get("usable"), api,
-                float("inf") if api else weekly_reset_key((row.get("usage") or {}).get("windows") or {}))
-
-    ranked = [entry for entry, _ in sorted(pairs, key=key)]
-    rank = 0
-    for entry in ranked:
-        if entry.get("usable") and entry["kind"] == "claude 订阅":
-            rank += 1
-            entry["priority"] = rank
-    return ranked
+    return json.dumps(rows, ensure_ascii=False)
 
 
 def _tool_result(arguments: dict) -> str:
@@ -690,14 +677,10 @@ def _tool_result(arguments: dict) -> str:
 
 def _caller_context(max_chars: int = 4000) -> str:
     """主会话最近的对话摘要：给sideagent补上它看不到的背景。"""
-    from pathlib import Path  # noqa: PLC0415
-
-    folder = os.environ.get("CLAUDE_CONFIG_DIR") or ""
     session_id = _my_session() or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
-    if not folder or not session_id:
+    path = accounts.transcript_in(session_id) if session_id else None
+    if path is None:
         return ""
-    encoded = "-" + str(Path.cwd()).strip("/").replace("/", "-")
-    path = Path(folder) / "projects" / encoded / f"{session_id}.jsonl"
     try:
         lines = path.read_text(encoding="utf-8").splitlines()[-200:]
     except OSError:
@@ -842,7 +825,7 @@ def register(profile: str):
     command = shutil.which("cca")
     if not command:
         return None
-    path = global_config_file(profile)
+    path = accounts.global_config(profile)
     data = _read_json(path)
     servers = data.setdefault("mcpServers", {})
     # 旧名字留下的注册清掉，别让一个号挂两个服务
@@ -855,32 +838,13 @@ def register(profile: str):
 
 
 def _install(args: list) -> int:
-    profiles = _target_profiles(args)
+    profiles = plugin.profiles(args)
     for profile in profiles:
         path = register(profile)
         if path is None:
             die("找不到 cca 可执行文件，没法写进 MCP 配置")
         say(f"{profile}: 已注册 {SERVER_KEY}（{path}）—— 重启该号的会话后生效")
     return 0
-
-
-def _target_profiles(args: list) -> list:
-    from pathlib import Path  # noqa: PLC0415
-
-    if "--all" in args:
-        # 和 cca ls 同一套列号方式：不把 .cache、wait 这类目录算进来，001 也不会算两遍
-        from cca.account.model import discover_profiles  # noqa: PLC0415
-
-        return discover_profiles()
-    for index, item in enumerate(args):
-        if item.startswith("--profile="):
-            return [item.split("=", 1)[1]]
-        if item == "--profile" and index + 1 < len(args):
-            return [args[index + 1]]
-    folder = os.environ.get("CLAUDE_CONFIG_DIR") or ""
-    if not folder:
-        die("不知道是哪个号：用 --profile <号>，或在某个号的会话里运行")
-    return [Path(folder).name]
 
 
 def _read_json(path) -> dict:

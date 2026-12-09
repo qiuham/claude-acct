@@ -24,9 +24,10 @@ from sidehelp import use_temp_root, write_roster, write_state  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
-from cca import mcp_sideagent  # noqa: E402
 from cca.config import SIDEAGENT_KEEP_DAYS  # noqa: E402
-from cca.session import attach, backends, roster, sideagent  # noqa: E402
+from cca.dispatch import attach, backends, roster, sideagent  # noqa: E402
+from cca.dispatch import mcp_server as mcp_sideagent  # noqa: E402
+from cca.session import native  # noqa: E402
 
 DAY = 86400
 SESSION = "6b6dd1ed-90aa-433f-b4ce-95584e83d015"
@@ -49,10 +50,10 @@ class AttachMNTest(unittest.TestCase):
         row = {"account": "003", "id": "6b6dd1ed", "session_id": SESSION, "name": "exp-a",
                "kind": "background", "cwd": "/w", "state": "idle", "running": True}
         self.alive = {"主会话-A", "主会话-B"}
-        for patcher in (mock.patch.object(attach, "candidates", return_value=[row]),
-                        mock.patch.object(attach, "registry_entry",
+        for patcher in (mock.patch.object(native, "candidates", return_value=[row]),
+                        mock.patch.object(native, "registry_entry",
                                           return_value={"sessionId": SESSION, "status": "idle", "jobId": ""}),
-                        mock.patch.object(attach, "transcript", return_value=self.transcript),
+                        mock.patch.object(native, "transcript", return_value=self.transcript),
                         mock.patch.object(attach, "card", return_value="卡片"),
                         mock.patch.object(roster, "owner_alive",
                                           side_effect=lambda data: data.get("session") in self.alive)):
@@ -114,7 +115,7 @@ class AttachMNTest(unittest.TestCase):
         # 目标会话其实是 主会话-A 派出的 sideagent（它自己的 claude 会话）：只有一个主人，不能挂上
         write_state("ds#a1b2c3", kind="spawned", session_id=SESSION)
         write_roster("主会话-A", {"ds#a1b2c3": "spawned"})
-        with mock.patch.object(attach, "session_name", return_value=""):
+        with mock.patch.object(attach.accounts, "session_name", return_value=""):
             result = attach.attach(SESSION, _owner("主会话-B", 22))
         self.assertEqual(result["error"], "这是 主会话-A 派出的 sideagent，不能挂上")
         self.assertFalse(sideagent._state_path(NAME).exists())  # noqa: SLF001
@@ -238,7 +239,7 @@ class OwnershipTest(unittest.TestCase):
             msg = "不真起"
             raise OSError(msg)
 
-        with mock.patch.object(sideagent, "profile_dir", return_value=Path("/")), \
+        with mock.patch.object(native, "profile_dir", return_value=Path("/")), \
                 mock.patch.object(sideagent, "_ensure_inbound_setting"), \
                 mock.patch.object(sideagent, "running", return_value=False), \
                 mock.patch.object(sideagent.subprocess, "Popen", side_effect=fake_popen), \

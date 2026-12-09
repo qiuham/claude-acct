@@ -52,15 +52,10 @@ DAY_SECONDS = 86400
 
 
 def _pid_alive(pid) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    from cca.proc import pid_alive  # noqa: PLC0415 - 线程号不算活进程（见 cca.proc）
+
+    return pid_alive(pid)
+
 
 def _roster_sessions(name: str) -> list:
     """回退判据：daemon/roster.json 里 pid 仍存活的 worker，状态记 unknown。
@@ -414,13 +409,28 @@ def _tail_custom_title(path: Path) -> str:
 def session_name(path: Path | None) -> str:
     """一条会话的名字（规范取法，全仓只此一份）。
 
-    对话记录里最后一个 `custom-title`（/rename 或 -n 设的）；没有就用最后一个 `ai-title` / `agent-name`；
+    Claude Code 存的 `<会话目录>/custom-title.json` 优先；没有就是对话记录里最后一个 `custom-title`
+    （/rename 或 -n 设的）；再没有就用最后一个 `ai-title` / `agent-name`；
     都没有返回空串。换行和连续空白压成一个空格。先只读尾部找 custom-title，找不到再整份扫（有缓存）。
     """
     if path is None:
         return ""
-    name = _tail_custom_title(path) or _scan_transcript(path).get("title") or ""
+    name = _sidecar_title(path) or _tail_custom_title(path) or _scan_transcript(path).get("title") or ""
     return " ".join(str(name).split())
+
+
+def _sidecar_title(path: Path) -> str:
+    """Claude Code 自己存的会话名：`<会话目录>/custom-title.json`（/rename、面板改名都写它）。
+
+    比对话记录里的 custom-title 准：原生 fork 会把子会话的名字写进父会话的记录（11-09
+    routine-offline-gemini 分出 dagset-safe 后，记录末尾成了 dagset-safe，cca 续跑时又拿它 /rename，
+    名字来回变了好几次）；面板里改的名字（例如改错别字）也只在这里。
+    """
+    try:
+        data = json.loads((path.parent / path.stem / "custom-title.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    return str(data.get("customTitle") or "") if isinstance(data, dict) else ""
 
 
 def _user_text(rec: dict) -> str:
@@ -1086,9 +1096,7 @@ def push_session_once(profile: str, sid: str, prompt: str, cwd: str, **hooks) ->
     before = wait_last_conversation_stamp(profile, sid)
     workdir = cwd if cwd and Path(cwd).is_dir() else None
     # 有原名：启动提示换成 /rename（CC 否则按提示词自动起名覆盖原名），prompt 续上后以消息送到
-    from cca.session.attach import (
-        resume_launch,  # noqa: PLC0415 - attach 顶部不导入本模块，延迟避免循环
-    )
+    from cca.session.native import resume_launch  # noqa: PLC0415 - native 顶部导入本模块，延迟避免循环
     path = session_transcript(profile_dir(profile), sid)
     full = path.stem if path is not None else sid
     launch, pending = resume_launch(profile, full, prompt, path=path)
@@ -1110,7 +1118,7 @@ def push_session_once(profile: str, sid: str, prompt: str, cwd: str, **hooks) ->
         return _push_failure(result, text, lowered)
     error = ""
     if pending:
-        from cca.session.attach import deliver_after_resume  # noqa: PLC0415
+        from cca.session.native import deliver_after_resume  # noqa: PLC0415
 
         # 基线保持推之前取的那个：/rename 写的是 system 记录，WAIT_BOOKKEEPING_TYPES 已经滤掉，
         # 不会被当成"动了"；投递之后再取基线会把投递那句话触发的一轮（含撞额度）吞进基线。
@@ -1215,14 +1223,11 @@ def _stop_bg_one(name: str, *, force: bool, exclude_ids=()) -> tuple:
 
 def _current_job() -> tuple:
     """执行这条命令的后台会话：(号, 短 id)；不在后台会话里返回 ("", "")。"""
+    from cca.session.native import current_account  # noqa: PLC0415 - native 顶部导入本模块
+
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")[:8]
-    folder = os.environ.get("CLAUDE_CONFIG_DIR", "")
-    if not sid or not folder:
-        return "", ""
-    for name in discover_profiles():
-        if profile_dir(name).resolve() == Path(folder).resolve():
-            return name, sid
-    return "", ""
+    name = current_account()
+    return (name, sid) if sid and name else ("", "")
 
 
 def _stop_bg_all(*, force: bool) -> int:
@@ -1322,7 +1327,7 @@ def cmd_resume_bg(args: list) -> int:
     if flags.get("--dry-run"):
         say(f"共 {len(items)} 条（--dry-run：没动手）")
         return 0
-    from cca.session.attach import (  # noqa: PLC0415
+    from cca.session.native import (  # noqa: PLC0415
         deliver_after_resume,
         registry_entry,
         resume_quietly,

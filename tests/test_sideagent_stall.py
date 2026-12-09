@@ -23,8 +23,8 @@ import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录�
 
 from cca import env  # noqa: E402
 from cca.account import store  # noqa: E402
-from cca.session import sideagent  # noqa: E402
-from cca.session import sideagent_server as server_mod  # noqa: E402
+from cca.dispatch import sideagent  # noqa: E402
+from cca.dispatch import sideagent_server as server_mod  # noqa: E402
 
 os.environ.setdefault("CCA_WATCHDOG_AUTOSTART", "0")   # 子进程里跑 cca 时别真的拉起换号常驻进程
 
@@ -40,7 +40,7 @@ def _retry(attempt=2, status=504, **extra) -> str:
 
 class StallDefaultTest(unittest.TestCase):
     def test_default_is_900(self):
-        code = "from cca.session import sideagent; print(sideagent.STALL_SECONDS)"
+        code = "from cca.dispatch import sideagent; print(sideagent.STALL_SECONDS)"
         environ = {k: v for k, v in os.environ.items() if k != "CCA_SIDEAGENT_STALL"}
         environ["PYTHONPATH"] = str(REPO / "src")
         out = subprocess.run([sys.executable, "-c", code], env=environ, capture_output=True,
@@ -48,7 +48,7 @@ class StallDefaultTest(unittest.TestCase):
         self.assertEqual(out.stdout.strip(), "900")
 
     def test_env_overrides(self):
-        code = "from cca.session import sideagent; print(sideagent.STALL_SECONDS)"
+        code = "from cca.dispatch import sideagent; print(sideagent.STALL_SECONDS)"
         environ = {**os.environ, "CCA_SIDEAGENT_STALL": "42", "PYTHONPATH": str(REPO / "src")}
         out = subprocess.run([sys.executable, "-c", code], env=environ, capture_output=True,
                              text=True, check=True)

@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
-from cca.session import roster, sideagent
+from cca.dispatch import roster, sideagent
 
 
 def use_temp_root(case) -> Path:

@@ -6,7 +6,7 @@ README 讲怎么用；这里记机制和文件格式，给改代码、排查疑�
 
 ### 两种 sideagent
 
-`cca/session/backends.py` 定义后端接口（发话、状态、结果、停、打断、同步），两个实现：
+`cca/dispatch/backends.py` 定义后端接口（发话、状态、结果、停、打断、同步），两个实现：
 
 - **派出的**（spawned）：cca 起的常驻进程 `cca sideagent serve`（`sideagent_server.py`），claude 官方 stream-json 模式。
 - **挂上的**（attached）：Claude Code 自己跑的原生会话（`attach.py`），我们只读它的对话记录、往它的消息套接字发话。

@@ -15,7 +15,8 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
-from cca.session import sideagent  # noqa: E402
+from cca.dispatch import sideagent  # noqa: E402
+from cca.session import native  # noqa: E402
 
 
 class SessionChainTest(unittest.TestCase):
@@ -28,7 +29,7 @@ class SessionChainTest(unittest.TestCase):
         self.sessions.mkdir()
         self.alive = set()
         self.patches = [
-            mock.patch.object(sideagent, "TRANSCRIPTS_DIR", root / "projects"),
+            mock.patch.object(native, "PROJECTS_DIR", root / "projects"),
             mock.patch.object(sideagent, "_pid_alive", lambda pid: pid in self.alive),
             mock.patch.object(sideagent, "_session_dirs", lambda first: [first]),
         ]
@@ -101,7 +102,7 @@ class CcaLineageTest(unittest.TestCase):
             (side / "lineage.jsonl").write_text(
                 json.dumps({"from": "old", "to": "new", "by": "watchdog"}) + "\n"
                 + json.dumps({"from": "same", "to": "same"}) + "\n", encoding="utf-8")
-            with mock.patch.object(sideagent, "TRANSCRIPTS_DIR", root / "projects"), \
+            with mock.patch.object(native, "PROJECTS_DIR", root / "projects"), \
                     mock.patch.object(sideagent, "SIDEAGENT_DIR", side):
                 sideagent._continued_cache.clear()  # noqa: SLF001
                 self.assertEqual(sideagent.session_chain("old"), ["old", "new"])

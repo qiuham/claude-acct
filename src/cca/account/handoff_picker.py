@@ -54,7 +54,7 @@ def _ago(item: dict) -> str:
 
 def _last_ask(item: dict) -> str:
     """人最后交给这个会话的那句话；读不到就空着。"""
-    from cca.session.attach import last_ask  # noqa: PLC0415 - attach 很重，用到才导入
+    from cca.session.native import last_ask  # noqa: PLC0415 - attach 很重，用到才导入
 
     try:
         return last_ask(item["full"])
@@ -148,15 +148,6 @@ def _account_line(row: dict, note: str) -> str:
     return f"{clip(row['profile'], PICKER_ACCOUNT_WIDTH)}  {quota}{('  ' + note) if note else ''}"
 
 
-def _full(row: dict) -> bool:
-    """订阅号有一个窗口用满了就算满；api 号没有额度，不算。"""
-    from cca.session.watchdog import has_room  # noqa: PLC0415 - watchdog 顶部导入本模块族，延迟破环
-
-    if row.get("kind") == "api":
-        return False
-    return not has_room((row.get("usage") or {}).get("windows") or {})
-
-
 def source_choices(rows: list, shares) -> list:
     """源号选项：隔离号灰掉；每行写后台在跑几条。"""
     choices = []
@@ -172,27 +163,26 @@ def source_choices(rows: list, shares) -> list:
 
 
 def target_choices(rows: list, source: str, shares) -> list:
-    """目标号选项：源号自己、隔离号、额度用满的、没登录的订阅号都灰掉并写原因。
+    """目标号选项：和 watchdog 换号同一条规则（quota_hint.move_problem），换不过去的灰掉并写原因。
 
-    排序：订阅号在前，按周额度从早到晚重置（到点作废的额度先花掉）；api 号按量计费，排在后面。
+    能换的按 ranked_targets 的顺序排在前面（第一个就是不指定号时自动挑的那个），灰掉的跟在后面。
     """
-    from cca.api.usage import weekly_reset_key  # noqa: PLC0415 - 只在选目标号时用
+    import time  # noqa: PLC0415
 
-    rows = sorted(rows, key=lambda row: (row.get("kind") == "api",
-                                         weekly_reset_key((row.get("usage") or {}).get("windows") or {})))
-    choices = []
+    from cca.account import off  # noqa: PLC0415
+    from cca.session.quota_hint import move_problem, ranked_targets, thresholds  # noqa: PLC0415
+
+    now, limits = time.time(), thresholds()
+    ranked = ranked_targets(rows, source, limits=limits, shares=shares, now=now)
+    names = {row["profile"] for row in ranked}
+    mine = next((row for row in rows if row["profile"] == source), None)
+    stopped = off.read()
+    choices = [questionary.Choice(title=_account_line(row, ""), value=row["profile"]) for row in ranked]
     for row in rows:
-        name = row["profile"]
-        reason = None
-        if name == source:
-            reason = "这是源号"
-        elif not shares(name):
-            reason = "隔离号，对话不和别的号共用"
-        elif _full(row):
-            reason = "额度用满"
-        elif row.get("kind") != "api" and not row.get("logged_in"):
-            reason = "没登录"
-        choices.append(questionary.Choice(title=_account_line(row, ""), value=name, disabled=reason))
+        if row["profile"] in names:
+            continue
+        reason = move_problem(row, mine, limits=limits, shares=shares, now=now, stopped=stopped) or "源号是隔离号"
+        choices.append(questionary.Choice(title=_account_line(row, ""), value=row["profile"], disabled=reason))
     return choices
 
 
@@ -208,7 +198,7 @@ def pick_pair(rows: list, shares) -> tuple | None:
     source = _select("从哪个号搬走", source_choices(rows, shares))
     if source is None:
         return None
-    target = _select(f"搬到哪个号（从 {source}；订阅号按周额度最早重置排在前面）",
+    target = _select(f"搬到哪个号（从 {source}；第一个是自动换号会挑的）",
                      target_choices(rows, source, shares))
     if target is None:
         return None

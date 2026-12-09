@@ -52,6 +52,12 @@ def oauth_block(name: str) -> dict:
     return oauth if isinstance(oauth, dict) else {}
 
 
+def token_expired(oauth: dict) -> bool:
+    """凭据里的访问令牌是不是已经过了到期时刻（没写到期时刻的不算过期）。"""
+    expires = oauth.get("expiresAt")
+    return isinstance(expires, (int, float)) and expires / 1000 <= time.time()
+
+
 def has_profile_scope(oauth: dict) -> bool:
     """令牌带不带 `user:profile`：没有就不查重置卡。"""
     scopes = oauth.get("scopes")
@@ -138,8 +144,7 @@ def fetch_oauth_usage(name: str, *, with_resets: bool) -> dict:  # noqa: PLR0911
     token = str(oauth.get("accessToken") or "")
     if not token:
         return {"body": None, "status": None, "reason": "凭据里没有令牌"}
-    expires = oauth.get("expiresAt")
-    if isinstance(expires, (int, float)) and expires / 1000 <= time.time():
+    if token_expired(oauth):
         return {"body": None, "status": 401, "reason": "令牌过期"}
     override = os.environ.get("CCA_OAUTH_USAGE_FILE")   # 测试/离线：不联网，读文件
     if override:

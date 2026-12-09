@@ -42,7 +42,7 @@ def _taken_over_name(session_id: str) -> str:
 
     挂上的可以有好几个主人：只要有一个还在，就算被挂上（规则 7：发给所有活着的主人，谁先答算谁的）。
     """
-    from cca.session import roster, sideagent  # noqa: PLC0415 - 没被挂上时尽量少导入
+    from cca.dispatch import roster, sideagent  # noqa: PLC0415 - 没被挂上时尽量少导入
 
     root = sideagent.SIDEAGENT_DIR
     if not session_id or not root.is_dir():
@@ -61,7 +61,7 @@ def _taken_over_name(session_id: str) -> str:
 
 def _still_taken(name: str) -> bool:
     """等的时候还有没有主人挂着它：都放手了（state.json 写了 finished_at 或没了）就不再替人做主。"""
-    from cca.session import sideagent  # noqa: PLC0415
+    from cca.dispatch import sideagent  # noqa: PLC0415
 
     state = sideagent._read_state(name)  # noqa: SLF001
     return bool(state) and not state.get("finished_at")

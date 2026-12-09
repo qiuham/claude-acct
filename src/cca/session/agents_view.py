@@ -11,7 +11,7 @@ import time
 from contextlib import suppress
 
 from cca.config import AGENTS_RECENT_DAYS, AGENTS_TIMEOUT
-from cca.session import attach
+from cca.session import native
 from cca.session.watchdog import hits_limit, last_assistant_in
 
 DEAD_STATES = ("stopped", "failed", "ended")
@@ -28,7 +28,7 @@ def is_alive(row: dict) -> bool:
     if state in DEAD_STATES:
         return False
     # 没有 pid 的 blocked / waiting / idle 是早就没进程的旧登记（如 4 天前的 Login expired），不算活着
-    return bool(row.get("pid")) or state in attach.RUNNING_STATES
+    return bool(row.get("pid")) or state in native.RUNNING_STATES
 
 
 def merge(rows: list) -> list:
@@ -37,14 +37,16 @@ def merge(rows: list) -> list:
     活着的那份为准（号 = 它现在所在的号）；都没活着的取最近的那份。
     `also_on` 记其余登记所在的号（旧号上的 stopped 之类），方便对照。
     """
-    ordered = sorted(rows, key=lambda one: one.get("started_at") or 0, reverse=True)   # 新的在前，平手时取新
+    # 新的在前；都没活着时 stopped 的排后（多半是换号、误搬留下的旧登记，别拿它盖住真正挂着的那份）
+    ordered = sorted(rows, key=lambda one: (one.get("state") != "stopped", one.get("started_at") or 0),
+                     reverse=True)
     groups: dict = {}
     for row in ordered:
         groups.setdefault(row["session_id"] or f"{row['account']}:{row['id']}", []).append(row)
     out = []
     for group in groups.values():
         alive = [one for one in group if is_alive(one)]
-        chosen = attach.one_per_session(alive)[0] if alive else group[0]   # 活着的里挑最像在用的那条
+        chosen = native.one_per_session(alive)[0] if alive else group[0]   # 活着的里挑最像在用的那条
         others = sorted({one["account"] for one in group if one["account"] != chosen["account"]})
         out.append({**chosen, "alive": bool(alive), "also_on": others})
     return out
@@ -79,19 +81,25 @@ def _moved_from(row: dict, moves: dict) -> str:
     return source if source and target == row.get("account") else ""
 
 
-def _active_at(row: dict) -> float:
-    """最后活动：对话记录的修改时间；找不到就用登记的起始时间。"""
-    path = attach.transcript(row["session_id"]) if row.get("session_id") else None
+def _active_at(row: dict, cutoff: float = 0.0) -> float:
+    """最后活动：最后一次真有人说话或模型回话的时刻；找不到就用对话记录修改时间、再不行用登记的起始时间。
+
+    修改时间比 cutoff 还早的不用细读（真正的活动只会更早），省得每条都读文件末尾。
+    """
+    path = native.transcript(row["session_id"]) if row.get("session_id") else None
     if path is not None:
         with suppress(OSError):
-            return path.stat().st_mtime
+            mtime = path.stat().st_mtime
+            if mtime < cutoff:
+                return mtime
+            return native.last_activity(row["session_id"]) or mtime
     return float(row.get("started_at") or 0)
 
 
 def _priority(row: dict) -> int:
     if row["state"] in ATTENTION_STATES:
         return 0
-    if row["state"] in attach.RUNNING_STATES:
+    if row["state"] in native.RUNNING_STATES:
         return 1
     return 2
 
@@ -102,24 +110,24 @@ def _doing(row: dict) -> str:
     if text and text not in STATE_WORDS:
         return " ".join(text.split())
     sid = row.get("session_id") or ""
-    return attach.last_line(sid) or attach.last_ask(sid)
+    return native.last_line(sid) or native.last_ask(sid)
 
 
 def build(*, show_all: bool = False, now: float | None = None, accounts: list | None = None) -> dict:
     """总表：{"rows": [...], "failed": [取不到的号], "hidden": 默认范围外被略去的条数}。"""
     now = time.time() if now is None else now
-    rows, failed = attach.candidates_checked(accounts, timeout=AGENTS_TIMEOUT)
+    rows, failed = native.candidates_checked(accounts, timeout=AGENTS_TIMEOUT)
     merged = merge(rows)
     moves = recent_moves(now)
-    for row in merged:
-        row["active_at"] = _active_at(row)
-        row["moved_from"] = _moved_from(row, moves)
     cutoff = now - AGENTS_RECENT_DAYS * DAY_SECONDS
+    for row in merged:
+        row["active_at"] = _active_at(row, cutoff)
+        row["moved_from"] = _moved_from(row, moves)
     shown = [row for row in merged if show_all or row["alive"] or row["active_at"] >= cutoff]
     for row in shown:
         # 撞额度：活着但停在额度错误上，要人换号，算「要处理」
-        if row["alive"] and row["state"] not in attach.RUNNING_STATES and row["session_id"]:
-            path = attach.transcript(row["session_id"])
+        if row["alive"] and row["state"] not in native.RUNNING_STATES and row["session_id"]:
+            path = native.transcript(row["session_id"])
             if hits_limit(last_assistant_in(path)):
                 row["state"] = "quota"
         row["title"] = row["name"] or row["id"]

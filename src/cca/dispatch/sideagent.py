@@ -34,8 +34,8 @@ import uuid
 from contextlib import suppress
 from pathlib import Path
 
+from cca import accounts_api
 from cca.errors import die, note, say
-from cca.paths import profile_dir
 
 SIDEAGENT_DIR = Path("~/.cca/sideagents").expanduser()
 DEFAULT_IDLE_MINUTES = 30
@@ -59,7 +59,8 @@ EVENTS_KEEP_BYTES = 3_000_000
 # CC 重试时每次失败都会输出一行 api_retry，会刷新计时；900 秒没动静才是进程真的没反应。
 STALL_SECONDS = int(os.environ.get("CCA_SIDEAGENT_STALL", "900"))
 NOTIFY_RESULT_CHARS = 20000   # 回报里的结果最多带多少字（子代理带全文；太长的消息通道会拒）
-SERVE_CODE = "from cca.session.sideagent import serve; serve()"   # 守护进程的启动命令
+SERVE_CODE = "from cca.dispatch.sideagent import serve; serve()"   # 守护进程的启动命令
+ACP_SERVE_CODE = "from cca.dispatch.acp_server import serve; serve()"   # ACP 号的守护进程
 SUMMARY_INTERVAL = float(os.environ.get("CCA_SIDEAGENT_SUMMARY_INTERVAL", "30"))  # 进度短语多久写一次
 STREAM_CHARS_PER_TOKEN = 4   # 正在输出时估词元：4 个字符算 1 个
 STREAM_SAVE_EVERY = 50       # 估计值每涨这么多词元写一次状态
@@ -77,6 +78,7 @@ STREAM_ARGS = ("-p", "--input-format", "stream-json", "--output-format", "stream
 # 代码版本：常驻进程拆成了几个文件（sideagent_*.py），哪个改了都算新版本
 CODE_VERSION = hashlib.sha256(b"".join(
     path.read_bytes() for path in sorted([Path(__file__), Path(__file__).parent / "summary.py",
+                                          Path(__file__).parent / "acp_server.py",
                                           *Path(__file__).parent.glob("sideagent_*.py")])
 )).hexdigest()[:10]
 # sideagent自己消费的 flag，不传给 claude。
@@ -85,21 +87,15 @@ OWN_FLAGS = ("--cwd", "--idle", "--timeout", "--context")
 BOOL_FLAGS = ("--keep", "--json", "--interject")
 
 
-def _config_dir() -> Path:
-    """主会话的配置目录。sideagent 只能在 cca 起的会话里用，所以必须有这个变量。"""
-    folder = os.environ.get("CLAUDE_CONFIG_DIR") or ""
-    if not folder:
-        raise SystemExit("sideagent 只能在 cca 起的会话里用：当前没有 CLAUDE_CONFIG_DIR")
-    return Path(folder)
-
-
 def _ensure_inbound_setting() -> None:
     """主会话没开自动接收就补上：否则sideagent的汇报要手动批准。
 
     只补缺的那一项；用户明确写了别的值就只提醒，不改。
     配置目录由 CLAUDE_CONFIG_DIR 决定（cca 起的会话一定有）。
     """
-    path = _config_dir() / "settings.json"
+    path = accounts_api.settings_path()
+    if path is None:
+        return
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -140,37 +136,21 @@ def _context_session(context: str) -> str:
 
 
 def _expose_transcript(name: str, sid: str) -> str:
-    """让sideagent的配置目录能看见这段会话记录。
+    """让sideagent的号能看见这段会话记录，返回会话记录里的工作目录。
 
-    普通号的 projects 是共享的，本来就看得见；隔离号（如 ds2）才需要补一个链接。
+    普通号的对话目录是共用的，本来就看得见；隔离号（如 ds2）才需要补一个链接。
     """
-    folder = os.environ.get("CLAUDE_CONFIG_DIR") or ""
-    if not sid or not folder:
+    if not sid or accounts_api.config_dir() is None:
         return ""
-    projects = [Path(folder) / "projects", Path.home() / ".claude" / "projects"]
-    source = None
-    for base in projects:
-        source = next(iter(base.glob(f"*/{sid}.jsonl")), None)
-        if source is not None:
-            break
+    source = accounts_api.transcript_in(sid) or accounts_api.transcript(sid)
     if source is None:
-        die(f"找不到会话 {sid} 的记录（查过 {'、'.join(map(str, projects))}）")
-    session_cwd = _session_cwd(source)
-    account_projects = profile_dir(_account_of(name)) / "projects"
-    if not account_projects.exists():
-        return session_cwd
-    if account_projects.resolve() == source.parent.parent.resolve():
-        return session_cwd           # 同一个共享目录，不用动
-    target_dir = account_projects / source.parent.name
-    target_dir.mkdir(parents=True, exist_ok=True)
-    link = target_dir / f"{sid}.jsonl"
-    if not link.exists():
-        with suppress(OSError):
-            link.symlink_to(source)
-    state = _read_state(name)
-    state["context_link"] = str(link)
-    _write_state(name, state)
-    return session_cwd
+        die(f"找不到会话 {sid} 的记录（查过主会话的号和共用对话目录）")
+    link = accounts_api.link_transcript(source, _account_of(name))
+    if link is not None:
+        state = _read_state(name)
+        state["context_link"] = str(link)
+        _write_state(name, state)
+    return _session_cwd(source)
 
 
 def _session_cwd(path: Path) -> str:
@@ -190,11 +170,12 @@ def _session_cwd(path: Path) -> str:
 
 
 def _caller_sessions() -> Path:
-    """调用方（主会话）的登记表目录。
-
-    登记表在配置目录下的 sessions/，由 CLAUDE_CONFIG_DIR 决定。
-    """
-    return _config_dir() / "sessions"
+    """调用方（主会话）的登记表目录。sideagent 只能在 Claude 会话里用。"""
+    folder = accounts_api.registry_dir()
+    if folder is None:
+        msg = "sideagent 只能在 cca 起的会话里用：当前没有 CLAUDE_CONFIG_DIR"
+        raise SystemExit(msg)
+    return folder
 
 
 def _clip_input(data):
@@ -328,9 +309,16 @@ def account_of(name: str) -> str:
 
 
 def transcript_exists(name: str, session_id: str) -> bool:
-    """这个实例的 claude 会话记录还在不在：在它那个号的 projects/*/<会话编号>.jsonl。"""
-    projects = profile_dir(_account_of(name)) / "projects"
-    return bool(session_id) and any(projects.glob(f"*/{session_id}.jsonl"))
+    """这个实例的会话记录还在不在：claude 号在它那个号的 projects/*/<会话编号>.jsonl。
+
+    ACP 号的会话由代理自己存（agy 在它 HOME 的 .gemini/ 下），这里看不了：有编号就当在，
+    续不上时 session/resume、session/load 会报错。
+    """
+    if not session_id:
+        return False
+    if accounts_api.kind(_account_of(name)) == "acp":
+        return True
+    return accounts_api.transcript_in(session_id, _account_of(name)) is not None
 
 
 def _oneshot_name(account: str) -> str:
@@ -416,12 +404,12 @@ def mark_finished(name: str, at: float = 0.0) -> None:
 
 
 def _account_from_config() -> str:
-    """当前会话属于哪个号：配置目录的目录名。"""
-    folder = os.environ.get("CLAUDE_CONFIG_DIR") or ""
-    path = Path(folder) if folder else None
-    if path is None or path.parent.name != ".claude-accounts":
-        raise SystemExit("认不出当前号：这个会话不是 cca 起的（没有 CLAUDE_CONFIG_DIR）")
-    return path.name
+    """当前会话属于哪个号。"""
+    name = accounts_api.current_account()
+    if not name:
+        msg = "认不出当前号：这个会话不是 cca 起的（没有 CLAUDE_CONFIG_DIR）"
+        raise SystemExit(msg)
+    return name
 
 
 def _parent_pid(pid: int) -> int:
@@ -475,31 +463,22 @@ def owner_of(entry: dict) -> dict:
 
 
 def _pid_alive(pid: int) -> bool:
-    """进程还在不在（登记表里死掉的进程的文件会留着，不能只看文件在不在）。"""
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+    """进程还在不在（登记表里死掉的进程的文件会留着，不能只看文件在不在）。线程号不算（见 cca.proc）。"""
+    from cca.proc import pid_alive  # noqa: PLC0415
+
+    return pid_alive(pid)
 
 
 def _session_dirs(first: Path) -> list:
     """要找的登记表目录：先找派活那个号的，再找其余每个号的（换号重开后，新进程登记在新号下）。"""
-    from cca.account.model import discover_profiles  # noqa: PLC0415 - 避免循环导入
-
     dirs = [first]
-    for name in discover_profiles():
-        path = profile_dir(name) / "sessions"
+    for name in accounts_api.profiles():
+        path = accounts_api.registry_dir(name)
         if path not in dirs:
             dirs.append(path)
     return dirs
 
 
-TRANSCRIPTS_DIR = Path("~/.claude/projects").expanduser()   # 各号的 projects 都链到这里
 CONTINUED_TAIL_BYTES = 65536
 CHAIN_LIMIT = 20
 _continued_cache: dict = {}   # 会话编号 → (对话记录大小, 接着在哪个会话里跑)
@@ -514,10 +493,9 @@ def continued_in(session: str) -> str:
     """
     if not session:
         return ""
-    hits = sorted(TRANSCRIPTS_DIR.glob(f"*/{session}.jsonl"))
-    if not hits:
+    path = accounts_api.transcript(session)
+    if path is None:
         return ""
-    path = hits[0]
     try:
         size = path.stat().st_size
     except OSError:
@@ -788,11 +766,7 @@ def _record_of(state: dict) -> dict:
 def running(name: str) -> bool:
     """有进程在、套接字能连上，才算在跑。"""
     pid = int(_read_state(name).get("pid") or 0)
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except OSError:
+    if not _pid_alive(pid):
         return False
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock.settimeout(1)
@@ -816,23 +790,29 @@ def running(name: str) -> bool:
 # ---------------------------------------------------------------- 起进程
 
 
-def _ensure_started(name: str, cwd: str, idle_seconds: int, claude_args: list,  # noqa: PLR0913
+def _ensure_started(name: str, cwd: str, idle_seconds: int, claude_args: list,  # noqa: PLR0913, PLR0915
                     *, context: str = "", resume: str = "", label: str = "", description: str = "",
                     model: str = "", caller_agent: str = "") -> bool:
     """没在跑就起一个；已经在跑就什么都不做。返回这次是不是新起的。"""
-    from cca.session import roster  # noqa: PLC0415 - roster 反过来要用本模块
+    from cca.dispatch import roster  # noqa: PLC0415 - roster 反过来要用本模块
 
+    acp = accounts_api.kind(_account_of(name)) == "acp"
+    if acp and context:
+        msg = (f"{_account_of(name)} 是 ACP 号（agy 等），不能用主会话的记录分叉（context）："
+               "那是 Claude Code 的会话记录。要带背景就用 include_context，把摘要写进提示")
+        raise SideagentError(msg)
     _ensure_inbound_setting()
     roster.cleanup()
     if running(name):
         return False
     # 同名的旧进程死了却没收尾（被强杀）：先把它的活记成失败并通知，再起新的，
     # 免得面板之后把正在起的新进程当成旧的死进程
-    from cca.session import inbox  # noqa: PLC0415 - inbox 反过来要用本模块
+    from cca.dispatch import inbox  # noqa: PLC0415 - inbox 反过来要用本模块
 
     inbox.settle_one(name, "")
     account = _account_of(name)
-    profile_dir(account).exists() or die(f"{account} 不是配置好的号")
+    folder = accounts_api.config_dir(account)
+    (folder is not None and folder.exists()) or die(f"{account} 不是配置好的号")
     agent_dir(name).mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     # 归属只记“主会话是哪个 claude 进程”；会话编号、socket 每次投递前到登记表现查
@@ -858,16 +838,9 @@ def _ensure_started(name: str, cwd: str, idle_seconds: int, claude_args: list,  
         # 追问已经退出的实例：同一个 claude 会话接着开，上下文还在。
         # 历史里有 Gemini 写的 tool_use.signature 时先清掉（这个号不是 Gemini 才清）；
         # 会话要是还活着就别动它的记录。
-        from cca.session.transcript import (  # noqa: PLC0415 - 只在续会话时需要
-            session_live,
-            strip_session,
-            target_needs_strip,
-        )
-
-        if target_needs_strip(account) and not session_live(resume):
-            stripped = strip_session(resume)
-            if stripped:
-                say(f"{name}: 清掉了 {stripped} 处 tool_use.signature（Gemini 历史）")
+        stripped = 0 if acp else accounts_api.clean_for_resume(account, resume)
+        if stripped:
+            say(f"{name}: 清掉了 {stripped} 处 tool_use.signature（Gemini 历史）")
         claude_args = ["--resume", resume, *claude_args]
     elif context:
         sid = _context_session(context)
@@ -881,7 +854,7 @@ def _ensure_started(name: str, cwd: str, idle_seconds: int, claude_args: list,  
         # 如果用户的目录里碰巧有同名 cca.py，就会把包挡掉。claude 自己的 cwd
         # 另外传给 serve()。
         process = subprocess.Popen(  # noqa: S603 - 参数由本模块拼好
-            [sys.executable, "-c", SERVE_CODE,
+            [sys.executable, "-c", ACP_SERVE_CODE if acp else SERVE_CODE,
              name, cwd, str(idle_seconds), *claude_args],
             env=env, cwd=src, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
             start_new_session=True,
@@ -1283,7 +1256,7 @@ def _text_of(event: dict) -> str:
 
 # 拆出去的几部分：命令行入口（sideagent_cli）、任务记录（sideagent_records）、常驻进程（sideagent_server）。
 # 旧名字留在这里，SERVE_CODE、cli.py 和测试照旧能用；拆出去的代码也经本模块互相调用。
-from cca.session.sideagent_cli import (  # noqa: E402, F401 - 放最后（它反过来要用本模块）；转出旧名字
+from cca.dispatch.sideagent_cli import (  # noqa: E402, F401 - 放最后（它反过来要用本模块）；转出旧名字
     _interrupt_command,
     _list,
     _run_once,
@@ -1301,7 +1274,7 @@ from cca.session.sideagent_cli import (  # noqa: E402, F401 - 放最后（它反
     prepare,
     stop_owned,
 )
-from cca.session.sideagent_records import (  # noqa: E402, F401 - 同上
+from cca.dispatch.sideagent_records import (  # noqa: E402, F401 - 同上
     _RECORD_LOCK,
     _read_record,
     _record_locked,
@@ -1312,7 +1285,7 @@ from cca.session.sideagent_records import (  # noqa: E402, F401 - 同上
     remember_instance,
     write_job,
 )
-from cca.session.sideagent_server import (  # noqa: E402, F401 - 放最后（它反过来要用本模块）；转出旧名字
+from cca.dispatch.sideagent_server import (  # noqa: E402, F401 - 放最后（它反过来要用本模块）；转出旧名字
     _escape_xml,
     _read_line,
     _reply,

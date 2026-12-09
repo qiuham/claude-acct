@@ -450,7 +450,8 @@ export function activityOf(events, cwd) {
     const input = ev.input && typeof ev.input === 'object' ? ev.input : {}
     const describe = ACTIVITY[ev.name]
     if (describe) return describe(input, cwd)
-    return String(ev.name || '')
+    // 认不得的工具（例如 agy 的 read_file）：带上后端给的说明，“read_file File note.txt”
+    return [ev.name, ev.summary].filter(Boolean).join(' ')
   }
   return ''
 }

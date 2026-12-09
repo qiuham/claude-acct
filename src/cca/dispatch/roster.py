@@ -28,7 +28,7 @@ from cca.config import (
     SIDEAGENT_CLEANUP_SECONDS,
     SIDEAGENT_KEEP_DAYS,
 )
-from cca.session import sideagent as core
+from cca.dispatch import sideagent as core
 
 if TYPE_CHECKING:
     from pathlib import Path

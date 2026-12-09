@@ -206,7 +206,7 @@ def forget(session: str) -> bool:
 def _live_entries(session: str) -> list:
     """它在哪些号上有活着的进程：[(号, 登记表条目)]。条目里 status 是 busy / idle / waiting。"""
     from cca.account.model import discover_profiles  # noqa: PLC0415
-    from cca.session.attach import registry_entry  # noqa: PLC0415
+    from cca.session.native import registry_entry  # noqa: PLC0415
 
     return [(name, entry) for name in discover_profiles() if (entry := registry_entry(name, session))]
 
@@ -248,14 +248,14 @@ def _plan(session: str, entry: dict) -> tuple:
 
 def _budget_left(budget_end: float) -> float:
     """这一轮还剩多少等待预算，单条不超过 attach.REGISTER_WAIT。"""
-    from cca.session.attach import REGISTER_WAIT  # noqa: PLC0415
+    from cca.session.native import REGISTER_WAIT  # noqa: PLC0415
 
     return min(float(REGISTER_WAIT), max(0.0, budget_end - time.time()))
 
 
 def _tell(registry: dict) -> str:
     """进程还在、闲着的会话：发一句话让它接着做（原生跨会话消息），不另起一份。"""
-    from cca.session.attach import deliver  # noqa: PLC0415
+    from cca.session.native import deliver  # noqa: PLC0415
 
     return deliver(registry, NUDGE, {"name": "cca wake"})
 
@@ -273,7 +273,7 @@ def _wake(entry: dict, session: str, *, wait: float | None = None) -> str:
     except LaunchBlocked as exc:
         return str(exc)
     cwd = entry.get("cwd") if entry.get("cwd") and Path(entry["cwd"]).is_dir() else None
-    from cca.session.attach import (  # noqa: PLC0415
+    from cca.session.native import (  # noqa: PLC0415
         clear_stale_registrations,
         deliver_after_resume,
         resume_launch,

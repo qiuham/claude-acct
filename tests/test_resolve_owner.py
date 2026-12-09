@@ -16,7 +16,7 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
-from cca.session import sideagent  # noqa: E402
+from cca.dispatch import sideagent  # noqa: E402
 
 
 class ResolveOwnerTest(unittest.TestCase):

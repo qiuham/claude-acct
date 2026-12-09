@@ -18,7 +18,7 @@ import json
 import time
 
 from cca.config import ROSTER_ADOPT_SECONDS
-from cca.session import attach, jobs, roster, sideagent
+from cca.dispatch import attach, jobs, roster, sideagent
 
 
 class Backend:

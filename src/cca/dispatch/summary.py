@@ -137,7 +137,8 @@ def _step_text(event: dict, cwd: str) -> str:
     command = _command_line(str(data.get("command") or "")) if name in ("Bash", "PowerShell") else ""
     picked = next((item for item in (description, command) if clip(item, STEP_CHARS)), "")
     if not picked:
-        picked = describe_tool(name, data, cwd)
+        # 认得的工具照 Claude Code 写；认不得的（例如 agy 的 read_file）用后端给的说明
+        picked = describe_tool(name, data, cwd) or clip(str(event.get("summary") or ""), STEP_CHARS)
     head = clip(f"{name} - {picked}" if picked else name, STEP_CHARS)
     extra = clip(command, COMMAND_CHARS) if picked == description and description else ""
     if extra:

@@ -12,8 +12,9 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
+from cca import accounts_api
+from cca.dispatch import sideagent as core
 from cca.errors import die, say
-from cca.session import sideagent as core
 
 
 def cmd_sideagent(args: list) -> int:
@@ -36,7 +37,7 @@ def _version_command(_args: list) -> int:
 
 def _bg_sync_command(args: list) -> int:
     # 平时由 MCP 服务的后台线程同步；这里留给 MCP 没起来时面板兜底和手动调试
-    from cca.session import backends  # noqa: PLC0415
+    from cca.dispatch import backends  # noqa: PLC0415
 
     backends.sync_owned(args[0].strip() if args else "")
     return 0
@@ -44,7 +45,7 @@ def _bg_sync_command(args: list) -> int:
 
 def _attach_candidates_command(args: list) -> int:
     # 面板挂上挑选框用：本机各号能挂上的会话（JSON）；--all 连在跑的一起列
-    from cca.session import attach  # noqa: PLC0415
+    from cca.dispatch import attach  # noqa: PLC0415
 
     owner = str(core.caller_now().get("sessionId") or "")
     print(json.dumps(attach.picker_rows(include_running="--all" in args, owner_session=owner),  # noqa: T201
@@ -61,7 +62,7 @@ def _latest_command(args: list) -> int:
 
 def _detach_command(args: list) -> int:
     """面板的“拿掉”按钮：把一个挂上的会话从这个主会话的名单里拿掉，会话本身不停。"""
-    from cca.session import attach  # noqa: PLC0415 - 只有这个命令用
+    from cca.dispatch import attach  # noqa: PLC0415 - 只有这个命令用
 
     name, owner = ([item.strip() for item in args] + ["", ""])[:2]
     if not name or not owner:
@@ -107,7 +108,7 @@ def _tell_command(args: list) -> int:
     name, rest, flags = core._split(args)
     if not name or not rest:
         die("用法：cca sideagent tell [--interject] <号> 「要说的话」")
-    from cca.session import backends  # noqa: PLC0415 - backends 导入本模块，延迟破环
+    from cca.dispatch import backends  # noqa: PLC0415 - backends 导入本模块，延迟破环
 
     error = backends.backend_for(name).tell(name, " ".join(rest), interject=bool(flags.get("--interject")))
     if error:
@@ -169,7 +170,7 @@ def _state_files():
 
 
 def _list() -> int:
-    from cca.session import roster  # noqa: PLC0415 - roster 反过来要用本模块
+    from cca.dispatch import roster  # noqa: PLC0415 - roster 反过来要用本模块
 
     # 顺手清理过期的文件夹和没人用的名单（规则 9）
     roster.cleanup()
@@ -210,7 +211,7 @@ def stop_owned(session_id: str) -> int:
 
     只看这个会话自己的名单（一串编号合起来）；挂上的不停（只当作解开，规则 6），会话照跑。
     """
-    from cca.session import backends, roster  # noqa: PLC0415 - backends 导入本模块，延迟破环
+    from cca.dispatch import backends, roster  # noqa: PLC0415 - backends 导入本模块，延迟破环
 
     stopped = 0
     if not session_id:
@@ -221,7 +222,7 @@ def stop_owned(session_id: str) -> int:
         if core._read_state(name).get("finished_at"):
             continue
         # 主会话在退出：它收尾时的“已停”通知别往正在关的会话推，存进收件箱等续上时再送
-        from cca.session import inbox  # noqa: PLC0415
+        from cca.dispatch import inbox  # noqa: PLC0415
 
         with suppress(OSError):
             inbox.owner_ending_path(name).touch()
@@ -299,7 +300,7 @@ def _split(args: list) -> tuple:
 
 def _attach_command(args: list) -> int:
     """面板挑选框按回车后调：挂上一个会话，挂到发起命令的主会话上；结果打印成 JSON。"""
-    from cca.session import attach  # noqa: PLC0415
+    from cca.dispatch import attach  # noqa: PLC0415
 
     key = next((item for item in args if not item.startswith("--")), "")
     account = next((item.split("=", 1)[1] for item in args if item.startswith("--account=")), "")
@@ -318,14 +319,14 @@ def _attach_command(args: list) -> int:
 
 def _permission_hook_command(_args: list) -> int:
     # 各号 settings.json 里的 PermissionRequest 钩子调它；没被挂上的会话立刻无输出退出
-    from cca.session import permission  # noqa: PLC0415
+    from cca.dispatch import permission  # noqa: PLC0415
 
     return permission.hook_main()
 
 
 def _permission_answer_command(args: list) -> int:
     """面板按“允许/拒绝”时调：cca sideagent permission-answer <实例名> allow|deny [请求编号]。"""
-    from cca.session import permission  # noqa: PLC0415
+    from cca.dispatch import permission  # noqa: PLC0415
 
     if len(args) < 2:  # noqa: PLR2004 - 至少要实例名和 allow/deny
         die("用法：cca sideagent permission-answer <实例名> allow|deny [请求编号]")
@@ -339,9 +340,7 @@ def _hook_command(args: list) -> int:
     """cca sideagent hook install|uninstall --profile <号> | --all：把确认转发钩子装进/拿出各号 settings.json。"""
     import shutil  # noqa: PLC0415
 
-    from cca import plugin  # noqa: PLC0415
-    from cca.paths import profile_dir  # noqa: PLC0415
-    from cca.session import permission  # noqa: PLC0415
+    from cca.dispatch import permission, plugin  # noqa: PLC0415
 
     action = args[0] if args else ""
     if action not in ("install", "uninstall"):
@@ -352,7 +351,7 @@ def _hook_command(args: list) -> int:
         die("要写清装到哪：--profile <号> 或 --all")
     command = f"{shutil.which('cca') or 'cca'} {permission.HOOK_MARK}"
     for name in plugin.profiles(rest):
-        path = profile_dir(name) / "settings.json"
+        path = accounts_api.settings_path(name)
         changed = (permission.install_into(path, command) if action == "install"
                    else permission.uninstall_from(path))
         word = {"install": ("已装上", "已经装过，没改"), "uninstall": ("已去掉", "本来就没装")}[action]
@@ -368,7 +367,7 @@ def _inbox_command(args: list) -> int:
     cca sideagent inbox release <认领文件>... 没送到：放回去，下次再送
     认领人记成面板所在的 claude 进程：它死了，认领自动作废。
     """
-    from cca.session import inbox  # noqa: PLC0415
+    from cca.dispatch import inbox  # noqa: PLC0415
 
     action, rest = (args[0], args[1:]) if args else ("", [])
     if action == "take":
@@ -399,16 +398,11 @@ def _workflow_transcript_command(args: list) -> int:
         or str(core._read_record(core.job_path(name)).get("session_id") or "")
     if not session:
         return 1
-    from cca.paths import profile_dir  # noqa: PLC0415
-
-    pattern = f"projects/*/{session}/subagents/workflows/*/agent-{agent}.jsonl"
-    bases = [profile_dir(core._account_of(name)), *sorted((Path.home() / ".claude-accounts").glob("*")),
-             Path.home() / ".claude"]
-    for base in bases:
-        for hit in base.glob(pattern):
-            sys.stdout.write(str(hit) + "\n")
-            return 0
-    return 1
+    hit = accounts_api.subagent_transcript(session, agent, core._account_of(name))
+    if hit is None:
+        return 1
+    sys.stdout.write(str(hit) + "\n")
+    return 0
 
 
 SUBCOMMANDS = {

@@ -76,15 +76,9 @@ def strip_session(session_id: str, projects_dir: Path | None = None) -> int:
 
 
 def _alive(pid: object) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True                     # 别人名下的进程，存在但没权限发信号
-    return True
+    from cca.proc import pid_alive  # noqa: PLC0415 - 线程号不算活进程（见 cca.proc）
+
+    return pid_alive(pid)
 
 
 def session_live(session_id: str) -> bool:

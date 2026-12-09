@@ -8,7 +8,6 @@ import os
 import shutil
 import subprocess
 import sys
-import time
 import unicodedata
 from pathlib import Path
 
@@ -80,10 +79,13 @@ HELP_SECTIONS = (
     )),
     ("看", (
         ("cca ls [--active] [--wide]", "号面板：每个号的额度（已用 % + 重置时刻）和重置卡；--active 只看订阅有效的"),
+        ("cca reset <号> [--yes]", "用一张重置卡清掉这个号撞到的额度（先列卡、再确认）"),
         ("cca status [<号>]", "每个号一段摘要；带号 = 单号详情和后台会话"),
         ("cca agents [--all]", "跨号会话总表：现在每条会话在哪个号、什么状态（只看）"),
         ("cca sessions [--all]", "能续的会话（会话不绑号，任何号都能续）"),
         ("cca which <号>", "这个号是谁：目录 / 类型 / 端点"),
+        ("cca accounts --json", "能派活的号（类型、模型家族、额度、能不能用），按推荐顺序"),
+        ("cca session find|wake <会话>", "会话在哪个号；wake --deliver=- 没在跑就在原号续上再投一句"),
     )),
     ("会话与额度", (
         ("cca handoff <源号> <目标号>", "把后台会话搬到另一个号接着跑"),
@@ -98,6 +100,7 @@ HELP_SECTIONS = (
     ("号", (
         ("cca add <号>", "建订阅号并登录"),
         ("cca add <号> --provider deepseek --key-stdin", "建 API 号；自备端点用 --url"),
+        ("cca add <号> --acp", "建 ACP 号（默认 agy acp，HOME 隔离在号目录里），只能派活"),
         ("cca login <号> · cca logout <号>", "登录 / 登出；API 号用 login 换 key"),
         ("cca model [<号>] · cca models <号>", "看或改模型映射 · 看端点上有哪些模型"),
         ("cca mv <旧号> <新号> · cca rm <号>", "改名 · 删本地配置（对话留在共享池）"),
@@ -136,8 +139,8 @@ def usage() -> str:
             # 太长的命令（建 API 号那条）单独一行，说明另起一行缩进对齐
             lines.append(f"  {cmd}{' ' * (pad + 2)}{desc}" if pad >= 0
                          else f"  {cmd}\n  {' ' * (width + 2)}{desc}")
-    lines += ["", "每个子命令都有 cca <命令> --help。没有默认号：写谁就是谁；"
-                  "不经 cca 直接跑 claude 用的是 ~/.claude。"]
+    lines += ["", ("每个子命令都有 cca <命令> --help。没有默认号：写谁就是谁；"
+                   "不经 cca 直接跑 claude 用的是 ~/.claude。")]
     return "\n".join(lines) + "\n"
 
 def _ensure_prompt_patch(exe: str) -> None:
@@ -183,6 +186,10 @@ def cmd_run(name_or_none, claude_args: list) -> int:
         with contextlib.suppress(Exception):
             ensure_running()
     background_guard(name)
+    from cca.account import off  # noqa: PLC0415
+
+    if off.why(name):
+        note(f"{name} 已停用（{off.why(name)}）：照样起，只是 sideagent / 换号不会选它；恢复用 cca set on {name}")
     if sys.stderr.isatty():
         print(f"→ 账号 {name} [{identity_banner(name)}]{models_banner(name)}", file=sys.stderr)  # noqa: T201 - CLI 输出边界
     if ensure_onboarding_flag(name):
@@ -223,7 +230,7 @@ def _keep_name_on_bg_resume(name: str, claude_args: list) -> tuple[list, tuple]:
     直接把提示当启动提示，CC 会按提示给会话另起名字、盖掉原名（11-14 closed-loop-engine 被别的会话
     这样叫醒，变成 golden-block-digest-runfields）。返回 (改好的参数, (完整编号, 待投的话))；不用改返回原参数和空元组。
     """
-    from cca.session.attach import resume_launch  # noqa: PLC0415
+    from cca.session.native import resume_launch  # noqa: PLC0415
     from cca.session.transcript import find_transcript, resume_id  # noqa: PLC0415
 
     session = resume_id(claude_args)
@@ -244,7 +251,7 @@ def _keep_name_on_bg_resume(name: str, claude_args: list) -> tuple[list, tuple]:
 
 def _bg_resume_then_deliver(name: str, exe: str, claude_args: list, env: dict, pending: tuple) -> int:
     """后台续跑：先起（启动提示是 /rename），登记好以后把原提示作为消息送进去。"""
-    from cca.session.attach import deliver_after_resume  # noqa: PLC0415
+    from cca.session.native import deliver_after_resume  # noqa: PLC0415
 
     r = subprocess.run([exe, *claude_args], env=env, check=False)  # noqa: S603 - exe 来自 shutil.which
     if r.returncode != 0:
@@ -324,9 +331,10 @@ def main(argv=None) -> int:
         cmd_sync,
         cmd_which,
     )
+    from cca.account.reset import cmd_reset  # noqa: PLC0415 - 用到才导入
+    from cca.accounts_api import cmd_accounts, cmd_session  # noqa: PLC0415 - 用到才导入
+    from cca.dispatch.api import cmd_mcp, cmd_plugin, cmd_sideagent  # noqa: PLC0415 - 号这边只经过 dispatch.api 碰派活
     from cca.doctor import cmd_doctor  # noqa: PLC0415 - doctor 顶部导入本模块，延迟破环
-    from cca.mcp_sideagent import cmd_mcp  # noqa: PLC0415 - 只在用 mcp 时才需要
-    from cca.plugin import cmd_plugin  # noqa: PLC0415 - 只在装插件时才需要
     from cca.report import (  # noqa: PLC0415 - report 顶部导入本模块，延迟破环
         cmd_agents,
         cmd_list,
@@ -339,7 +347,6 @@ def main(argv=None) -> int:
         cmd_stop_bg,
     )
     from cca.session.quota_hint import cmd_quota_hint  # noqa: PLC0415 - 用到才导入
-    from cca.session.sideagent import cmd_sideagent  # noqa: PLC0415 - 只在用 sideagent 时才需要
     from cca.session.trim import cmd_trim  # noqa: PLC0415 - trim 顶部导入本模块，延迟破环
     from cca.session.wake import cmd_wake  # noqa: PLC0415 - 用到才导入
     from cca.session.watchdog import cmd_watchdog  # noqa: PLC0415 - 用到才导入
@@ -367,6 +374,7 @@ def main(argv=None) -> int:
         "status": cmd_status,
         "list": cmd_list,
         "ls": cmd_list,
+        "reset": cmd_reset,
         "rm": cmd_rm,
         "mv": cmd_rename,
         "rename": cmd_rename,   # 别名：文档与旧脚本还用 rename
@@ -384,6 +392,8 @@ def main(argv=None) -> int:
         "resume-bg": cmd_resume_bg,
         "sessions": cmd_sessions,
         "agents": cmd_agents,
+        "accounts": cmd_accounts,
+        "session": cmd_session,
         "fork": cmd_fork,
         "which": cmd_which,
         "set": cmd_set,

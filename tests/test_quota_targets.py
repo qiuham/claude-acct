@@ -17,7 +17,7 @@ from cca.session import quota_hint
 
 def row(name: str, five: int, seven: int, *, kind: str = "oauth") -> dict:
     later = time.time() + 3600
-    return {"profile": name, "kind": kind, "logged_in": True,
+    return {"profile": name, "kind": kind, "family": "DeepSeek" if kind == "api" else "Claude", "logged_in": True,
             "usage": {"windows": {"five_hour": {"percent": five, "resets_at": later},
                                   "seven_day": {"percent": seven, "resets_at": later + 86400}}}}
 

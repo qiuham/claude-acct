@@ -1278,6 +1278,8 @@ test('活动描述照 Claude Code 各工具的写法', () => {
   expect(at('Glob', { pattern: '**/*.ts' })).toBe('Finding **/*.ts')
   expect(at('Agent', { description: '查一下' })).toBe('查一下')
   expect(at('mcp__x__y', {})).toBe('mcp__x__y')
+  // 认不得的工具（agy 的 read_file）带上后端给的说明
+  expect(activityOf([{ kind: 'tool', name: 'read_file', input: { Path: '/w/a' }, summary: 'File a' }], '/w')).toBe('read_file File a')
   // 子代理里面的工具不算；这一轮结束了就没有活动
   expect(activityOf([{ kind: 'tool', name: 'Read', input: { file_path: '/w/a' }, parent: 'p1' }], '/w')).toBe('')
   expect(activityOf([{ kind: 'tool', name: 'Read', input: { file_path: '/w/a' } }, { kind: 'result' }], '/w')).toBe('')

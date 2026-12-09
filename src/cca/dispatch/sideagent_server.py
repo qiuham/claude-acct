@@ -17,9 +17,10 @@ from collections import deque
 from contextlib import suppress
 from pathlib import Path
 
+from cca import accounts_api
+from cca.dispatch import inbox, summary
+from cca.dispatch import sideagent as core
 from cca.errors import say
-from cca.session import inbox, summary
-from cca.session import sideagent as core
 
 
 class _SideagentServer:
@@ -33,7 +34,7 @@ class _SideagentServer:
         self.claude_args = claude_args
         # 登记表镜像：sideagent的条目发给调用方，调用方的条目发给sideagent。
         self.caller_sessions = core._caller_sessions()
-        self.agent_sessions = core.profile_dir(self.account) / "sessions"
+        self.agent_sessions = accounts_api.registry_dir(self.account)
         self.mirrored: set[Path] = set()
         self.progress = core._progress_path(name)
         self.socket_path = core._socket_path(name)
@@ -123,19 +124,25 @@ class _SideagentServer:
             inbox.owner_ending_path(self.name).unlink()
         with suppress(OSError):
             self.socket_path.unlink()
-        from cca.api.client import api_launch_args  # noqa: PLC0415 - 只有守护进程要
-        from cca.env import launch_env  # noqa: PLC0415 - 只有守护进程要
+        if not self._start_child():
+            return
+        try:
+            self._open_socket()
+            self._start_reader()
+            self._accept_loop()
+        finally:
+            self._shutdown()
 
+    def _start_child(self) -> bool:
+        """起 claude 子进程。返回起没起来。ACP 后端换成起 ACP 代理（见 acp_server）。"""
         exe = shutil.which("claude")
         if not exe:
             say("找不到 claude 可执行文件")
-            return
-        args = api_launch_args(self.account, list(self.claude_args))
+            return False
         self._refresh_caller()
         note = self._report_prompt()
-        if note:
-            args = [*args, "--append-system-prompt", note]
-        env = launch_env(self.account, args)
+        extra = ["--append-system-prompt", note] if note else []
+        args, env = accounts_api.claude_launch(self.account, [*self.claude_args, *extra])
         # 让sideagent里的 Mod 知道自己是sideagent，别启动面板和通知
         env["CCA_SIDEAGENT"] = "1"
         # 写进度短语时用同一个号、同一套环境（出口探测只做这一次）
@@ -150,6 +157,23 @@ class _SideagentServer:
             state.pop("session_id", None)
             state["child_pid"] = self.process.pid
             core._write_state(self.name, state)
+        return True
+
+    def _initial_state(self) -> dict:
+        """起来时 state.json 里随后端不同的几项。claude 的会话编号要等 init 事件才知道。"""
+        return {"session_id": "", "model": core._model_arg(self.claude_args)}
+
+    def _start_reader(self) -> None:
+        """开始读子进程的输出；另起登记表镜像、进度短语两条后台线程。"""
+        threading.Thread(target=self._read_claude, daemon=True).start()
+        if self.process is not None:
+            threading.Thread(target=self._mirror_loop, daemon=True).start()
+            threading.Thread(target=self._summary_loop, daemon=True).start()
+
+    def _open_socket(self) -> None:
+        """开控制套接字，写起来时的 state.json。"""
+        # run/ 在 run() 开头建过；起子进程期间（ACP 握手、续会话要几秒）别人可能按旧的 finished_at 把它清掉了
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server.bind(str(self.socket_path))
         self.socket_path.chmod(0o600)
@@ -160,25 +184,16 @@ class _SideagentServer:
         core._write_state(self.name, {**keep, "kind": "spawned", "pid": os.getpid(),
                                  "child_pid": self.process.pid if self.process else 0,
                                  "started": time.time(), "last_activity": time.time(),
-                                 "cwd": self.cwd, "session_id": "",
+                                 "cwd": self.cwd,
                                  "label": os.environ.get("CCA_LABEL") or "",
                                  "description": os.environ.get("CCA_DESCRIPTION") or "",
                                  "caller_agent": os.environ.get("CCA_CALLER_AGENT") or "",
-                                 "model": core._model_arg(self.claude_args),
                                  "owner_session": self.owner["session"],
                                  "owner_pid": self.owner["pid"],
                                  "owner_proc_start": self.owner["proc_start"],
                                  "owner_account": self.owner_account,
                                  "code_version": core.CODE_VERSION,
-                                 "caller_socket": self.caller_socket})
-        threading.Thread(target=self._read_claude, daemon=True).start()
-        if self.process is not None:
-            threading.Thread(target=self._mirror_loop, daemon=True).start()
-            threading.Thread(target=self._summary_loop, daemon=True).start()
-        try:
-            self._accept_loop()
-        finally:
-            self._shutdown()
+                                 "caller_socket": self.caller_socket, **self._initial_state()})
 
     def _report_prompt(self) -> str:
         """告诉 sideagent 怎么中途给主会话发消息：用 claude 自带的 SendMessage。"""
@@ -204,7 +219,9 @@ class _SideagentServer:
         """写一次进度短语；返回这次的结果（ok/skip 原因），测试和日志用。"""
         if not self.busy:
             return "skip idle"
-        model = summary.configured_model(core.profile_dir(self.account))
+        account, env = self._summary_writer()
+        folder = accounts_api.config_dir(account)
+        model = summary.configured_model(folder) if folder is not None else ""
         if not model:
             return "skip off"
         turn = self.turn_started
@@ -218,7 +235,7 @@ class _SideagentServer:
         prompt = summary.user_prompt(notes, self.summary_text)
         self.summary_calls += 1
         started = time.time()
-        reply = self.summary_runner(model, prompt, self.child_env or dict(os.environ), self.cwd)
+        reply = self.summary_runner(model, prompt, env, self.cwd)
         seconds = time.time() - started
         if turn != self.turn_started or not self.busy:
             self._summary_log(f"drop stale {seconds:.1f}s")
@@ -242,6 +259,10 @@ class _SideagentServer:
         self._summary_log(f"ok {seconds:.1f}s ↑{reply.get('tokens_in') or 0} "
                           f"↓{reply.get('tokens_out') or 0} {label}")
         return "ok"
+
+    def _summary_writer(self) -> tuple[str, dict]:
+        """谁来写进度短语：(号, 环境)。claude 后端用这个 sideagent 自己的号和它起 claude 的那套环境。"""
+        return self.account, self.child_env or dict(os.environ)
 
     def _summary_log(self, text: str) -> None:
         """每次写短语记一行（时间、结果、耗时、词元、短语），查“一小时调了几次”用。"""
@@ -396,16 +417,23 @@ class _SideagentServer:
             self.stop_flag.set()
             return
         for line in self.process.stdout:
-            last = time.time()
-            self.last_activity = last
-            self.last_output = last
-            self._note_progress(line)
-            self._remember_session(line)
-            self._note_control(line)
-            with self.lock:
-                target = self.current
-            self._forward(target, line)
+            self._child_line(line)
         self.stop_flag.set()
+
+    def _child_line(self, line: str) -> None:
+        """子进程的一行事件（claude stream-json 的格式）：记进度、认会话、转给等结果的调用方。
+
+        ACP 后端把 ACP 消息翻成同样格式的行，也从这里进（见 acp_server）。
+        """
+        last = time.time()
+        self.last_activity = last
+        self.last_output = last
+        self._note_progress(line)
+        self._remember_session(line)
+        self._note_control(line)
+        with self.lock:
+            target = self.current
+        self._forward(target, line)
 
     def _note_control(self, line: str) -> None:
         """插话的去向：claude 用 command_lifecycle 报每条带 uuid 的消息排队/开始/做完。"""
@@ -618,7 +646,8 @@ class _SideagentServer:
             return "THINK"
         if kind == "tool_use":
             name = str(block.get("name") or "?")
-            summary = core._tool_summary(block.get("input"))
+            # 后端给了给人看的说明（ACP 的 title）就用它；claude 没有，从参数里挑
+            summary = " ".join(str(block.get("title") or "").split())[:80] or core._tool_summary(block.get("input"))
             self._note_event({"kind": "tool", "name": name, "id": block.get("id") or "",
                               "input": core._clip_input(block.get("input")), "summary": summary,
                               "parent": parent})
@@ -1174,6 +1203,12 @@ class _SideagentServer:
         self._update_state(tokens=0, tokens_in=0, tokens_out=0, token_count=0, acted=False,
                            busy=True,
                            turn_started=self.turn_started, queued=len(self.queue))
+        self._submit(text)
+
+    def _submit(self, text: str) -> None:
+        """把这一轮的话交给子进程。claude：往标准输入写一条带编号的 user 消息。"""
+        if self.process is None or self.process.stdin is None:
+            return
         key = str(uuid.uuid4())
         with self.lock:
             self.turn_uuid = key
@@ -1234,7 +1269,7 @@ class _SideagentServer:
             with suppress(OSError):
                 Path(link).unlink()
         # 停了：删 run/，state.json 写 finished_at，其余留着（规则 8）
-        for closer in (self.server.close, lambda: self.socket_path.unlink(missing_ok=True),
+        for closer in (lambda: self.server.close() if self.server else None, lambda: self.socket_path.unlink(missing_ok=True),
                        lambda: self.process.terminate() if self.process else None,
                        lambda: core.mark_finished(self.name)):
             with suppress(OSError):

@@ -11,7 +11,7 @@ import threading
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
-from cca.session import sideagent as core
+from cca.dispatch import sideagent as core
 
 if TYPE_CHECKING:
     from pathlib import Path

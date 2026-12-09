@@ -15,7 +15,8 @@ sys.path.insert(0, str(REPO / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
-from cca.session import sideagent  # noqa: E402
+from cca.dispatch import sideagent  # noqa: E402
+from cca.session import native  # noqa: E402
 
 _CALLER = None
 
@@ -29,7 +30,7 @@ def setUpModule():
 
 def tearDownModule():
     _CALLER.stop()
-from cca.session import summary  # noqa: E402
+from cca.dispatch import summary  # noqa: E402
 
 TURN = [
     {"kind": "task", "text": "跑一遍测试，修好失败的"},
@@ -66,6 +67,12 @@ class NotesTest(unittest.TestCase):
     def test_interject_does_not_start_a_new_turn(self):
         events = [*TURN, {"kind": "task", "text": "顺便看下 README", "interject": True}]
         self.assertIn("跑一遍测试", summary.build_notes(events, "/w"))
+
+    def test_unknown_tool_uses_the_backend_description(self):
+        """认不得的工具（agy 的 read_file）：用后端给的说明，不只写个工具名。"""
+        events = [{"kind": "task", "text": "t"},
+                  {"kind": "tool", "id": "1", "name": "read_file", "input": {"Path": "/w/a"}, "summary": "File a"}]
+        self.assertIn("read_file - File a", summary.build_notes(events, "/w"))
 
     def test_nothing_to_describe(self):
         self.assertEqual(summary.build_notes([{"kind": "task", "text": "x"}]), "")
@@ -155,7 +162,7 @@ class ServerSummaryTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         for patcher in (mock.patch.object(sideagent, "SIDEAGENT_DIR", self.root),
-                        mock.patch.object(sideagent, "profile_dir", return_value=self.root / "profile"),
+                        mock.patch.object(native, "profile_dir", return_value=self.root / "profile"),
                         mock.patch.dict("os.environ", {"CCA_SIDEAGENT_SUMMARY_MODEL": ""})):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -240,7 +247,7 @@ class RunModelStdinTest(unittest.TestCase):
         """摘要子进程不能继承 stdin：MCP 服务的 stdin 是 Claude Code 发请求的管道，被 claude -p 读走请求就丢了。"""
         import os  # noqa: PLC0415
 
-        from cca.session import summary  # noqa: PLC0415
+        from cca.dispatch import summary  # noqa: PLC0415
 
         with tempfile.TemporaryDirectory() as tmp:
             fake = Path(tmp) / "claude"

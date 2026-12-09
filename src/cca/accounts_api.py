@@ -1,0 +1,389 @@
+"""号这边给派活（cca.dispatch）的接口：派活只经过这个模块问号的事，不直接 import 号的内部模块。
+
+反过来，号这边只经过 cca.dispatch.api 碰派活。tests/test_boundaries.py 检查这两条。
+
+三件事，也各有命令行（给以后搬出去的派活程序、给人调试用）：
+
+| 函数 | 命令行 | 做什么 |
+|---|---|---|
+| accounts() | cca accounts --json | 每个号：类型、模型家族、额度、能不能用、为什么不能用，按推荐顺序 |
+| find_session() | cca session find <编号或标题> [--account=号] --json | 会话在哪个号、在不在跑 |
+| wake_and_deliver() | cca session wake <编号或标题> [--account=号] --deliver=- | 没在跑就在原号续上，再投一句话 |
+
+另外几样派活要用的号知识也从这里拿：在号上起 claude 的参数和环境（claude_launch）、
+起 ACP 代理的命令和 HOME（acp_launch）、续会话前清历史（clean_for_resume），
+以及读 Claude Code 会话记录的几个函数（挂上会话、画卡片用）。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+
+from cca.account import acp
+from cca.account.model import discover_profiles
+from cca.account.store import profile_kind
+from cca.config import ACCOUNTS_USAGE, SESSION_USAGE
+from cca.errors import die
+from cca.session import native
+from cca.session.push import session_name
+
+# 订阅号某个窗口用到这么多就算满，派不了活
+FULL_PERCENT = 100
+
+# ---------------------------------------------------------------- 会话（号上的 Claude Code 原生会话）
+
+RUNNING_STATES = native.RUNNING_STATES
+
+
+def candidates(*args, **kwargs):
+    """各号能挂上的会话（后台会话和在跑的交互会话），一个号失败不影响别的号。见 session.native。"""
+    return native.candidates(*args, **kwargs)
+
+
+def find(*args, **kwargs):
+    """在 candidates 的结果里按编号前缀、完整编号或名字找。见 session.native。"""
+    return native.find(*args, **kwargs)
+
+
+def narrow_by_name(*args, **kwargs):
+    """按名字对上了几段对话时挑出现在要找的那段：(登记, 还分不清时的说明)。见 session.native。"""
+    return native.narrow_by_name(*args, **kwargs)
+
+
+def registration_rank(*args, **kwargs):
+    """同一会话的几条登记里哪条是它现在挂的号（排序键）。见 session.native。"""
+    return native.registration_rank(*args, **kwargs)
+
+
+def from_transcript(*args, **kwargs):
+    """哪个号都没登记的会话：按对话记录找，号用调用方给的。见 session.native。"""
+    return native.from_transcript(*args, **kwargs)
+
+
+def registry_entry(*args, **kwargs):
+    """会话现在的登记条目（在跑才有）：status、套接字；先看原号再看别的号。见 session.native。"""
+    return native.registry_entry(*args, **kwargs)
+
+
+def wake(*args, **kwargs):
+    """没在跑的会话在原号接着跑。返回错误，空串是成功。见 session.native。"""
+    return native.wake(*args, **kwargs)
+
+
+def deliver(*args, **kwargs):
+    """往在跑会话的消息套接字投一条原生跨会话消息。返回错误，空串是成功。见 session.native。"""
+    return native.deliver(*args, **kwargs)
+
+
+def transcript(*args, **kwargs):
+    """会话的对话记录文件（共享池里）；没有是 None。见 session.native。"""
+    return native.transcript(*args, **kwargs)
+
+
+def transcript_in(*args, **kwargs):
+    """这个号自己看得见的对话记录（不给号是当前会话的）；没有是 None。见 session.native。"""
+    return native.transcript_in(*args, **kwargs)
+
+
+def link_transcript(*args, **kwargs):
+    """让一个号看得见这份对话记录（隔离号补链接）；返回补的链接或 None。见 session.native。"""
+    return native.link_transcript(*args, **kwargs)
+
+
+def subagent_transcript(*args, **kwargs):
+    """会话里工作流子代理的对话记录；没有是 None。见 session.native。"""
+    return native.subagent_transcript(*args, **kwargs)
+
+
+# ---------------------------------------------------------------- 号的配置目录（Claude Code 的文件放在哪）
+
+
+def current_account(*args, **kwargs):
+    """当前会话的号；不在 cca 起的会话里是空串。见 session.native。"""
+    return native.current_account(*args, **kwargs)
+
+
+def config_dir(*args, **kwargs):
+    """号的配置目录：在这个号上起 claude 时 CLAUDE_CONFIG_DIR 填它。见 session.native。"""
+    return native.config_dir(*args, **kwargs)
+
+
+def settings_path(*args, **kwargs):
+    """号的 settings.json。见 session.native。"""
+    return native.settings_path(*args, **kwargs)
+
+
+def global_config(*args, **kwargs):
+    """号的全局配置 .claude.json（MCP 服务注册在这里）。见 session.native。"""
+    return native.global_config(*args, **kwargs)
+
+
+def registry_dir(*args, **kwargs):
+    """号上在跑的会话的登记表目录。见 session.native。"""
+    return native.registry_dir(*args, **kwargs)
+
+
+def installed_plugins(*args, **kwargs):
+    """号上装了哪些插件：{插件@市场: [范围...]}。见 session.native。"""
+    return native.installed_plugins(*args, **kwargs)
+
+
+def recap(*args, **kwargs):
+    """Claude Code 自己写的回顾（away_summary）。见 session.native。"""
+    return native.recap(*args, **kwargs)
+
+
+def recent_rounds(*args, **kwargs):
+    """最近几轮问答的原话 [(问, 答)]。见 session.native。"""
+    return native.recent_rounds(*args, **kwargs)
+
+
+def last_line(*args, **kwargs):
+    """它最后说的一句话。见 session.native。"""
+    return native.last_line(*args, **kwargs)
+
+
+def last_ask(*args, **kwargs):
+    """人最后交给它的那句话。见 session.native。"""
+    return native.last_ask(*args, **kwargs)
+
+
+def one_per_session(*args, **kwargs):
+    """一个会话只留一行登记。见 session.native。"""
+    return native.one_per_session(*args, **kwargs)
+
+
+__all__ = ["RUNNING_STATES", "accounts", "acp_launch", "candidates", "claude_launch", "clean_for_resume",
+           "config_dir", "current_account", "deliver", "find", "find_session", "from_transcript", "global_config",
+           "installed_plugins", "kind", "last_ask", "last_line", "link_transcript", "move_target",
+           "narrow_by_name", "one_per_session", "profiles", "recap", "recent_rounds", "registration_rank",
+           "registry_dir", "registry_entry", "session_name", "settings_path", "stopped_reason",
+           "subagent_transcript", "transcript", "transcript_in", "unusable_reason",
+           "wake", "wake_and_deliver"]
+
+
+def find_session(key: str, *, account: str = "", fallback: str = "") -> dict:
+    """会话的全部登记，按「现在挂的号」排好：{"hits": [...], "error": ""}。"""
+    hits, error = native.locate(key, fallback, account=account)
+    return {"hits": hits, "error": error}
+
+
+def wake_and_deliver(hits: list, text: str, sender: dict, *, account: str = "") -> dict:
+    """给 find_session 找到的会话投一句：在跑直接投，没在跑挑一个能用的号唤醒再投（号用满就换号）。"""
+    return native.deliver_or_wake(hits, text, sender, account=account, usable=unusable_reason, move=move_target)
+
+
+def move_target(account: str) -> str:
+    """号 account 上的会话起不来时换到哪个号接着跑：和 watchdog 换号同一条规则
+    （quota_hint.move_problem，同一种号、同一模型家族，见 ranked_targets 的排序）。没有能换的返回空串。"""
+    from cca.session.push import shares_sessions as shares  # noqa: PLC0415
+    from cca.session.quota_hint import pick_target, thresholds  # noqa: PLC0415
+
+    if not shares(account):
+        return ""                                  # 隔离号（ACP 号都是）：对话带不走
+    # 只读同一种号：别的种类换不过去，也不用为它们读额度（ACP 号读额度要起一次代理）
+    same = [name for name in discover_profiles() + acp.discover() if profile_kind(name) == profile_kind(account)]
+    rows = _rows(same)
+    target = pick_target(rows, account, limits=thresholds(), shares=shares, now=time.time())
+    return str(target["profile"]) if target else ""
+
+
+def clean_for_resume(account: str, session: str) -> int:
+    """在 account 上续 session 前：历史里有 Gemini 写的 tool_use.signature 就清掉（会话还活着不动）。返回清了几处。"""
+    from cca.session.transcript import session_live, strip_session, target_needs_strip  # noqa: PLC0415
+
+    if not target_needs_strip(account) or session_live(session):
+        return 0
+    return strip_session(session)
+
+
+# ---------------------------------------------------------------- 号
+
+
+def profiles() -> list:
+    """Claude Code 号（订阅号、API 号）的名字。"""
+    return discover_profiles()
+
+
+def kind(name: str) -> str:
+    """oauth / api / acp。"""
+    return profile_kind(name)
+
+
+def claude_launch(name: str, claude_args: list) -> tuple[list, dict]:
+    """在号 name 上起 claude 要的 (参数, 环境)：API 号的端点和工具开关、代理、出口时区都算好了。"""
+    from cca.api.client import api_launch_args  # noqa: PLC0415 - 只有起进程要
+    from cca.env import launch_env  # noqa: PLC0415
+
+    args = api_launch_args(name, list(claude_args))
+    return args, launch_env(name, args)
+
+
+def acp_launch(name: str) -> dict:
+    """起 ACP 号代理要的 {command, env, home, family}；清单坏了 {error}。已经防过自动升级。"""
+    return acp.launch(name)
+
+
+def _windows_fields(entry: dict, windows: dict) -> bool:
+    """5 小时、7 天已用和重置时刻写进 entry；返回有没有窗口用满。"""
+    from cca.report import format_clock  # noqa: PLC0415
+
+    full = False
+    for key, label in (("five_hour", "five_hour_used"), ("seven_day", "seven_day_used")):
+        window = windows.get(key)
+        if not window:
+            continue
+        percent = 0 if window.get("reset_passed") else int(window.get("percent") or 0)
+        entry[label] = f"{percent}%"
+        entry[label.replace("_used", "_resets")] = format_clock(window.get("resets_at"))
+        full = full or percent >= FULL_PERCENT
+    return full
+
+
+def _account_entry(row: dict) -> dict:
+    """`cca ls` 的一行 → 给模型看的一条：只留挑号要用的字段。"""
+    from cca.account.store import read_api_key  # noqa: PLC0415 - 只在列号时用
+
+    name = row["profile"]
+    kind_ = row["kind"]
+    if kind_ == "acp":
+        return _acp_entry(row)
+    model = str(row.get("model") or "")
+    entry = {"name": name, "kind": "api 按量" if kind_ == "api" else "claude 订阅", "family": row["family"]}
+    if model:
+        entry["model"] = model
+    if kind_ == "api":
+        entry["endpoint"] = row.get("api_label") or row.get("base_url") or ""
+        entry["usable"] = bool(read_api_key(name))
+        if not entry["usable"]:
+            entry["why"] = "没配 key"
+    else:
+        full = _windows_fields(entry, (row.get("usage") or {}).get("windows") or {})
+        entry["usable"] = bool(row.get("logged_in")) and not full
+        if not row.get("logged_in"):
+            entry["why"] = "没登录"
+        elif full:
+            entry["why"] = "额度用满，等重置"
+    background = row.get("background") or {}
+    entry["running"] = int(background.get("running") or 0)
+    return _mark_stopped(entry)
+
+
+def _acp_entry(row: dict) -> dict:
+    entry = {"name": row["profile"], "kind": "acp 订阅（" + str(row.get("agent") or "acp") + "）",
+             "family": str(row.get("family") or "")}
+    full = _windows_fields(entry, (row.get("usage") or {}).get("windows") or {})
+    entry["usable"] = not row.get("error") and not full
+    if row.get("error"):
+        entry["why"] = str(row["error"])
+    elif full:
+        entry["why"] = "额度用满，等重置"
+    entry["running"] = int((row.get("background") or {}).get("running") or 0)
+    return _mark_stopped(entry)
+
+
+def _mark_stopped(entry: dict) -> dict:
+    """`cca set off` 停用的号：标成用不了，原因写停用原因。"""
+    stopped = stopped_reason(entry["name"])
+    if stopped:
+        entry["usable"] = False
+        entry["why"] = f"已停用：{stopped}"
+    return entry
+
+
+def _rows(names: list) -> list:
+    from cca.report import _fetch_list_rows, _list_targets, acp_list_row  # noqa: PLC0415
+
+    claude = [n for n in names if profile_kind(n) != "acp"]
+    rows = _fetch_list_rows(claude, _list_targets(claude, cached_only=False), refresh=False) if claude else []
+    return rows + [acp_list_row(n) for n in names if profile_kind(n) == "acp"]
+
+
+def stopped_reason(name: str) -> str:
+    """这个号被 `cca set off` 停用了就返回原因，没停用返回空串。停用的号不派新活。"""
+    from cca.account import off  # noqa: PLC0415
+
+    return off.why(name)
+
+
+def unusable_reason(name: str) -> str:
+    """这个号现在能不能起会话：能用返回空串，不能用返回原因（额度用满、没登录、没配 key）。"""
+    rows = _rows([name])
+    if not rows:
+        return "读不到这个号"
+    entry = _account_entry(rows[0])
+    return "" if entry.get("usable") else str(entry.get("why") or "用不了")
+
+
+def accounts() -> list:
+    """本机能派活的号，按推荐顺序（见 _by_priority）。和 cca ls 同一套数据：额度走它的 5 分钟缓存。"""
+    names = discover_profiles() + acp.discover()
+    return _by_priority([(_account_entry(row), row) for row in _rows(names)])
+
+
+def _by_priority(pairs: list) -> list:
+    """能用的订阅号排最前，按 use_first_key（有重置卡的先用，再按周额度早重置）标 priority（1 最先用）；
+    再是 ACP 号、api 号；用不了的最后。和换号挑目标号是同一个先后。
+    """
+    from cca.api.usage import use_first_key  # noqa: PLC0415
+
+    def key(pair: tuple) -> tuple:
+        entry, row = pair
+        sub = entry["kind"] == "claude 订阅"
+        return (not entry.get("usable"), not sub, not entry["kind"].startswith("acp"),
+                use_first_key(row) if sub else (float("inf"), float("inf")))
+
+    ranked = [entry for entry, _ in sorted(pairs, key=key)]
+    rank = 0
+    for entry in ranked:
+        if entry.get("usable") and entry["kind"] == "claude 订阅":
+            rank += 1
+            entry["priority"] = rank
+    return ranked
+
+
+# ---------------------------------------------------------------- 命令行
+
+
+def _print_json(data) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))  # noqa: T201 - CLI JSON 输出边界
+
+
+def cmd_accounts(args: list) -> int:
+    """`cca accounts --json`：给模型、给派活程序挑号用。"""
+    if "--json" not in args:
+        die(f"只有 JSON 输出（给程序用；人看用 cca ls）。用法: {ACCOUNTS_USAGE}")
+    _print_json(accounts())
+    return 0
+
+
+def _session_args(args: list) -> tuple:
+    from cca.cli import parse_flags  # noqa: PLC0415
+
+    rest, flags = parse_flags(args, ("--json",), ("--account", "--deliver"), usage=SESSION_USAGE)
+    return rest, flags
+
+
+def cmd_session(args: list) -> int:
+    """`cca session find|wake`：会话在哪个号；没在跑就在原号续上再投一句。"""
+    action, rest = (args[0], args[1:]) if args else ("", [])
+    words, flags = _session_args(rest)
+    if action not in ("find", "wake") or len(words) != 1:
+        die(f"用法:\n{SESSION_USAGE}")
+    account = str(flags.get("--account") or "")
+    found = find_session(words[0], account=account)
+    if action == "find":
+        _print_json(found)
+        return 1 if found["error"] else 0
+    if flags.get("--deliver") != "-":
+        die(f"wake 要用 --deliver=-，从标准输入读要投的话。用法:\n{SESSION_USAGE}")
+    if found["error"]:
+        die(found["error"])
+    text = sys.stdin.read().strip()
+    if not text:
+        die("标准输入是空的：没有要投的话")
+    result = wake_and_deliver(found["hits"], text, {"name": "cca", "account": account}, account=account)
+    _print_json(result)
+    return 1 if result.get("error") else 0

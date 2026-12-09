@@ -19,7 +19,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: E402,F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
 from cca.account import lifecycle  # noqa: E402
-from cca.session import attach, push, wake, watchdog  # noqa: E402
+from cca.session import (  # noqa: E402
+    native,
+    push,
+    wake,
+    watchdog,
+)
 
 SID = "12e1c36e-24a8-4bea-a9be-6a1ff93025e5"
 NAME = "我的 会话"
@@ -54,10 +59,10 @@ class NameTestCase(unittest.TestCase):
                       mock.patch.object(push.atexit, "register"),
                       mock.patch.object(push, "profile_dir", return_value=self.cfg),
                       mock.patch.object(watchdog, "profile_dir", return_value=self.cfg),
-                      mock.patch.object(attach, "profile_dir", return_value=self.cfg),
-                      mock.patch.object(attach, "registry_entry", side_effect=lambda *_: dict(self.registry)),
-                      mock.patch.object(attach, "deliver", side_effect=self.fake_deliver),
-                      mock.patch.object(attach, "time", new=self.clock),
+                      mock.patch.object(native, "profile_dir", return_value=self.cfg),
+                      mock.patch.object(native, "registry_entry", side_effect=lambda *_: dict(self.registry)),
+                      mock.patch.object(native, "deliver", side_effect=self.fake_deliver),
+                      mock.patch.object(native, "time", new=self.clock),
                       mock.patch.object(lifecycle, "say"),
                       mock.patch.object(lifecycle, "warn", side_effect=self.warnings.append)):
             patch.start()
@@ -106,6 +111,16 @@ class SessionNameTest(NameTestCase):
         self.write(rec("custom-title", customTitle="旧"), rec("custom-title", customTitle="新"))
         self.assertEqual(push.session_name(self.path), "新")
 
+    def test_cc_sidecar_title_wins_over_the_record(self):
+        """Claude Code 的 <会话目录>/custom-title.json 最准：原生 fork 会把子会话名写进父会话记录。"""
+        self.write(rec("custom-title", customTitle="routine-offline-gemini"), rec("custom-title", customTitle="dagset-safe"))
+        side = self.path.parent / self.path.stem
+        side.mkdir(exist_ok=True)
+        (side / "custom-title.json").write_text(json.dumps({"customTitle": "routine-offline-gemini"}), encoding="utf-8")
+        self.assertEqual(push.session_name(self.path), "routine-offline-gemini")
+        (side / "custom-title.json").write_text("{bad", encoding="utf-8")
+        self.assertEqual(push.session_name(self.path), "dagset-safe")      # 读不了就照旧看记录
+
     def test_only_auto_name_uses_the_last_one(self):
         self.write(rec("ai-title", aiTitle="first"), rec("agent-name", agentName="second"))
         self.assertEqual(push.session_name(self.path), "second")
@@ -135,28 +150,28 @@ class SessionNameTest(NameTestCase):
 class ResumeLaunchTest(NameTestCase):
     def test_named_starts_with_rename_and_defers_prompt(self):
         self.named()
-        self.assertEqual(attach.resume_launch("001", SID, "接着做"), ([f"/rename {NAME}"], "接着做"))
-        self.assertEqual(attach.resume_launch("001", SID), ([f"/rename {NAME}"], ""))
+        self.assertEqual(native.resume_launch("001", SID, "接着做"), ([f"/rename {NAME}"], "接着做"))
+        self.assertEqual(native.resume_launch("001", SID), ([f"/rename {NAME}"], ""))
 
     def test_unnamed_is_unchanged(self):
         self.unnamed()
-        self.assertEqual(attach.resume_launch("001", SID, "接着做"), (["接着做"], ""))
-        self.assertEqual(attach.resume_launch("001", SID), ([], ""))
+        self.assertEqual(native.resume_launch("001", SID, "接着做"), (["接着做"], ""))
+        self.assertEqual(native.resume_launch("001", SID), ([], ""))
 
 
 class DeliverAfterResumeTest(NameTestCase):
     def test_delivers_once_registered(self):
-        self.assertEqual(attach.deliver_after_resume("001", SID, "话"), "")
+        self.assertEqual(native.deliver_after_resume("001", SID, "话"), "")
         self.assert_delivered("话")
 
     def test_empty_text_does_nothing(self):
         self.registry = {}
-        self.assertEqual(attach.deliver_after_resume("001", SID, ""), "")
+        self.assertEqual(native.deliver_after_resume("001", SID, ""), "")
         self.assertEqual(self.delivered, [])
 
     def test_waits_for_socket_then_gives_up_with_reason(self):
         self.registry = {"status": "idle"}
-        error = attach.deliver_after_resume("001", SID, "话", wait=3)
+        error = native.deliver_after_resume("001", SID, "话", wait=3)
         self.assertIn("还没出现", error)
         self.assertEqual(self.delivered, [])
 
@@ -171,25 +186,25 @@ class DeliverAfterResumeTest(NameTestCase):
                 self.registry = {"messagingSocketPath": "/run/x.sock", "status": "idle"}
 
         self.clock.sleep = advance
-        self.assertEqual(attach.deliver_after_resume("001", SID, "话", wait=30), "")
+        self.assertEqual(native.deliver_after_resume("001", SID, "话", wait=30), "")
         self.assert_delivered("话")
 
     def test_retries_until_deadline_not_a_fixed_count(self):
         # 套接字登记出来了但还连不上（刚起来、在处理 /rename）：不止试 3 次，直到期限
         self.deliver_errors = [f"发不出去：{n}" for n in range(10)]
-        self.assertEqual(attach.deliver_after_resume("001", SID, "话"), "")
+        self.assertEqual(native.deliver_after_resume("001", SID, "话"), "")
         self.assertEqual(len(self.delivered), 11)
 
     def test_gives_up_at_deadline_and_reports_last_error(self):
         self.deliver_errors = [f"发不出去：{n}" for n in range(1000)]
-        error = attach.deliver_after_resume("001", SID, "话", wait=5)
+        error = native.deliver_after_resume("001", SID, "话", wait=5)
         self.assertTrue(error.startswith("发不出去："))
         self.assertGreater(len(self.delivered), 3)
         self.assertLess(self.now, 1000 + 5 + 2)
 
     def test_zero_wait_tries_once(self):
         self.deliver_errors = ["发不出去：1"]
-        self.assertEqual(attach.deliver_after_resume("001", SID, "话", wait=0), "发不出去：1")
+        self.assertEqual(native.deliver_after_resume("001", SID, "话", wait=0), "发不出去：1")
         self.assertEqual(len(self.delivered), 1)
 
 
@@ -327,7 +342,7 @@ class WakeTest(NameTestCase):
         self.assertIn("发不出去：x", error)
 
     def test_round_budget_caps_the_wait(self):
-        from cca.session.attach import REGISTER_WAIT  # noqa: PLC0415
+        from cca.session.native import REGISTER_WAIT  # noqa: PLC0415
 
         now = 5000.0
         with mock.patch.object(wake.time, "time", return_value=now):
@@ -341,11 +356,11 @@ class AttachWakeTest(NameTestCase):
     def wake(self):
         row = {"session_id": SID, "kind": "background", "account": "001", "cwd": ""}
         done = mock.Mock(returncode=0, stdout="", stderr="")
-        with mock.patch.object(attach, "_claude", return_value="claude"), \
+        with mock.patch.object(native, "_claude", return_value="claude"), \
              mock.patch("cca.env.session_env", return_value={}), \
              mock.patch("cca.session.transcript.target_needs_strip", return_value=False), \
-             mock.patch.object(attach.subprocess, "run", return_value=done) as run:
-            error = attach._wake(row)  # noqa: SLF001
+             mock.patch.object(native.subprocess, "run", return_value=done) as run:
+            error = native.wake(row)
         return error, run.call_args.args[0]
 
     def test_named_only_swaps_the_start_prompt(self):
@@ -463,23 +478,43 @@ class StaleRegistrationTest(unittest.TestCase):
             (folder / "2.json").write_text(json.dumps({"sessionId": full, "pid": os.getpid()}), encoding="utf-8")
             (folder / "3.json").write_text(json.dumps({"sessionId": "other", "pid": 999999999}), encoding="utf-8")
             (folder / "4.json").write_text("{bad", encoding="utf-8")
-            with mock.patch.object(attach, "profile_dir", side_effect=lambda n: Path(tmp) / n):
-                removed = attach.clear_stale_registrations("001", full)
+            with mock.patch.object(native, "profile_dir", side_effect=lambda n: Path(tmp) / n):
+                removed = native.clear_stale_registrations("001", full)
             self.assertEqual(removed, ["1.json"])
             self.assertEqual(sorted(p.name for p in folder.iterdir()), ["2.json", "3.json", "4.json"])
 
     def test_every_resume_path_clears_stale_registrations_first(self):
-        """resume-bg / 发话唤醒（attach._wake）和 cca wake（wake._wake）也要先清，不只换号。"""
+        """resume-bg / 发话唤醒（native.wake）和 cca wake（wake._wake）也要先清，不只换号。"""
         seen = []
         row = {"session_id": SID, "kind": "background", "account": "001", "cwd": ""}
         done = mock.Mock(returncode=0, stdout="", stderr="")
-        with mock.patch.object(attach, "clear_stale_registrations",
+        with mock.patch.object(native, "clear_stale_registrations",
                                side_effect=lambda a, s: seen.append((a, s)) or []), \
-             mock.patch.object(attach, "_claude", return_value="claude"), \
-             mock.patch.object(attach, "resume_launch", return_value=([], "")), \
-             mock.patch.object(attach, "registry_entry", return_value={"pid": 1}), \
+             mock.patch.object(native, "_claude", return_value="claude"), \
+             mock.patch.object(native, "resume_launch", return_value=([], "")), \
+             mock.patch.object(native, "registry_entry", return_value={"pid": 1}), \
              mock.patch("cca.env.session_env", return_value={}), \
              mock.patch("cca.session.transcript.target_needs_strip", return_value=False), \
-             mock.patch.object(attach.subprocess, "run", return_value=done):
-            attach._wake(row)  # noqa: SLF001
+             mock.patch.object(native.subprocess, "run", return_value=done):
+            native.wake(row)
         self.assertEqual(seen, [("001", SID)])
+
+
+class WakeCopyTest(unittest.TestCase):
+    """续跑时被 CC 复制成副本（别处刚续上它）：副本停掉删掉；原会话在跑就算成功。"""
+
+    def test_copy_is_dropped_and_original_counts(self):
+        row = {"session_id": SID, "kind": "background", "account": "b008", "cwd": ""}
+        done = mock.Mock(returncode=0, stdout="session x is already running in the background, so this started a copy as f18b423f-5f41", stderr="")
+        ran = []
+        with mock.patch.object(native, "_claude", return_value="claude"), \
+             mock.patch.object(native, "resume_launch", return_value=([], "")), \
+             mock.patch.object(native, "clear_stale_registrations", return_value=[]), \
+             mock.patch.object(native, "registry_entry", return_value={"pid": 1}), \
+             mock.patch("cca.env.session_env", return_value={}), \
+             mock.patch("cca.session.transcript.target_needs_strip", return_value=False), \
+             mock.patch("cca.session.push._run_claude", side_effect=lambda argv, acct, **_k: ran.append((acct, argv)) or mock.Mock(returncode=0)), \
+             mock.patch.object(native.time, "sleep"), \
+             mock.patch.object(native.subprocess, "run", return_value=done):
+            self.assertEqual(native.wake(row), "")
+        self.assertEqual(ran, [("b008", ["stop", "f18b423f"]), ("b008", ["rm", "f18b423f"])])
