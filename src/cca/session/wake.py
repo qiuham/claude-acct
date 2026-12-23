@@ -87,7 +87,7 @@ def reset_time(account: str) -> tuple[float, list[str]]:
     """这个号要等到什么时候：用满的窗口里最晚的重置时刻。返回 (时间戳, 用满的窗口名)。"""
     from cca.report import list_rows  # noqa: PLC0415 - 只有排期时才需要
 
-    rows = list_rows([account])
+    rows = list_rows([account], with_background=False)
     windows = ((rows[0] if rows else {}).get("usage") or {}).get("windows") or {}
     full = [window for window in windows.values()
             if window and not window.get("reset_passed")
@@ -260,7 +260,7 @@ def _tell(registry: dict) -> str:
     return deliver(registry, NUDGE, {"name": "cca wake"})
 
 
-def _wake(entry: dict, session: str, *, wait: float | None = None) -> str:
+def _wake(entry: dict, session: str, *, wait: float | None = None) -> str:  # noqa: PLR0911 - 每种失败给一句明确原因
     """在原号上重开并说一句。返回错误，空串表示已发出。wait 是等套接字的上限，不给用 attach 的默认。"""
     from cca.env import LaunchBlocked, session_env  # noqa: PLC0415 - 起进程时才需要
 
@@ -273,29 +273,48 @@ def _wake(entry: dict, session: str, *, wait: float | None = None) -> str:
     except LaunchBlocked as exc:
         return str(exc)
     cwd = entry.get("cwd") if entry.get("cwd") and Path(entry["cwd"]).is_dir() else None
+    from cca.session import job_tmp  # noqa: PLC0415
     from cca.session.native import (  # noqa: PLC0415
-        clear_stale_registrations,
         deliver_after_resume,
+        drop_copy,
+        prepare_resume,
         resume_launch,
     )
 
     # 有原名：启动提示是 /rename <原名>，NUDGE 等登记好再以消息送到；没名字照旧
     launch, pending = resume_launch(entry["account"], session, NUDGE)
-    clear_stale_registrations(entry["account"], session)
-    log = _log_path().open("a", encoding="utf-8")
+    problem = prepare_resume(entry["account"], session, why="唤醒前清掉旧登记，留着续跑会另起一份副本")
+    if problem:
+        return problem
+    from cca.session.transcript import clean_for_resume  # noqa: PLC0415
+
+    cleaned = clean_for_resume(entry["account"], session)
+    if cleaned:
+        note(f"{session[:8]}: 清掉了 {cleaned.describe()}，再接着跑")
+    from cca.api.client import api_launch_args  # noqa: PLC0415 - 起进程时才需要
+    args = api_launch_args(entry["account"], ["--bg", "--resume", session, *launch])
     try:
-        subprocess.Popen(  # noqa: S603 - exe 来自 shutil.which
-            [exe, "--bg", "--resume", session, *launch],
-            env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-            start_new_session=True,
+        r = subprocess.run(  # noqa: S603 - exe 来自 shutil.which
+            [exe, *args], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=60, check=False,
         )
-    except OSError as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         return str(exc)
-    finally:
-        log.close()
+    output = f"{r.stdout or ''}\n{r.stderr or ''}"
+    if output.strip():
+        with contextlib.suppress(OSError), _log_path().open("a", encoding="utf-8") as log:
+            log.write(output)
+    if r.returncode != 0:
+        return (output.strip().splitlines() or ["重开失败"])[-1]
+    copy = drop_copy(entry["account"], output)
+    if copy:
+        return f"重开被 CC 复制成了副本 {copy}（已清掉），原会话没起来"
     kwargs = {} if wait is None else {"wait": wait}
     error = deliver_after_resume(entry["account"], session, pending, sender={"name": "cca wake"}, **kwargs)
-    return f"重开了但话没送到：{error}" if error else ""
+    if error:
+        return f"重开了但话没送到：{error}"
+    job_tmp.restore(entry["account"], session, background_repair=True)
+    return ""
 
 
 def _list_state(state: dict, due: dict) -> None:

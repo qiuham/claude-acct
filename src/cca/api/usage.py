@@ -12,7 +12,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from cca.account.model import read_identity
+from cca.account.model import read_global_config, read_identity
 from cca.account.store import profile_kind, read_marker
 from cca.api.oauth_usage import (
     fetch_oauth_usage,
@@ -33,7 +33,6 @@ from cca.config import (
     USAGE_WINDOWS,
 )
 from cca.paths import (
-    global_config_file,
     renew_cache_file,
     renew_lock_file,
     reset_cache_file,
@@ -112,13 +111,15 @@ def merge_cache(f: Path, updates: dict) -> None:
 def read_usage_cache() -> dict:
     return read_cache(usage_cache_file())
 
-def local_subscription(name: str) -> dict:
+def local_subscription(name: str, *, oauth: dict | None = None) -> dict:
     """不联网能拿到的订阅信息：只有凭据里的套餐类型。
 
     计费方式和首订日来自平台的非公开接口；为了不自己发请求，这两项去掉了。
+    调用方已经读好凭据时可以把 oauth 块传进来，少读一次 `.credentials.json`。
     """
+    block = oauth_block(name) if oauth is None else oauth
     return {
-        "type": str(oauth_block(name).get("subscriptionType") or ""),
+        "type": str(block.get("subscriptionType") or ""),
         "status": "",
         "source": "local",
     }
@@ -154,8 +155,12 @@ def _subscription_from_fixture(override: str, name: str) -> tuple:
 
 def _run_claude(name: str, args: list, *, timeout: float = 20.0, extra_env: dict | None = None):
     """用这个号的配置目录和代理跑一次 claude；返回 (CompletedProcess 或 None, 原因)。"""
-    from cca.env import build_env  # noqa: PLC0415 - 避免顶层循环
+    from cca.env import LaunchBlocked, build_env, check_subscription_egress  # noqa: PLC0415 - 避免顶层循环
 
+    try:
+        check_subscription_egress(name, action="查询额度")
+    except LaunchBlocked as exc:
+        return None, str(exc)
     exe = shutil.which("claude")
     if not exe:
         return None, "找不到 claude"
@@ -284,22 +289,24 @@ def read_reset_cache() -> dict:
     return read_cache(reset_cache_file())
 
 
-def cached_resets(name: str, now: float | None = None) -> dict | None:
+def cached_resets(name: str, now: float | None = None, *, cache: dict | None = None) -> dict | None:
     """这个号缓存里的重置卡条目；没有或旧过 RESETS_TTL 返回 None（显示成「查不了」）。
 
     卡只在额度走 HTTP 成功时顺手写进缓存；没取到的那次不更新卡，缓存里的旧卡 1 小时内照用。
+    批量构建很多号的行时，调用方可以一次性读好 reset 缓存通过 cache 传入。
     """
-    entry = read_reset_cache().get(name)
+    entries = read_reset_cache() if cache is None else cache
+    entry = entries.get(name) if isinstance(entries, dict) else None
     now = time.time() if now is None else now
     if not isinstance(entry, dict) or now - float(entry.get("fetched_at") or 0) >= RESETS_TTL:
         return None
     return entry
 
 
-def _wants_resets(name: str) -> bool:
+def _wants_resets(name: str, reset_cache: dict | None = None) -> bool:
     """快照比缓存新、本来可以不查额度时，要不要还是查一次：令牌能查卡、没过期、卡的缓存已经旧了。"""
     oauth = oauth_block(name)
-    return has_profile_scope(oauth) and not token_expired(oauth) and cached_resets(name) is None
+    return has_profile_scope(oauth) and not token_expired(oauth) and cached_resets(name, cache=reset_cache) is None
 
 
 def _usage_via_http(name: str) -> tuple:
@@ -374,6 +381,7 @@ def live_usage(names: list, *, force: bool) -> tuple:
     005 的实时接口 403，面板却一直显示 4 分钟前的缓存值，和 CLI 里看到的 100% 对不上）。
     """
     cache = read_usage_cache()
+    reset_cache = read_reset_cache()
     now = time.time()
     result, need, failures, updates = {}, [], {}, {}
     cards_only = set()   # 快照比缓存新、只为补重置卡才查的号：查不到就让调用方读快照，不算失败
@@ -388,7 +396,7 @@ def live_usage(names: list, *, force: bool) -> tuple:
                 and now - snapshot_at < SNAPSHOT_PREFER_SECONDS:
             # 例外：重置卡的缓存旧了、令牌又能查卡，就补查一次（卡只从这个请求来）。
             # 绝不把比快照旧的缓存条目放进返回值。
-            if _wants_resets(name):
+            if _wants_resets(name, reset_cache):
                 need.append(name)
                 cards_only.add(name)
             continue
@@ -414,21 +422,16 @@ def live_usage(names: list, *, force: bool) -> tuple:
     merge_cache(usage_cache_file(), updates)
     return result, failures
 
-def usage_snapshot(name: str) -> dict:
+def usage_snapshot(name: str, *, config: dict | None = None) -> dict:
     """读 `.claude.json` 里缓存的额度快照（`cachedUsageUtilization`）。
 
     这是 Claude Code 自己刷新的缓存，本工具**不联网、不读凭据**：额度只在 claude 启动或
     结束会话时更新，所以每条都带 `fetched_at`，过期的缓存要能看出来。`resets_at` 已经过去
     的窗口单独标 `reset_passed` —— 那时的百分比是重置前的旧值（实测踩过：缓存里写着
     5 小时 98%，其实窗口刚重置，实际是满血）。
+    调用方已经读过 `.claude.json` 时把 config 传进来，复用同一次解析。
     """
-    f = global_config_file(name)
-    data = {}
-    if f.is_file():
-        try:
-            data = json.loads(f.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            data = {}
+    data = read_global_config(name) if config is None else config
     if not isinstance(data, dict):
         data = {}
     cached = data.get("cachedUsageUtilization") or {}
@@ -436,7 +439,7 @@ def usage_snapshot(name: str) -> dict:
     fetched = cached.get("fetchedAtMs")
     return {
         "profile": name,
-        "email": read_identity(name).get("email", ""),
+        "email": read_identity(name, config=data).get("email", ""),
         "fetched_at": (fetched / 1000) if isinstance(fetched, (int, float)) else None,
         "windows": windows,
         "extra_disabled_reason": str(data.get("cachedExtraUsageDisabledReason") or ""),
@@ -456,12 +459,8 @@ def weekly_reset_key(windows: dict, now: float | None = None) -> float:
     return float(resets)
 
 
-def use_first_key(row: dict, now: float | None = None) -> tuple:
-    """几个都能用的订阅号先用谁（越小越先）：**手上有重置卡的先用**，卡越早到期越先；再按周额度早重置。
-
-    重置卡到期就作废，而且要等号撞到额度才能用（cca reset <号>）：先把有卡的号用满，卡才用得上。
-    没卡的号之间照旧 weekly_reset_key。row 是 `cca ls --json` 那样的一行（reset_cards、usage.windows）。
-    """
+def card_expiry(row: dict, now: float | None = None) -> float:
+    """这个号最早一张能用的重置卡什么时候到期；没卡（或已过期）是 inf。"""
     now = time.time() if now is None else now
     cards = row.get("reset_cards") or {}
     expires = float("inf")
@@ -472,7 +471,20 @@ def use_first_key(row: dict, now: float | None = None) -> tuple:
             expires = float("inf") - 1          # 有卡但到期时间读不出：仍排在没卡的号前面
         if expires <= now:
             expires = float("inf")
-    return (expires, weekly_reset_key((row.get("usage") or {}).get("windows") or {}, now))
+    return expires
+
+
+def use_first_key(row: dict, now: float | None = None) -> tuple:
+    """几个都能用的订阅号先用谁（越小越先）：**谁手上的额度最先作废，就先用谁**。
+
+    会作废的有两样：周额度（到重置时刻作废，weekly_reset_key）和重置卡（到期作废，而且要等号撞到额度
+    才能用，所以先把有卡的号用满，卡才用得上）。取两者里早的那个时刻比；同样早再看周额度。
+    只比「有没有卡」会让到期还远的卡（几个月后）压过两天后就重置的周额度，整批会话挤进有卡的几个号。
+    row 是 `cca ls --json` 那样的一行（reset_cards、usage.windows）。
+    """
+    now = time.time() if now is None else now
+    weekly = weekly_reset_key((row.get("usage") or {}).get("windows") or {}, now)
+    return (min(card_expiry(row, now), weekly), weekly)
 
 
 def usage_roominess(snap: dict):

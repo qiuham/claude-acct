@@ -96,6 +96,9 @@ busy = 运行中，waiting = 等确认（标黄，写出卡在哪个工具调用
 
 唤醒用 `claude --bg --resume <完整编号>`：原来是后台会话的不带别的参数，保留原编号和原设置；普通会话加
 `--permission-mode bypassPermissions`。**必须是完整编号**，只给前 8 位 Claude Code 会复制出一个新编号的会话。
+启动前 `native.prepare_resume` 先清掉该号上这条会话进程已不在的 `sessions` 登记和旧 job 条目（旧 job 存着
+当时的启动选项，`--bg --resume` 见到选项对不上也会另起新编号副本；旧 job 的 `tmp` 先暂存，带 worktree 的不删）；
+续上后再把暂存的 `tmp` 放回。
 
 ### 面板横条
 
@@ -133,18 +136,24 @@ busy = 运行中，waiting = 等确认（标黄，写出卡在哪个工具调用
 - 经代理查一次出口（ip-api）：不支持的地区拒绝；`TZ` 跟出口时区（`CCA_TZ` 可覆盖），探测失败用 `Asia/Singapore`。
 - 有会话的时区和要起的不一致时拦住（daemon 会把旧时区固化给新会话）；只认 claude 进程，带 `CLAUDE_CONFIG_DIR` 的普通脚本不算。
 - `LANG` 固定 `en_US`；关遥测和错误上报（`DISABLE_TELEMETRY`、`DISABLE_ERROR_REPORTING`），不影响自动更新。
-- 设 `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL=1`（CLI 的隐藏变量）：把当前接口当官方处理，不打第三方标记。
+- `UV_THREADPOOL_SIZE` 缺省或为空时设为 8（`env.with_runtime_defaults`）：`build_env`、连接活跃 daemon 的 `native.agents_or_none`、`--resume` 前的 `claude stop` 和插件命令（经 `accounts_api.helper_env`）都带上，daemon 起的后台会话随之继承。Workspace 以镜像 ENV 为准，调值改 pod-image。
+- 订阅号设 `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL=1`（CLI 的隐藏变量）：把接口当官方处理，不打第三方标记。API 号不设并清掉继承值：第三方端点上的自定义模型名在官方模式下匹配不上 `/model` 的任何一档，面板会停在 Haiku 上。
+- 所有带 `--resume` 的启动参数先过 `api_launch_args` 的续会话模型兼容（`account.model_fit`）：Claude Code 续会话会沿用 transcript 里记的模型，不看目标号配置；目标号不认这个模型时显式传 `--model <目标号默认模型>` 覆盖，认就保留会话里的选择，调用方写了 `--model` 的不动。目标号默认模型：API 号看清单的 `ANTHROPIC_MODEL`，订阅号看 `model_pin`。
+- 订阅号起会话前 `model_pin.enforce` / `enforce_compact_window` 把 `/model`、`/autocompact` 写进整个号 `settings.json` 的 `model` 和 `modelSettings.<模型>.autoCompactWindow` 对回 cca 设定（默认 settings 的 `model`，以及 `modelSettings` 里写了的 `autoCompactWindow`；各号自己的 `effortLevel` 保留）。
+- 续会话前 `session.transcript` 按目标号清理历史：非 Gemini 号删 `tool_use.signature`，非 GLM/Z.ai 号删 `mcp_tool_use`/`mcp_tool_result` 块（整条消息只剩这些块就换成说明性 text 块，保住 parentUuid 链）；主记录和子代理记录一起清，改写前在同目录留 `.bak-*` 备份，会话还活着时不动。
 
 ## 看门狗（`cca watchdog`）
 
 全机一个常驻进程（`watchdog.lock` 的 flock 保证唯一，崩溃时内核自动放锁），由 `cca quota-hint`（订阅号的后台会话在问）、
 `cca <订阅号>` 启动、`cca wake` 排期、`cca handoff --current / --stay` 顺手拉起；订阅号上没有活着的后台会话、没有待叫醒条目、
 没有意图，连续 10 轮（且启动满 5 分钟）后自己退出。每轮 30 秒；有「这一轮结束就搬」的会话时，对这几条每 2 秒复查一次。
+`request_move` 写完意图会更新 `~/.claude-accounts/watchdog.wake` 的记号，常驻进程两轮之间看到记号变了就提前结束等待（不用等满 30 秒）。
+`snapshot` 观察的号 = 所有套餐号 + 当前带 `moves` / `stays` 意图的非套餐号：自动换号仍只管套餐号，但这样按量 key 号里的手动 `--current` / `/cca handoff` 也能被观察到，不会被意图 GC 当成「会话不在了」清掉。
 
 状态文件（都在 `~/.claude-accounts/`）：
 
 - `wake.json`：待叫醒的条目（`cca wake` 写，watchdog 撞墙又没号可去时也写 `only_if_limited` 条目），格式没变。
-- `watchdog.json`：`{"version": 1, "moves": {会话: {account, target, at}}, "stays": {会话: {account, at, windows: {窗口: 重置时刻}}}, "fails": {会话: {account, n, until, bad: [搬不进去的号]}}}`；`bad` 里的号下一轮不再挑。
+- `watchdog.json`：`{"version": 1, "moves": {会话: {account, target, at, immediate?}}, "stays": {会话: {account, at, windows: {窗口: 重置时刻}}}, "fails": {会话: {account, n, until, bad: [搬不进去的号]}}}`；`bad` 里的号下一轮不再挑；`immediate` 是 `--current --now` 马上搬。
 - `~/.cca/moves.jsonl`：每次换号成功一行 `{at, session, from, to}`（只留最近 2000 条），`cca agents` 的「← 旧号」读它。
   `moves` 是会话里敲 `cca handoff <目标> --current`，`stays` 是 `cca handoff --stay`；同一条会话只留一条，后写的覆盖先写的。
   `stay` 记下命令执行时各窗口的重置时刻，同一时刻（差 120 秒内）有效；窗口都重置了、或会话不在那个号上，就清掉。
@@ -160,8 +169,31 @@ busy = 运行中，waiting = 等确认（标黄，写出卡在哪个工具调用
 清单里混着**后台任务**（`kind: background` + job id，`claude stop` 认）和**交互会话**（`kind: interactive`、没有 job id，
 就是别处终端里正开着的会话）。后者停不掉，硬停只会得到 `No job matching '<id>'`，所以 `stop-bg` / `handoff` 直接跳过并说明。
 
+**只查活 daemon**：`claude agents --json` 在没有活 daemon 时会顺手拉起该号的 daemon 并预热 spare worker/pty/MCP。
+所有只读查询（`native.agents_or_none`、`push._agents_sessions`、`cca agents` / `cca sessions` / `cca ls` / `cca status` /
+后台会话守护提示）在调用前先经 `push.daemon_running(account)` 检查 `daemon/roster.json` 的 `supervisorPid` 确实活着、
+确实是这个号的 `claude daemon run`；没有活 daemon 就直接当作没有会话，不产生子进程（启动提示回退读 roster/登记表）。
+`cca ls` 默认表格和只按额度选目标的调用方（`wake`、`fork`）也不再为每号跑 `claude agents --json`，只有 `--wide` / `--json` 才查后台数。
+
 后台登记的寿命：「等输入」的登记不会让 daemon 保持存活——退出 `claude` 后 supervisor 空闲 5 秒就退出，
 并把这些登记 `settled (killed)`，面板随之清空，对话本身不受影响（实测 `<号目录>/daemon.log`）。
+
+## 清理与缓存（资源维护）
+
+- `cca clean [--dry-run]`：只清 `~/.claude-accounts` 下白名单内的遗留原子写临时文件（各号根目录的 Claude tmp 超过 24 小时、
+  cca 缓存 `<cache>.<pid>.tmp` 超过 1 小时）；不碰锁文件、符号链接、目录和近期临时文件。不放进 `quota-hint`/watchdog 热路径。
+- `sideagent` 的 `roster.cleanup` 除结束超期目录外，还会给 pid 已死的 spawned 记录补 `finished_at`、回收没有 `state.json`
+  的旧 sideagent 目录（名字带 `#`、超过保留期），并清理过期的 `.sync-*.beat` 与死进程的 `mcp-stacks/*.txt`。
+- `sideagent latest` 批量查询一次建 `~/.claude/projects` 索引；continued-in 结果按 `(路径, 大小, mtime_ns)` 缓存在
+  `~/.cca/cache/continued-in.json`，跨 CLI 进程复用。
+- 续会话前 `session.transcript` 清理先按 1MB 分块流式扫描，没有需要清理的签名/内建工具块就不整份读取大 transcript；
+  MCP 的 `include_context` 只读 transcript 尾部；`cca <号> --resume` 前的旧 job 清理会先检查活会话、worktree，
+  并把 tmp 暂存后再删除，不再直接 stop + rmtree。
+- `sideagent.agent_names()` 可按号过滤（`account=…` 只扫 `<号>` 与 `<号>#…`），结果在进程内缓存 1 秒并在本地写状态时失效；
+  判断结束只扫 state.json 的 `finished_at` 字节，不建完整 dict；`agent_exists()` 只检查单个路径，MCP 面板名字查找不再全量扫目录。
+- `report._profile_row` 每个号的 `.claude.json` / `.credentials.json` 各读一次，把解析结果传给身份、登录态、订阅和额度快照；
+  批量行共享一次 reset 缓存。`accounts_api` 的换号/可用性判断走缓存额度且不查后台会话；`background_guard` 与
+  `all_states_index` 并发查询各活跃号；MCP serve 的工具线程完成后从活动集合移除，不再无限积累线程对象。
 
 ## 第三方端点为什么要禁 Artifact 工具
 

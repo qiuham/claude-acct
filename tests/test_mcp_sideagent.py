@@ -114,6 +114,26 @@ class ProgressAndContextTest(unittest.TestCase):
             self.assertIn("看下 README", text)
             self.assertIn("好的", text)
 
+    def test_caller_context_reads_tail_without_whole_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "cfg"
+            encoded = "-" + str(Path.cwd()).strip("/").replace("/", "-")
+            project = folder / "projects" / encoded
+            project.mkdir(parents=True)
+            filler = {"type": "user", "padding": "x" * 2000}
+            entries = [filler for _ in range(800)] + [
+                {"message": {"role": "user", "content": [{"type": "text", "text": "尾部问题"}]}},
+                {"message": {"role": "assistant", "content": [{"type": "text", "text": "尾部回答"}]}},
+            ]
+            (project / "sid-2.jsonl").write_text(
+                "\n".join(json.dumps(e, ensure_ascii=False) for e in entries) + "\n", encoding="utf-8")
+            with mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": str(folder),
+                                                "CLAUDE_CODE_SESSION_ID": "sid-2"}), \
+                 mock.patch.object(Path, "read_text", side_effect=AssertionError("不该整份读")):
+                text = mcp_sideagent._caller_context()  # noqa: SLF001
+            self.assertIn("尾部问题", text)
+            self.assertIn("尾部回答", text)
+
 
 class JobTest(unittest.TestCase):
     def test_job_roundtrip(self):
@@ -184,7 +204,12 @@ class ResolveTest(unittest.TestCase):
             self.assertEqual(mcp_sideagent._route("ds", label="查日志", description="查日志",  # noqa: SLF001
                                                   model="sonnet"), ("ds#new", True, ""))
         prepare.assert_called_once_with("ds", context="", label="查日志", description="查日志", model="sonnet",
-                                        caller_agent="")
+                                        caller_agent="", readonly=False)
+
+    def test_readonly_goes_to_prepare(self):
+        with mock.patch.object(sideagent, "prepare", return_value=("ds#new", True)) as prepare:
+            mcp_sideagent._route("ds", readonly=True)  # noqa: SLF001
+        self.assertTrue(prepare.call_args.kwargs["readonly"])
 
     def test_instance_name_goes_to_that_running_instance(self):
         self._state("ds#a1b2c3", owner_session="会话-1")
@@ -196,7 +221,7 @@ class ResolveTest(unittest.TestCase):
     def test_exited_instance_is_resumed_from_its_session(self):
         _rec(self.root, "ds#a1b2c3").write_text(json.dumps({
             "account": "ds#a1b2c3", "session_id": "s-123", "cwd": "/w", "label": "查日志", "model": "opus",
-            "caller_agent": "agent-7",
+            "caller_agent": "agent-7", "readonly": True,
             "owner_session": "会话-1", "jobs": []}), encoding="utf-8")
         with mock.patch.object(sideagent, "running", return_value=False), \
                 mock.patch.object(sideagent, "transcript_exists", return_value=True), \
@@ -204,7 +229,7 @@ class ResolveTest(unittest.TestCase):
                 mock.patch.object(sideagent, "ensure", return_value=True) as ensure:
             self.assertEqual(mcp_sideagent._route("ds#a1b2c3"), ("ds#a1b2c3", True, ""))  # noqa: SLF001
         ensure.assert_called_once_with("ds#a1b2c3", cwd="/w", resume="s-123", label="查日志",
-                                       description="", model="opus", caller_agent="agent-7")
+                                       description="", model="opus", caller_agent="agent-7", readonly=True)
 
     def test_exited_instance_on_a_walled_account_resumes_elsewhere(self):
         """原号额度用满：换一个同类的号，用同一段会话记录接着开（11-20 b007 撞墙，追问两次都失败）。"""
@@ -660,6 +685,8 @@ class AccountsTest(unittest.TestCase):
 
         self.assertEqual(model_family("api", "gpt-6-astra", "generic"), "GPT")
         self.assertEqual(model_family("api", "", "deepseek"), "DeepSeek")
+        self.assertEqual(model_family("api", "MiniMax-M4", "generic"), "MiniMax")
+        self.assertEqual(model_family("api", "k3.1-pro", "generic"), "Kimi")
         self.assertEqual(model_family("api", "", "generic"), "其他")
         self.assertEqual(model_family("oauth", "", ""), "Claude")
 
@@ -678,11 +705,12 @@ class AccountPriorityTest(unittest.TestCase):
         now = time.time()
 
         def sub(name: str, hours: float, *, usable: bool = True) -> tuple:
-            row = {"usage": {"windows": {"seven_day": {"percent": 50, "resets_at": now + hours * 3600,
-                                                       "reset_passed": False}}}}
+            row = {"kind": "oauth", "usage": {"windows": {"seven_day": {"percent": 50, "resets_at": now + hours * 3600,
+                                                                       "reset_passed": False}}}}
             return {"name": name, "kind": "claude 订阅", "usable": usable}, row
 
-        api = ({"name": "ds", "kind": "api 按量", "usable": True}, {})
+        api = ({"name": "ds", "kind": "api 按量", "usable": True},
+               {"kind": "api", "base_url": "https://api.deepseek.com/anthropic"})
         pairs = [sub("b001", 48), api, sub("001", 70, usable=False), sub("b004", 3), sub("b005", 120)]
         ranked = accounts_api._by_priority(pairs)  # noqa: SLF001
         self.assertEqual([e["name"] for e in ranked], ["b004", "b001", "b005", "ds", "001"])
@@ -693,14 +721,41 @@ class AccountPriorityTest(unittest.TestCase):
         from datetime import UTC, datetime  # noqa: PLC0415
 
         now = time.time()
-        soon = datetime.fromtimestamp(now + 7 * 86400, tz=UTC).isoformat()
-        week = {"usage": {"windows": {"seven_day": {"percent": 50, "resets_at": now + 3 * 3600, "reset_passed": False}}}}
-        late = {"usage": {"windows": {"seven_day": {"percent": 50, "resets_at": now + 90 * 3600, "reset_passed": False}}},
+        soon = datetime.fromtimestamp(now + 3600, tz=UTC).isoformat()     # 卡 1 小时后到期，比 b004 的周重置（3 小时）早
+        week = {"kind": "oauth",
+                "usage": {"windows": {"seven_day": {"percent": 50, "resets_at": now + 3 * 3600, "reset_passed": False}}}}
+        late = {"kind": "oauth",
+                "usage": {"windows": {"seven_day": {"percent": 50, "resets_at": now + 90 * 3600, "reset_passed": False}}},
                 "reset_cards": {"status": "cards", "count": 1, "first_expires_at": soon}}
         pairs = [({"name": "b004", "kind": "claude 订阅", "usable": True}, week),
                  ({"name": "b001", "kind": "claude 订阅", "usable": True}, late)]
         ranked = accounts_api._by_priority(pairs)  # noqa: SLF001
         self.assertEqual([(e["name"], e["priority"]) for e in ranked], [("b001", 1), ("b004", 2)])
+
+    def test_coding_plan_accounts_get_priority_before_acp_and_key(self):
+        import time  # noqa: PLC0415
+
+        now = time.time()
+
+        def with_week(hours: float, **row) -> dict:
+            return {**row, "usage": {"windows": {
+                "seven_day": {"percent": 50, "resets_at": now + hours * 3600, "reset_passed": False}}}}
+
+        pairs = [
+            ({"name": "key", "kind": "api 按量", "usable": True},
+             {"kind": "api", "base_url": "https://api.deepseek.com/anthropic"}),
+            ({"name": "agy", "kind": "acp 订阅（agy）", "usable": True}, with_week(1, kind="acp")),
+            ({"name": "glm", "kind": "api 套餐", "usable": True},
+             with_week(48, kind="api", base_url="https://open.bigmodel.cn/api/anthropic")),
+            ({"name": "b004", "kind": "claude 订阅", "usable": True}, with_week(3, kind="oauth")),
+            ({"name": "kimi", "kind": "api 套餐", "usable": True},
+             with_week(120, kind="api", base_url="https://api.kimi.com/coding")),
+            ({"name": "gpt", "kind": "api 套餐", "usable": True},
+             {"kind": "api", "base_url": "https://gateway.example.com:8080", "usage": {"windows": {}}}),
+        ]
+        ranked = accounts_api._by_priority(pairs)  # noqa: SLF001
+        self.assertEqual([e["name"] for e in ranked], ["b004", "glm", "kimi", "gpt", "agy", "key"])
+        self.assertEqual([e.get("priority") for e in ranked], [1, 2, 3, 4, None, None])
 
 
 class StackDumpTest(unittest.TestCase):

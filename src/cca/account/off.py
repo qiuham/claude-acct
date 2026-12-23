@@ -34,6 +34,22 @@ def why(name: str) -> str:
     return str(entry.get("why") or "已停用")
 
 
+# 服务商停用了这个账号（封号）时，代理回的话里会有这些字样（小写比较）。碰到就自动停用并写明原因，
+# 不再往它派活；申诉、恢复由人决定（cca set on <号>）。
+BANNED_MARKERS = ("has been disabled in this account", "violation of terms of service", "account_on_hold",
+                  "your account has been suspended", "account is suspended",
+                  "has disabled claude subscription access")    # 团队组织关掉了 Claude Code 的订阅使用
+
+
+def banned_reason(text: str) -> str:
+    """一句回复 / 报错是不是「账号被服务商停用」：是就返回写进停用原因的一句，不是返回空串。"""
+    lowered = str(text or "").lower()
+    if not any(marker in lowered for marker in BANNED_MARKERS):
+        return ""
+    first = " ".join(str(text).split())[:160]
+    return f"服务商停用了这个账号（自动识别，{time.strftime('%m-%d %H:%M')}）：{first}"
+
+
 def _write(data: dict) -> None:
     path = _path()
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -193,24 +193,40 @@ def beat_path(session_id: str):
     return sideagent.SIDEAGENT_DIR / f".sync-{session_id}.beat"
 
 
+SYNC_EXTERNAL_CHECK_SECONDS = 5.0
+
+
 def sync_loop(stop, session_of, interval: float = SYNC_INTERVAL) -> None:
     """MCP 服务里的后台线程：每隔 interval 秒同步一次本会话名下的实例，并写心跳。
 
     session_of() 现查本会话编号（会话被继续、恢复后会变）；stop 是 threading.Event。
+    没有 kind=attached 的实例时不同步、不写 beat（面板只在有 attached 时看心跳）：常驻 MCP
+    多数时候只是挂着一个空会话，省掉每 2 秒的名单扫描和小文件写。
     """
     adopted_at = 0.0
+    checked_session = ""
+    next_external_check = 0.0
+    has_external = False
     while not stop.is_set():
         session_id = ""
         try:
             session_id = str(session_of() or "")
-            if session_id and time.time() - adopted_at >= ROSTER_ADOPT_SECONDS:
+            now = time.time()
+            if session_id and now - adopted_at >= ROSTER_ADOPT_SECONDS:
                 # 本会话自己写自己的名单：一串旧编号并到最新编号，刷新进程号；顺手清理（有间隔，没到点直接返回）
-                adopted_at = time.time()
+                adopted_at = now
                 entry = sideagent.caller_now()
                 if str(entry.get("sessionId") or "") == session_id:
                     roster.adopt(roster.owner_fields(entry, sideagent._owner_account()))  # noqa: SLF001
                 roster.cleanup()
-            if session_id:
+            if session_id and (session_id != checked_session or now >= next_external_check):
+                entries = roster.mine(session_id)
+                has_external = any(
+                    isinstance(entry, dict) and str(entry.get("kind") or "") == roster.ATTACHED
+                    for entry in entries.values())
+                checked_session = session_id
+                next_external_check = now + SYNC_EXTERNAL_CHECK_SECONDS
+            if session_id and has_external:
                 sync_owned(session_id, summarize=True)
                 path = beat_path(session_id)
                 path.parent.mkdir(parents=True, exist_ok=True)

@@ -208,16 +208,27 @@ class CandidatesTest(unittest.TestCase):
         daemon.mkdir()
         completed = mock.Mock(returncode=0, stdout="[]", stderr="")
         with mock.patch.object(push, "profile_dir", return_value=self.root), \
+                mock.patch.object(push, "daemon_running", return_value=True), \
                 mock.patch.object(push.shutil, "which", return_value="/bin/claude"), \
                 mock.patch.object(push.subprocess, "run", return_value=completed) as run:
             self.assertEqual(push._agents_sessions("001", include_all=True), [])  # noqa: SLF001 - 测的就是它
         self.assertEqual(run.call_args.args[0], ["/bin/claude", "agents", "--json", "--all"])
 
         with mock.patch.object(push, "profile_dir", return_value=self.root), \
+                mock.patch.object(push, "daemon_running", return_value=True), \
                 mock.patch.object(push.shutil, "which", return_value="/bin/claude"), \
                 mock.patch.object(push.subprocess, "run", return_value=completed) as run:
             push._agents_sessions("001")  # noqa: SLF001 - 测的就是它
         self.assertEqual(run.call_args.args[0], ["/bin/claude", "agents", "--json"])
+
+    def test_no_live_daemon_does_not_spawn_claude_agents(self):
+        """没有活 daemon 时不能去跑 claude agents --json——它会顺手拉起 daemon + 预热 spare。"""
+        with mock.patch.object(push, "profile_dir", return_value=self.root), \
+                mock.patch.object(push, "daemon_running", return_value=False), \
+                mock.patch.object(push.subprocess, "run") as run:
+            self.assertEqual(push._agents_sessions("001", include_all=True), [])  # noqa: SLF001
+            self.assertIsNone(push._agents_sessions("001"))  # noqa: SLF001 - 交给 roster/登记表回退
+        run.assert_not_called()
 
 
 class RunHandoffTest(unittest.TestCase):

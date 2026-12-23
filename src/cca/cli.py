@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import difflib
+import importlib
 import os
 import shutil
 import subprocess
@@ -11,13 +12,8 @@ import sys
 import unicodedata
 from pathlib import Path
 
-from cca.account.model import require_profile
-from cca.account.store import ensure_onboarding_flag, profile_kind
-from cca.api.client import api_launch_args, check_api_profile, identity_banner, models_banner
 from cca.config import COMMAND_USAGE, REMOVED_COMMANDS
-from cca.env import launch_env
 from cca.errors import die, note, say, warn
-from cca.paths import profile_dir, repo_root
 
 
 def did_you_mean(word: str, options) -> str:
@@ -96,6 +92,7 @@ HELP_SECTIONS = (
         ("cca stop-bg <号>|--all", "停掉后台会话（只停不删）；--all 换 workspace 前用，会记下清单"),
         ("cca resume-bg", "换 workspace 后照 stop-bg --all 的清单在原号续上"),
         ("cca trim <会话id>", "把超限会话的历史裁到窗口内（先备份）"),
+        ("cca refresh-id <会话id>", "全量替换一条会话的 session id（先停会话，默认备份）"),
     )),
     ("号", (
         ("cca add <号>", "建订阅号并登录"),
@@ -116,6 +113,7 @@ HELP_SECTIONS = (
         ("cca prompt [replace|restore]", "把系统提示里那段“两用工具要授权”等长换成空格"),
         ("cca sync <号>", "按默认 settings 重新播种（~/.cca/defaults/settings.json）"),
         ("cca doctor [--online]", "体检"),
+        ("cca clean [--dry-run]", "清理账号根目录遗留的原子写临时文件"),
         ("cca version", "版本"),
     )),
 )
@@ -172,6 +170,15 @@ def cmd_run(name_or_none, claude_args: list) -> int:
     from cca.account.lifecycle import (  # noqa: PLC0415 - lifecycle 顶部导入本模块，延迟破环
         no_browser_env,
     )
+    from cca.account.model import require_profile  # noqa: PLC0415 - 启动路径才需要，保持惰性导入
+    from cca.account.store import ensure_onboarding_flag  # noqa: PLC0415
+    from cca.api.client import (  # noqa: PLC0415
+        api_launch_args,
+        check_api_profile,
+        identity_banner,
+        models_banner,
+    )
+    from cca.env import launch_env  # noqa: PLC0415
     from cca.session.push import (  # noqa: PLC0415 - push 顶部导入本模块，延迟破环
         background_guard,
         clear_stale_resume_job,
@@ -179,8 +186,10 @@ def cmd_run(name_or_none, claude_args: list) -> int:
 
     name = require_profile(name_or_none, usage="cca <profile> [claude 参数…]")
     check_api_profile(name)
-    if profile_kind(name) != "api":
-        # 订阅号起会话：顺手保证额度看门狗在（全机一个，没事可做自己退出）；它出什么事都不该拦住启动
+    from cca.account import tier  # noqa: PLC0415
+    if tier.is_plan_profile(name):
+        # 套餐号（订阅号 / 套餐 API 号）起会话：顺手保证额度看门狗在（全机一个，没事可做自己退出）；
+        # 它出什么事都不该拦住启动
         from cca.session.watchdog import ensure_running  # noqa: PLC0415 - 用到才导入
 
         with contextlib.suppress(Exception):
@@ -230,6 +239,7 @@ def _keep_name_on_bg_resume(name: str, claude_args: list) -> tuple[list, tuple]:
     直接把提示当启动提示，CC 会按提示给会话另起名字、盖掉原名（11-14 closed-loop-engine 被别的会话
     这样叫醒，变成 golden-block-digest-runfields）。返回 (改好的参数, (完整编号, 待投的话))；不用改返回原参数和空元组。
     """
+    from cca.paths import profile_dir  # noqa: PLC0415
     from cca.session.native import resume_launch  # noqa: PLC0415
     from cca.session.transcript import find_transcript, resume_id  # noqa: PLC0415
 
@@ -265,44 +275,95 @@ def _bg_resume_then_deliver(name: str, exe: str, claude_args: list, env: dict, p
     return 0
 
 def _sanitize_resume(name: str, claude_args: list) -> None:
-    """续会话前清掉 Anthropic 不认的字段（Gemini 历史里的 tool_use.signature）。
+    """续会话前按目标号清掉历史里它不认的内容（Gemini 签名 / GLM 内建工具块）。
 
-    会话还活着、或者目标本身是 Gemini 号时不清：前者会丢回合，后者删了签名
-    Gemini 下一轮反而会 400。
+    会话还活着就不动记录：进程手里是改写前的历史，覆盖会丢新回合（停了再续就会清）。
     """
+    from cca.paths import profile_dir  # noqa: PLC0415
     from cca.session.transcript import (  # noqa: PLC0415 - 只在续会话时需要
         resume_id,
         session_live,
         strip_session,
-        target_needs_strip,
     )
 
     session = resume_id(claude_args)
-    if not session or not target_needs_strip(name):
+    if not session:
         return
     if session_live(session):
         note("这条会话还有进程在跑，这次不改写记录（停了再续就会清）")
         return
-    stripped = strip_session(session, profile_dir(name) / "projects")
-    if stripped:
-        note(f"清掉了 {stripped} 处 tool_use.signature（Gemini 历史），接着跑")
+    cleaned = strip_session(session, profile_dir(name) / "projects", account=name)
+    if cleaned:
+        note(f"清掉了 {cleaned.describe()}，接着跑")
 
 
 def cmd_version() -> int:
+    from cca.paths import repo_root  # noqa: PLC0415 - 用到才导入
+
     vf = repo_root() / "VERSION"
     ver = vf.read_text(encoding="utf-8").strip() if vf.is_file() else "unknown"
     say(f"claude-acct {ver}")
     return 0
 
-def _run_command(head: str, rest: list, dispatch: dict):
-    """按子命令分发；不是已知命令时返回 None（留给调用方当号名处理）。"""
+# 子命令 -> (模块, 函数名)：只在真的命中时才 import，避免每个 `cca version` / `sideagent latest`
+# 子进程都加载整棵业务模块树（0.2 秒级固定启动成本）。
+_LAZY_COMMANDS = {
+    "new": ("cca.account.lifecycle", "cmd_new"),
+    "import": ("cca.account.lifecycle", "cmd_import"),
+    "add": ("cca.account.lifecycle", "cmd_add"),
+    "login": ("cca.account.lifecycle", "cmd_login"),
+    "logout": ("cca.account.lifecycle", "cmd_logout"),
+    "status": ("cca.report", "cmd_status"),
+    "list": ("cca.report", "cmd_list"),
+    "ls": ("cca.report", "cmd_list"),
+    "reset": ("cca.account.reset", "cmd_reset"),
+    "rm": ("cca.account.lifecycle", "cmd_rm"),
+    "mv": ("cca.account.lifecycle", "cmd_rename"),
+    "rename": ("cca.account.lifecycle", "cmd_rename"),   # 别名：文档与旧脚本还用 rename
+    "handoff": ("cca.account.lifecycle", "cmd_handoff"),
+    "watchdog": ("cca.session.watchdog", "cmd_watchdog"),
+    "wake": ("cca.session.wake", "cmd_wake"),
+    "quota-hint": ("cca.session.quota_hint", "cmd_quota_hint"),
+    "model": ("cca.account.lifecycle", "cmd_model"),
+    "models": ("cca.account.lifecycle", "cmd_models"),
+    "sideagent": ("cca.dispatch.api", "cmd_sideagent"),
+    "mcp": ("cca.dispatch.api", "cmd_mcp"),
+    "plugin": ("cca.dispatch.api", "cmd_plugin"),
+    "trim": ("cca.session.trim", "cmd_trim"),
+    "refresh-id": ("cca.session.refresh_id", "cmd_refresh_id"),
+    "stop-bg": ("cca.session.push", "cmd_stop_bg"),
+    "resume-bg": ("cca.session.push", "cmd_resume_bg"),
+    "sessions": ("cca.report", "cmd_sessions"),
+    "agents": ("cca.report", "cmd_agents"),
+    "accounts": ("cca.accounts_api", "cmd_accounts"),
+    "session": ("cca.accounts_api", "cmd_session"),
+    "fork": ("cca.session.fork", "cmd_fork"),
+    "which": ("cca.account.lifecycle", "cmd_which"),
+    "set": ("cca.account.lifecycle", "cmd_set"),
+    "prompt": ("cca.account.lifecycle", "cmd_prompt"),
+    "sync": ("cca.account.lifecycle", "cmd_sync"),
+    "doctor": ("cca.doctor", "cmd_doctor"),
+    "clean": ("cca.maintenance", "cmd_clean"),
+}
+
+def _run_command(head: str, rest: list, dispatch=None):
+    """按子命令分发；不是已知命令时返回 None（留给调用方当号名处理）。
+
+    dispatch 保留参数兼容旧调用；默认按 _LAZY_COMMANDS 惰性加载对应处理函数。
+    """
     if head in REMOVED_COMMANDS:
         die(f"{head} 已移除 —— {REMOVED_COMMANDS[head]}")
+    if dispatch is None:
+        dispatch = _LAZY_COMMANDS
     if head in dispatch:
         if any(a in ("-h", "--help") for a in rest):
             say(COMMAND_USAGE.get(head, usage()))
             return 0
-        return dispatch[head](rest)
+        target = dispatch[head]
+        if callable(target):
+            return target(rest)
+        module_name, attr = target
+        return getattr(importlib.import_module(module_name), attr)(rest)
     if head == "version":
         return cmd_version()
     if head.startswith("-"):
@@ -315,45 +376,12 @@ def main(argv=None) -> int:
     # 终端显示固定上海，但只在格式化时换算（report.format_clock），不改 os.environ：
     # 改了会把上海时区传给子进程，claude 的后台守护进程会把它固化下来。
     # 传给 claude 的时区跟出口 IP 走（见 env.launch_env）。
-    from cca.account.lifecycle import (  # noqa: PLC0415 - lifecycle 顶部导入本模块，延迟破环
-        cmd_add,
-        cmd_handoff,
-        cmd_import,
-        cmd_login,
-        cmd_logout,
-        cmd_model,
-        cmd_models,
-        cmd_new,
-        cmd_prompt,
-        cmd_rename,
-        cmd_rm,
-        cmd_set,
-        cmd_sync,
-        cmd_which,
-    )
-    from cca.account.reset import cmd_reset  # noqa: PLC0415 - 用到才导入
-    from cca.accounts_api import cmd_accounts, cmd_session  # noqa: PLC0415 - 用到才导入
-    from cca.dispatch.api import cmd_mcp, cmd_plugin, cmd_sideagent  # noqa: PLC0415 - 号这边只经过 dispatch.api 碰派活
-    from cca.doctor import cmd_doctor  # noqa: PLC0415 - doctor 顶部导入本模块，延迟破环
-    from cca.report import (  # noqa: PLC0415 - report 顶部导入本模块，延迟破环
-        cmd_agents,
-        cmd_list,
-        cmd_sessions,
-        cmd_status,
-    )
-    from cca.session.fork import cmd_fork  # noqa: PLC0415 - fork 顶部导入本模块，延迟破环
-    from cca.session.push import (  # noqa: PLC0415 - push 顶部导入本模块，延迟破环
-        cmd_resume_bg,
-        cmd_stop_bg,
-    )
-    from cca.session.quota_hint import cmd_quota_hint  # noqa: PLC0415 - 用到才导入
-    from cca.session.trim import cmd_trim  # noqa: PLC0415 - trim 顶部导入本模块，延迟破环
-    from cca.session.wake import cmd_wake  # noqa: PLC0415 - 用到才导入
-    from cca.session.watchdog import cmd_watchdog  # noqa: PLC0415 - 用到才导入
     argv = list(sys.argv[1:] if argv is None else argv)
     invoked = Path(sys.argv[0]).name
 
     if invoked == "ccl":  # ccl 是 list 的别名
+        from cca.report import cmd_list  # noqa: PLC0415
+
         return cmd_list(argv)
 
     if not argv:
@@ -365,43 +393,7 @@ def main(argv=None) -> int:
         return 0
 
     head, rest = argv[0], argv[1:]
-    dispatch = {
-        "new": cmd_new,
-        "import": cmd_import,
-        "add": cmd_add,
-        "login": cmd_login,
-        "logout": cmd_logout,
-        "status": cmd_status,
-        "list": cmd_list,
-        "ls": cmd_list,
-        "reset": cmd_reset,
-        "rm": cmd_rm,
-        "mv": cmd_rename,
-        "rename": cmd_rename,   # 别名：文档与旧脚本还用 rename
-        "handoff": cmd_handoff,
-        "watchdog": cmd_watchdog,
-        "wake": cmd_wake,
-        "quota-hint": cmd_quota_hint,
-        "model": cmd_model,
-        "models": cmd_models,
-        "sideagent": cmd_sideagent,
-        "mcp": cmd_mcp,
-        "plugin": cmd_plugin,
-        "trim": cmd_trim,
-        "stop-bg": cmd_stop_bg,
-        "resume-bg": cmd_resume_bg,
-        "sessions": cmd_sessions,
-        "agents": cmd_agents,
-        "accounts": cmd_accounts,
-        "session": cmd_session,
-        "fork": cmd_fork,
-        "which": cmd_which,
-        "set": cmd_set,
-        "prompt": cmd_prompt,
-        "sync": cmd_sync,
-        "doctor": cmd_doctor,
-    }
-    handled = _run_command(head, rest, dispatch)
+    handled = _run_command(head, rest)
     if handled is not None:
         return handled
 

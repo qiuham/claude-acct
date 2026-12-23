@@ -338,6 +338,34 @@ class StateTest(unittest.TestCase):
         self.assertFalse(sideagent.running("没有这个号"))
 
 
+
+class ReadonlyArgsTest(unittest.TestCase):
+    """只读实例的 claude 参数：dontAsk、只读工具清单、写工具显式拒绝；记录里认得出来（追问时沿用）。"""
+
+    def test_args(self):
+        args = sideagent.readonly_args()
+        self.assertEqual(args[:2], ["--permission-mode", "dontAsk"])
+        allow = args[args.index("--allowedTools") + 1].split(",")
+        deny = args[args.index("--disallowedTools") + 1].split(",")
+        self.assertIn("Bash(git show:*)", allow)
+        self.assertIn("Read", allow)
+        self.assertNotIn("Bash", allow)                 # 没有不带前缀的 Bash
+        self.assertFalse(any(item in allow for item in deny))
+        self.assertTrue({"Edit", "Write"} <= set(deny))
+        self.assertTrue(sideagent.is_readonly(["--model", "opus", *args]))
+        self.assertFalse(sideagent.is_readonly(["--model", "opus"]))
+        self.assertIn("Bash(git * --output*)", deny)    # 放行的命令里会写文件的参数
+        self.assertNotIn("Bash(find:*)", allow)          # find -delete / -exec 会写
+
+    def test_acp_command_check(self):
+        ok = sideagent.readonly_command_ok
+        self.assertTrue(ok("git log --oneline -1"))
+        self.assertTrue(ok("grep -rn foo src"))
+        for bad in ("git log -1 --output=/tmp/x", "git log | head", "cat a > b", "ls; rm -rf x", "rg x --pre sh",
+                    "find . -delete", "git branch -D x", "git -C /x log", "echo $(id)", ""):
+            self.assertFalse(ok(bad), bad)
+
+
 if __name__ == "__main__":
     unittest.main()
 

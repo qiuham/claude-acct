@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -20,16 +21,53 @@ API = "http://ip-api.com/json/?fields=status,query,countryCode,timezone"
 # 语言固定美式英语；时区跟出口 IP 走，探测失败才回落新加坡（见 env.launch_env）。
 _available: set[str] | None = None
 _PROBE_CACHE: dict = {}      # 代理 → (探测时刻, 结果)
+_PROBE_INFLIGHT: dict = {}   # 代理 → Event：同一代理同时只发一次探测，等待者共用这一次的结果
+_PROBE_LOCK = threading.Lock()
 PROBE_TTL = 300.0            # 常驻进程（watchdog）活很久：失败的探测和旧的出口信息都不能永远沿用
 
 
+def _proxy_key(proxy: str | None) -> str:
+    """代理字符串归一化成缓存/单飞的键：None 和空串相同，忽略尾部斜杠。"""
+    if proxy is None:
+        return ""
+    return str(proxy).strip().rstrip("/")
+
+
 def probe_cached(proxy: str | None) -> dict | None:
-    """同一个进程里按代理缓存探测结果 PROBE_TTL 秒：搬会话要连着起好几个子进程，不必每次都查。"""
+    """同一个进程里按代理缓存探测结果 PROBE_TTL 秒：搬会话要连着起好几个子进程，不必每次都查。
+
+    同一代理同时来多个调用时只让一个线程去 probe，其余线程等这次的结果（成功或失败都共享）。
+    不加新的缓存：失败的探测照样按现有语义记在进程内 PROBE_TTL，下一批调用仍会重查。
+    """
+    key = _proxy_key(proxy)
     now = time.monotonic()
-    cached = _PROBE_CACHE.get(proxy)
-    if cached is None or now - cached[0] >= PROBE_TTL:
-        cached = _PROBE_CACHE[proxy] = (now, probe(proxy))
-    return cached[1]
+    with _PROBE_LOCK:
+        cached = _PROBE_CACHE.get(key)
+        if cached is not None and now - cached[0] < PROBE_TTL:
+            return cached[1]
+        slot = _PROBE_INFLIGHT.get(key)
+        leader = slot is None
+        if leader:
+            slot = {"event": threading.Event(), "result": None, "error": False}
+            _PROBE_INFLIGHT[key] = slot
+    if leader:
+        clean = str(proxy).strip() if proxy is not None else ""
+        try:
+            result = probe(clean or None)
+        except BaseException:  # 记下失败让等待者走 None，不让锁留在表里
+            with _PROBE_LOCK:
+                slot["error"] = True
+                _PROBE_INFLIGHT.pop(key, None)
+                slot["event"].set()
+            raise
+        with _PROBE_LOCK:
+            _PROBE_CACHE[key] = (now, result)
+            slot["result"] = result
+            _PROBE_INFLIGHT.pop(key, None)
+            slot["event"].set()
+        return result
+    slot["event"].wait()
+    return None if slot["error"] else slot["result"]
 
 
 def probe(proxy: str | None, *, timeout_s: float = 3.0) -> dict | None:

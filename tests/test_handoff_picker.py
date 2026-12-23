@@ -137,7 +137,7 @@ class AccountChoicesTest(unittest.TestCase):
         self.assertIsNone(choices["003"].disabled)
         self.assertIn("5 小时 10%", choices["003"].title)
         self.assertIn("7 天 40%", choices["003"].title)
-        self.assertEqual(choices["ds"].disabled, "不是同一种号、同一模型家族")   # 和自动换号同一条规则
+        self.assertEqual(choices["ds"].disabled, "没配 key")   # 按量 key 号，没 key 用不了
 
     def test_targets_ordered_by_weekly_reset(self):
         """能换的按自动换号的顺序（余量充足的里周额度最早重置的先用）排在前面，换不了的灰掉跟在后面。"""
@@ -151,6 +151,23 @@ class AccountChoicesTest(unittest.TestCase):
         rows = [at("b001", 48), row("ds", kind="api"), at("b004", 3), row("b005")]
         order = [c.value for c in handoff_picker.target_choices(rows, "001", self.shares)]
         self.assertEqual(order, ["b004", "b001", "b005", "ds"])
+
+    def test_coding_plan_api_selectable_before_key_account(self):
+        glm = {"profile": "glm", "kind": "api", "family": "GLM", "base_url": "https://open.bigmodel.cn/api/anthropic",
+               "usage": {"windows": {"five_hour": {"percent": 10}, "seven_day": {"percent": 20}}},
+               "background": {"running": 0}}
+        qwen = {"profile": "qwen", "kind": "api", "family": "Qwen",
+                "base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic",
+                "usage": {"windows": {}}, "background": {"running": 0}}
+        key = {"profile": "ds", "kind": "api", "family": "DeepSeek", "base_url": "https://api.deepseek.com/anthropic",
+               "usage": {"windows": {}}, "background": {"running": 0}}
+        rows = (glm, qwen, key)
+        with mock.patch("cca.session.quota_hint.has_api_key", return_value=True):
+            choices = [c for c in handoff_picker.target_choices(rows, "", self.shares) if c.value != "iso"]
+        self.assertEqual([c.value for c in choices], ["glm", "qwen", "ds"])
+        self.assertTrue(all(c.disabled is None for c in choices))
+        self.assertIn("套餐号，额度查不到", choices[1].title)
+        self.assertIn("按量 key 号", choices[2].title)
 
     def test_source_disables_isolated(self):
         choices = {c.value: c for c in handoff_picker.source_choices(self.rows, self.shares)}
@@ -282,6 +299,19 @@ class CmdHandoffTest(unittest.TestCase):
             self.assertEqual(lifecycle.cmd_handoff(["001", "002", "--dry-run"]), 0)
         selection.assert_not_called()
         self.assertIn("只剩停掉的会话", out.getvalue())
+
+    def test_full_target_is_refused_before_anything_moves(self):
+        """目标号接不了（额度用满等）：直接说明，不停源号、不搬（不然 watchdog 下一轮又搬走）。"""
+        err = io.StringIO()
+        with mock.patch.object(lifecycle, "require_profile"), \
+                mock.patch.object(lifecycle, "target_problem", return_value="目标号额度已经用满"), \
+                mock.patch.object(lifecycle, "handoff_candidates") as found, \
+                mock.patch.object(lifecycle, "run_handoff") as moved, \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            lifecycle.cmd_handoff(["b004", "005", "--only=e2a9dfb5"])
+        found.assert_not_called()
+        moved.assert_not_called()
+        self.assertIn("005 现在接不了会话：目标号额度已经用满", err.getvalue())
 
     def test_cancel_exits_zero_and_moves_nothing(self):
         with mock.patch.object(lifecycle, "handoff_candidates", return_value=[session(1)]), \

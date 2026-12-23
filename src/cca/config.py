@@ -35,6 +35,7 @@ SUBCOMMANDS = (
     "plugin",
     "mcp",
     "trim",
+    "refresh-id",
     "stop-bg",
     "resume-bg",
     "sessions",
@@ -45,6 +46,7 @@ SUBCOMMANDS = (
     "which",
     "sync",
     "doctor",
+    "clean",
     "set",
     "prompt",
     "version",
@@ -436,6 +438,8 @@ cca set on <号>                        恢复
 
 TRIM_USAGE = "cca trim <会话id|前缀> [--keep=<tokens>] [--dry-run] [--force]"
 
+REFRESH_ID_USAGE = "cca refresh-id <会话id|前缀> [--to=<新uuid>] [--dry-run] [--no-backup]"
+
 TRIM_KEEP_DEFAULT = 400_000
 
 MODEL_USAGE = ("cca model [<号>] [--main <slug>] [--sub <slug>] [--opus <slug>] [--sonnet <slug>] "
@@ -451,7 +455,7 @@ MODEL_ALIAS_FLAGS = {
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
 
 HANDOFF_USAGE = ("cca handoff <源号> <目标号> [--only=<前缀|标题>]… [--all] [--dry-run] "
-               "[--attach] [--strip-tool-search] [--json] | cca handoff <目标号> --current | cca handoff --stay")
+               "[--attach] [--strip-tool-search] [--json] | cca handoff <目标号> --current [--now] | cca handoff --stay")
 
 HANDOFF_CANCELLED = "已取消，什么都没动"
 
@@ -504,8 +508,10 @@ PROMPT_USAGE = """cca prompt [status|replace|restore] —— 把系统提示里�
 
 ACCOUNTS_USAGE = """cca accounts --json —— 能派活的号，按推荐顺序（给模型、给派活程序挑号用；人看用 cca ls）
 
-  每个号: name、kind（claude 订阅 / api 按量 / acp 订阅（agy））、family（Claude、DeepSeek、Gemini…）、
-  5 小时和 7 天已用、usable（能不能用）、why（不能用的原因）、running（在跑几个 sideagent）、priority"""
+  每个号: name、kind（claude 订阅 / api 套餐 / api 按量 / acp 订阅（agy））、family（Claude、DeepSeek、Gemini…）、
+  5 小时和 7 天已用、usable（能不能用）、why（不能用的原因）、running（在跑几个 sideagent）、priority。
+  排序即推荐顺序：能用的套餐号（claude 订阅 + api 套餐）在前并按 priority 编号，再是 acp 订阅（agy 只能派 sideagent），
+  api 按量号（key）最后，用不了的排最后。"""
 SESSION_USAGE = """cca session find <编号或标题> [--account=<号>] --json —— 会话在哪个号、在不在跑
 cca session wake <编号或标题> [--account=<号>] --deliver=- —— 没在跑就在原号续上，再投一句（从标准输入读）
 
@@ -540,6 +546,18 @@ COMMAND_USAGE = {
   确认那条登记是残留（进程已退出）时加 --force。
   例: cca trim 4bd0a614 --dry-run         # 只看计划
       cca trim 4bd0a614 --keep=300000     # 裁到 30 万 tokens 以内
+""",
+    "refresh-id": """cca refresh-id <会话id|前缀> [--to=<新uuid>] [--dry-run] [--no-backup] —— 全量替换 session id
+
+  把一条已停会话的旧 session id 原地换成新 UUID：
+  - transcript、子代理 JSONL、各号 history.jsonl/.claude.json：只改 JSON 的 sessionId/session_id 等字段，
+    对话正文不改（改正文会改 prompt 前缀，缓存就不命中了）
+  - 各号 session-env/<id>、file-history/<id> 目录改名；删掉进程已不在的旧 sessions 登记
+  - cca 的 sessions/<id>.json、inbox/<id>/、sideagents/.sync-<id>.beat、sideagent 状态和缓存全量换
+  会话或它名下的 sideagent 还在跑时拒绝；默认改写前备份到 ~/.claude-accounts/_session-backups/。
+  例: cca refresh-id 4bd0a614 --dry-run
+      cca refresh-id 4bd0a614                 # 随机生成新 UUID
+      cca refresh-id 4bd0a614 --to=<uuid>     # 指定新 UUID
 """,
     "model": """cca model [<号>] [--main <slug>] [--sub <slug>] [--opus/--sonnet/--haiku/--fable <slug>]
                 [--effort low|medium|high|xhigh] [--all] [--json]
@@ -578,12 +596,13 @@ COMMAND_USAGE = {
 """,
     "watchdog": """cca watchdog [status] | cca watchdog --dry-run | cca watchdog stop
 
-  额度看门狗：全机一个常驻进程，管订阅号的后台会话换号和叫醒。不用手动起——
-  `cca quota-hint`（面板插件定时调）和 `cca <号>` 启动订阅号会话时会顺手拉起；订阅号上没有活着的
+  额度看门狗：全机一个常驻进程，管套餐号（Claude 订阅 + 套餐 API 号）的后台会话换号和叫醒。不用手动起——
+  `cca quota-hint`（面板插件定时调）和 `cca <号>` 启动套餐号会话时会顺手拉起；套餐号上没有活着的
   后台会话、也没有待叫醒的条目时自己退出。
   规矩：
-    · 订阅号某个窗口到了提醒点（5 小时 95%、7 天 100%），这个号上还在干活的后台会话，在这一轮结束时
-      搬走（编号、名字不变，后台任务会停掉，续上后会收到通知）。目标号的挑法同 cca quota-hint。
+    · 套餐号某个窗口到了提醒点（5 小时 95%、7 天 100%），这个号上还在干活的后台会话，在这一轮结束时
+      搬走（编号、名字不变，后台任务会停掉，续上后会收到通知）。目标号的挑法同 cca quota-hint：
+      套餐号（Claude 订阅 + 套餐 API 号）优先，按量 key 号最后兜底。
     · 已经撞墙的会话立刻搬，不看阈值也不看下面的例外。
     · 不搬：卡住的窗口不到 15 分钟就重置 · 会话闲了 30 分钟以上 · 会话里运行过 `cca handoff --stay`
       （同一个重置时刻内有效）· 源号额度已经恢复。
@@ -600,9 +619,11 @@ COMMAND_USAGE = {
   默认只搬"没在跑的"（接管后会继续跑，烧目标号的额度）；--all 连在跑的一起
   非 tty 必须给 --only 或 --all（脚本里不留"猜你想搬哪条"）
   --attach 搬完直接进那条会话（等价再敲一次 cca <目标号> attach <id>）
-  --current 自己换号：在后台会话里敲 cca handoff [<目标号>] --current，源号和会话 id 自己认（不写目标号就按额度挑）；
+  --current 自己换号：在后台会话里敲 cca handoff [<目标号>] --current，源号和会话 id 自己认（不写目标号就按额度挑：
+            套餐号优先，按量 key 号最后）；
             会话里的面板插件提供 /cca handoff [<号>]、/cca stay 两个快捷命令；
-            登记给常驻的 watchdog，这一轮结束时它停源号、在目标号续跑，并让会话接着做（交互会话不支持）
+            登记给常驻的 watchdog，这一轮结束时它停源号、在目标号续跑，并让会话接着做；
+            --now 配 --current：马上搬，不等这一轮结束（/cca handoff 走这条）；交互会话不支持
   --stay    在后台会话里敲 cca handoff --stay：这条会话留在本号，这一段额度（同一个重置时刻）内
             不因为提醒点被搬走；撞墙了照样搬
   例: cca handoff 001 002 --only=abcde123
@@ -631,7 +652,7 @@ COMMAND_USAGE = {
   交办前面自动加一段身份说明（它是谁分出来的、做完向谁回报）。和 sideagent 的区别：sideagent 是本会话名下的帮手，
   干完回报、闲置退出；fork 适合「一块要独立负责几天的活」。
 
-  --to <号>   开在哪个号；不写就按额度挑订阅号（和自动换号同一套排序）。API 号要显式写
+  --to <号>   开在哪个号；不写就按额度挑（和自动换号同一套排序：套餐号优先，按量 key 号最后）
   --fresh     不带对话，只带交办（来源会话很长、交办已经写全时更省）
   --from <会话> 从哪条会话分：名字、编号前缀或完整编号（按名字找的规则和 sideagent_send 一样）
   交办写 - 从 stdin 读（长交办用 heredoc）。同名的会话还在跑时拒绝（名字是别人找它的地址）。
@@ -684,6 +705,13 @@ COMMAND_USAGE = {
   --probe-key  对 API 号**带密钥**发一次最小请求验证密钥：2xx = 有效，401/403 = 被拒，
                5xx = 端点/上游报错（与 key 无关），其它 4xx = 通了但请求被拒
 """,
+    "clean": """cca clean [--dry-run] —— 清理账号根目录遗留的原子写临时文件
+
+  只清白名单内、超龄且是普通文件的残留：各号根目录的 policy-limits/oauth_refresh 等
+  *.tmp.*（超过 24 小时），以及 ~/.claude-accounts 下 cca 缓存写盘残留 <cache>.<pid>.tmp（超过 1 小时）。
+  不碰锁文件、符号链接、目录、最近还在写的临时文件；每轮最多清 500 个，剩下的再运行一次。
+  --dry-run 只列出会清理哪些，不删除。
+""",
     "new": """cca new <profile> —— 建号：建目录 + 铺共享软链 + 播种默认 settings
 
   播种源是 ~/.cca/defaults/settings.json（跟任何账号解耦，可以直接编辑）；
@@ -729,6 +757,8 @@ COMMAND_USAGE = {
 
   install  把 sideagent 的 MCP 工具（sideagent_send 等）注册进号的配置，重启会话生效。
            cca add / cca login 成功后会自动注册；老号用 --all 补齐，反复跑没有副作用。
+           本机清单 ~/.cca/defaults/mcp.json 里的服务（{"mcpServers": {名字: 配置}}，值写 null = 撤掉）
+           也一起写进每个号；清单只在本机，别人用 cca 不受影响。
   serve    MCP 服务本体，由 claude 拉起，一般不用手跑。
 """,
     "sideagent": """cca sideagent <子命令> —— sideagent 的命令行入口（派活在对话里用 sideagent_* 工具）
@@ -743,8 +773,8 @@ COMMAND_USAGE = {
     "version": "cca version —— 打印版本（VERSION 文件）\n",
     "quota-hint": """cca quota-hint [<号>] [--json] [--session <完整会话编号>] —— 额度快满时换不换号、换到哪
 
-  在会话里（CLAUDE_CONFIG_DIR 指着哪个号）：那个号是订阅号、5 小时用到 95% 或 7 天用满时
-  （CCA_QUOTA_HINT_PERCENT / CCA_QUOTA_HINT_WEEKLY_PERCENT 可调）给提醒：推荐换到哪个号（订阅号里，两个窗口离提醒点都还差 15 个点以上的优先，其中有重置卡的、再是周额度最早重置的）、
+  在会话里（CLAUDE_CONFIG_DIR 指着哪个号）：那个号是套餐号（Claude 订阅 + 套餐 API 号）、5 小时用到 95% 或 7 天用满时
+  （CCA_QUOTA_HINT_PERCENT / CCA_QUOTA_HINT_WEEKLY_PERCENT 可调）给提醒：推荐换到哪个号（套餐号里，两个窗口离提醒点都还差 15 个点以上的优先，其中有重置卡的、再是周额度最早重置的；按量 key 号最后）、
   怎么换（后台会话：cca handoff <目标号> --current；交互会话：退出后 cca <目标号> --resume <编号>）。
   给后台会话提醒的同时，替它预约有条件的叫醒：万一撞墙停下，额度重置后自动叫醒它接着做（只叫真撞墙停下的）。
   面板插件在会话里定时跑 --json（远时 5 分钟一次；离阈值 15 个百分点以内 2 分钟一次，额度超过 2 分钟就现取），

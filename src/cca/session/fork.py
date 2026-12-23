@@ -7,7 +7,7 @@
     cca fork <名字> [--to <号>] [--fresh] [--from <会话>] "<交办>"      # 交办写 - 从 stdin 读
 
 - 默认带上来源会话到此为止的完整对话（`--resume <来源> --fork-session`）；`--fresh` 只带交办。
-- 不写 `--to` 按额度挑订阅号（和自动换号同一套排序）；要用 API 号就写 `--to gpt` 这类。
+- 不写 `--to` 和自动换号同一套排序：套餐号（Claude 订阅 + 套餐 API 号）优先，按量 key 号最后。
 - 交办前面自动加一段身份说明：它是谁分出来的、该向谁回报。
 """
 
@@ -35,7 +35,8 @@ def header(*, parent_name: str, parent_id: str, name: str, target: str, forked: 
 
 
 def pick_account(rows: list) -> str:
-    """不写 --to：和 watchdog 换号同一套排序挑订阅号，再逐个过目标号预检（现取额度），过不了换下一个。
+    """不写 --to：和 watchdog 换号同一套排序挑（套餐号优先、按量 key 号最后），再逐个过目标号预检
+    （现取额度），过不了换下一个。
 
     11-21 portfolio-comove 被分到了周额度已经用满的 b004：当时只看缓存里的旧额度（b004 还写着 51%），
     一起来就撞墙，靠 watchdog 一分钟后搬走。
@@ -143,12 +144,19 @@ def cmd_fork(args: list) -> int:
     else:
         names = discover_profiles()
         # 额度按 cca ls 的规则取（5 分钟内的缓存，过期就现取），不只看本地旧快照
-        target = pick_account(_fetch_list_rows(names, _list_targets(names, cached_only=False), refresh=False))
+        target = pick_account(_fetch_list_rows(names, _list_targets(names, cached_only=False), refresh=False,
+                                              with_background=False))
         if not target:
-            die("现在没有两个窗口都还有余量的订阅号；用 --to 指定一个号（API 号也行）")
+            die("现在没有两个窗口都还有余量的套餐号；用 --to 指定一个号（按量 key 号也行）")
     if forked and not shares_sessions(target):
         die(f"{target} 是隔离号（对话目录不共用），带不过去完整对话；加 --fresh 只带交办，或换个号")
     prompt = header(parent_name=parent_name, parent_id=parent, name=name, target=target, forked=forked) + message
+    if forked:
+        from cca.session.transcript import clean_for_resume  # noqa: PLC0415
+
+        cleaned = clean_for_resume(target, parent)
+        if cleaned:
+            say(f"清掉了 {cleaned.describe()}")
     launch = ["--bg", *(["--resume", parent, "--fork-session"] if forked else []), "-n", name, prompt]
     try:
         r = _run_claude(api_launch_args(target, launch), target, capture=True, cwd=cwd, session=True)

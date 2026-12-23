@@ -167,6 +167,7 @@ class ServerSummaryTest(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.server = sideagent._SideagentServer("ds#t1", "/w", 60, [])  # noqa: SLF001
+        self.server.child_env = {"CLAUDE_CONFIG_DIR": str(self.root / "profile")}  # noqa: SLF001
         sideagent._write_state("ds#t1", {"pid": 1})  # noqa: SLF001
         self.replies = []
         self.prompts = []

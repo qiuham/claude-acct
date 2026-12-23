@@ -35,10 +35,7 @@ def _claude() -> str:
 
 def _run(name: str, args: list, cwd: str | None = None) -> tuple[bool, str]:
     """在这个号的配置目录里跑一条 claude 命令；cwd 给项目范围的命令用。"""
-    import os  # noqa: PLC0415
-
-    env = dict(os.environ)
-    env["CLAUDE_CONFIG_DIR"] = str(accounts_api.config_dir(name))
+    env = accounts_api.helper_env(name)
     result = subprocess.run(  # noqa: S603 - 参数由本模块拼好
         [_claude(), *args], env=env, capture_output=True, text=True, check=False, cwd=cwd,
         stdin=subprocess.DEVNULL,

@@ -597,7 +597,8 @@ def summarize_once(name: str, runner=None) -> str:
     state = sideagent._read_state(name)  # noqa: SLF001
     if not state.get("busy"):
         return "skip idle"
-    folder = accounts.config_dir(str(state.get("account") or ""))
+    account = str(state.get("account") or "")
+    folder = accounts.config_dir(account)
     model = summary.configured_model(folder) if folder is not None else ""
     if not model:
         return "skip off"
@@ -608,7 +609,10 @@ def summarize_once(name: str, runner=None) -> str:
     if not notes:
         return "skip empty"
     turn = state.get("turn_started")
-    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(folder)}
+    env, _reason = accounts.summary_env(account)
+    if not env:
+        return "skip unavailable"
+    env["CLAUDE_CONFIG_DIR"] = str(folder)
     reply = (runner or summary.run_model)(model, summary.user_prompt(notes, str(state.get("summary") or "")),
                                          env, cwd if cwd and Path(cwd).is_dir() else str(Path.home()))
     with STATE_LOCK:

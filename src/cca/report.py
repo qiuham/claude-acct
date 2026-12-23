@@ -11,8 +11,11 @@ from importlib import metadata
 from zoneinfo import ZoneInfo
 
 from cca.account.model import (
+    credential_oauth,
     discover_profiles,
     has_subscription_login,
+    read_credentials,
+    read_global_config,
     read_identity,
     require_profile,
 )
@@ -33,6 +36,7 @@ from cca.api.usage import (
     live_usage,
     local_subscription,
     profile_subscription,
+    read_reset_cache,
     read_subscription_cache,
     read_usage_cache,
     usage_roominess,
@@ -203,10 +207,11 @@ def usage_line(snap: dict, *, with_snapshot: bool = True) -> str:
         return "无快照（claude 下次启动会刷新）"
     parts = []
     for w in snap["windows"].values():
+        when = format_clock(w["resets_at"]) if w.get("resets_at") else ""
         if w["reset_passed"]:
-            parts.append(f"{w['label']} {w['percent']}%*（{format_clock(w['resets_at'])} 已重置，旧值）")
+            parts.append(f"{w['label']} {w['percent']}%*" + (f"（{when} 已重置，旧值）" if when else "（已重置，旧值）"))
         else:
-            parts.append(f"{w['label']} {w['percent']}%（{format_clock(w['resets_at'])} 重置）")
+            parts.append(f"{w['label']} {w['percent']}%" + (f"（{when} 重置）" if when else ""))
     if with_snapshot and snap["fetched_at"]:
         parts.append(f"快照 {format_clock(snap['fetched_at'])}")
     return " · ".join(parts)
@@ -314,14 +319,18 @@ def model_family(kind: str, model: str, provider: str) -> str:
         return "Claude"
     for text in (model.lower(), provider.lower()):
         for word, family in (("deepseek", "DeepSeek"), ("gpt", "GPT"), ("claude", "Claude"),
-                             ("gemini", "Gemini"), ("qwen", "Qwen"), ("kimi", "Kimi"), ("glm", "GLM")):
+                             ("gemini", "Gemini"), ("minimax", "MiniMax"), ("qwen", "Qwen"), ("kimi", "Kimi"),
+                             ("moonshot", "Kimi"), ("glm", "GLM"), ("k3", "Kimi"), ("k2", "Kimi")):
             if word in text:
                 return family
     return UNKNOWN_FAMILY
 
 
-def _profile_row(name: str) -> dict:
-    ident = read_identity(name)
+def _profile_row(name: str, *, with_background: bool = True) -> dict:
+    config = read_global_config(name)
+    ident = read_identity(name, config=config)
+    credentials = read_credentials(name)
+    oauth = credential_oauth(credentials)
     kind = profile_kind(name)
     marker = read_marker(name)[0] if kind == "api" else None
     model = str(((marker or {}).get("env") or {}).get("ANTHROPIC_MODEL") or "")
@@ -335,7 +344,7 @@ def _profile_row(name: str) -> dict:
         "api_label": api_display((marker or {}).get("provider", ""), (marker or {}).get("base_url", "")),
         "dir": str(profile_dir(name)),
         "config_dir_override": str(profile_dir(name)),
-        "logged_in": has_subscription_login(name),
+        "logged_in": has_subscription_login(name, credentials=credentials),
         # 隔离号：对话目录自己一份，别的号的对话搬不过去（handoff 面板不列它）
         "isolated": not shares_sessions(name),
         "email": ident.get("email", ""),
@@ -343,9 +352,11 @@ def _profile_row(name: str) -> dict:
         "seat_tier": ident.get("seat_tier", ""),
         "rate_tier": ident.get("rate_tier", ""),
         "extra_usage": ident.get("extra_usage"),
-        "subscription": local_subscription(name),
-        "usage": usage_snapshot(name),
-        "background": background_summary(name),
+        "subscription": local_subscription(name, oauth=oauth),
+        "usage": usage_snapshot(name, config=config),
+        # background_summary 会为该号启一次 `claude agents --json`；额度提醒/换号挑目标不需要它，
+        # 每个会话每分钟都跑，不能按号拉几十个 claude 进程。
+        "background": background_summary(name) if with_background else {"running": 0, "total": 0, "sessions": []},
     }
 
 def _background_sessions_text(sessions: list, profile: str = ""):
@@ -399,7 +410,7 @@ def status_payload(name: str) -> dict:
         _marker, error = read_marker(name)
         if _marker is None:
             die(error)
-    row = _profile_row(name)
+    row = _with_plan_usage(_profile_row(name))
     row["subscription"] = profile_subscription(name)
     row["reset_cards"] = reset_cards_payload(name, row["kind"])
     sessions = active_workers(name)
@@ -444,7 +455,21 @@ def _add_api_status_rows(grid, row: dict, name: str) -> None:
         )
     if state == "缺失":
         grid.add_row("", _plain(f"→ 修复: cca login {name} --key <key>", style="yellow"))
-    grid.add_row("额度", _plain("-（API 号按量计费，用量看供应商控制台）"))
+    from cca.api import plan_usage  # noqa: PLC0415
+
+    usage = row.get("usage") or {}
+    if usage.get("windows"):
+        line = usage_line(usage, with_snapshot=False)
+        if usage.get("fetched_at"):
+            line += f"（{format_clock(usage['fetched_at'])} 取）"
+        if usage.get("live_error"):
+            line += f"；实时取失败：{usage['live_error']}"
+        grid.add_row("额度", _plain(line))
+    elif plan_usage.capable(name):
+        grid.add_row("额度", _plain(f"取不到：{usage.get('live_error') or '供应商没有返回用量'}（Coding Plan 套餐用量接口）",
+                                    style="yellow"))
+    else:
+        grid.add_row("额度", _plain("-（API 号按量计费，用量看供应商控制台）"))
     grid.add_row("后台会话", _background_sessions_text(active_workers(name), name))
 
 def _add_subscription_rows(grid, sub: dict) -> None:
@@ -526,7 +551,7 @@ def render_status(name: str, *, as_json: bool = False) -> None:
         _marker, error = read_marker(name)
         if _marker is None:
             die(error)
-    row = _profile_row(name)
+    row = _with_plan_usage(_profile_row(name))
     sessions = active_workers(name)
     console = make_console()
     grid = _status_grid()
@@ -580,14 +605,15 @@ def _reset_unknown_reason(name: str, kind: str) -> str:
     return "1 小时内没有查成功（令牌过期、限流或网络失败）"
 
 
-def reset_cards_payload(name: str, kind: str, now: float | None = None) -> dict:
+def reset_cards_payload(name: str, kind: str, now: float | None = None, *, cache: dict | None = None) -> dict:
     """一个号的重置卡（`cca ls --json` 的 reset_cards、`cca status`）。
 
     status：cards = 有能用的卡；none = 没有卡；ineligible = 没资格；unknown = 查不了（reason 说原因）。
     只算现在能用的卡（已生效、没到期、还剩张数）。不含令牌，也不含卡的编号。
+    批量构建行时 cache 传一次读好的 reset 缓存，避免每号重读同一个文件。
     """
     now = time.time() if now is None else now
-    entry = cached_resets(name, now) if kind != "api" else None
+    entry = cached_resets(name, now, cache=cache) if kind != "api" else None
     if entry is None:
         return {"status": "unknown", "reason": _reset_unknown_reason(name, kind), "count": None,
                 "first_expires_at": None, "eligible": None, "ineligible_reason": "", "fetched_at": None,
@@ -778,32 +804,65 @@ def _cached_for_failures(failures: dict) -> dict:
             for name in failures if isinstance(entry := cache.get(name), dict) and isinstance(entry.get("windows"), dict)}
 
 
-def _fetch_list_rows(names: list, targets: list, *, refresh: bool) -> list:
-    """并发取每行的本地信息、实时额度、订阅信息；失败一律降级，不拖垮面板。"""
-    live, subs = {}, {}
-    if refresh:
-        sys.stderr.write("正在取实时额度（直接请求 /usage 接口，一个号不到 1 秒；没取到的号显示本地快照并标出；"
-                         "--cached 可跳过）\n")
-    workers = min(16, max(4, len(names) + len(targets)))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        row_futures = {name: pool.submit(_profile_row, name) for name in names}
-        live_future = pool.submit(live_usage, targets, force=refresh)
-        subs_future = pool.submit(live_subscriptions, targets, force=refresh)
-        rows = [row_futures[name].result() for name in names]
-        live_failures = {}
-        if targets:
+def _apply_plan_usage(row: dict, quota: dict) -> None:
+    """把套餐号（Coding Plan）的额度写进这一行的 usage。"""
+    usage = row["usage"]
+    if quota.get("windows"):
+        usage["windows"] = quota["windows"]
+        usage["fetched_at"] = quota.get("fetched_at")
+        usage["source"] = quota.get("source") or "snapshot"
+    if quota.get("error"):
+        usage["live_error"] = str(quota["error"])
+
+
+def _apply_plan_future(row: dict, future) -> None:
+    try:
+        quota = future.result()
+    except Exception as exc:  # noqa: BLE001 - 取套餐额度出什么事都不许拖垮面板
+        quota = {"windows": {}, "fetched_at": None, "source": "none", "error": f"{type(exc).__name__}: {exc}"}
+    _apply_plan_usage(row, quota)
+
+
+def _plan_names(names: list) -> list:
+    """这些号里买了 Coding Plan、能查供应商套餐额度的 API 号。"""
+    from cca.api import plan_usage  # noqa: PLC0415
+
+    return [name for name in names if plan_usage.capable(name)]
+
+
+def _with_plan_usage(row: dict) -> dict:
+    """caa status 这类直接读一行的路径：套餐号补上 5 小时 / 周额度（有缓存用缓存，否则现取）。"""
+    if row.get("kind") == "api":
+        from cca.api import plan_usage  # noqa: PLC0415
+
+        if plan_usage.capable(row["profile"]):
             try:
-                live, live_failures = live_future.result()
-            except Exception:  # noqa: BLE001 - 取额度出任何事都不许拖垮面板
-                live, live_failures = {}, {}
-            try:
-                subs = subs_future.result()
-            except Exception:  # noqa: BLE001 - 取订阅同理：失败就只剩本地那两栏
-                subs = {}
-            for row in rows:
-                if subs.get(row["profile"]):
-                    row["subscription"] = subs[row["profile"]]
+                _apply_plan_usage(row, plan_usage.usage(row["profile"]))
+            except Exception as exc:  # noqa: BLE001 - 同上
+                row["usage"]["live_error"] = f"{type(exc).__name__}: {exc}"
+    return row
+
+
+def _collect_live(rows: list, live_future, subs_future) -> tuple:
+    """收订阅额度和订阅信息两个 future；失败降级成空，并挂上订阅信息。"""
+    try:
+        live, failures = live_future.result()
+    except Exception:  # noqa: BLE001 - 取额度出任何事都不许拖垮面板
+        live, failures = {}, {}
+    try:
+        subs = subs_future.result()
+    except Exception:  # noqa: BLE001 - 取订阅同理：失败就只剩本地那两栏
+        subs = {}
+    for row in rows:
+        if subs.get(row["profile"]):
+            row["subscription"] = subs[row["profile"]]
+    return live, failures
+
+
+def _merge_live_usage(rows: list, live: dict, live_failures: dict, plan_futures: dict) -> None:
+    """把实时额度、套餐额度和重置卡并进每一行。"""
     live = {**_cached_for_failures(live_failures), **live}
+    reset_cache = read_reset_cache()
     for row in rows:
         name = row["profile"]
         got = live.get(name)
@@ -811,8 +870,7 @@ def _fetch_list_rows(names: list, targets: list, *, refresh: bool) -> list:
         # （真机：005 的缓存 79%、claude 的快照 100%，面板端旧数字，和 CLI 里看到的不一致）。
         live_at = float(got.get("fetched_at") or 0) if got and got.get("windows") else 0.0
         snap_at = float(row["usage"].get("fetched_at") or 0)
-        stale_live = bool(got and got.get("windows") and live_at >= snap_at)
-        if stale_live:
+        if got and got.get("windows") and live_at >= snap_at:
             row["usage"]["windows"] = got["windows"]
             row["usage"]["fetched_at"] = live_at
             row["usage"]["source"] = got["source"]
@@ -823,7 +881,37 @@ def _fetch_list_rows(names: list, targets: list, *, refresh: bool) -> list:
         if live_failures.get(name):
             row["usage"]["live_error"] = str(live_failures[name])
         # 重置卡在额度那次请求里顺手写进了缓存：这里只读缓存，不另发请求
-        row["reset_cards"] = reset_cards_payload(name, row["kind"])
+        row["reset_cards"] = reset_cards_payload(name, row["kind"], cache=reset_cache)
+        if name in plan_futures:
+            _apply_plan_future(row, plan_futures[name])
+
+
+def _fetch_list_rows(names: list, targets: list, *, refresh: bool, cached_only: bool = False,
+                     with_background: bool = True) -> list:
+    """并发取每行的本地信息、实时额度、订阅信息；失败一律降级，不拖垮面板。
+
+    行任务（每个号跑 claude agents）和网络任务（订阅额度、套餐额度）分两个池：
+    网络任务先开始，互不挤占，慢的额度请求和快的行任务并行。
+    `with_background=False` 跳过每号一次 `claude agents --json`（额度提醒等只要额度/目标列表的调用方用）。
+    """
+    plan_names = _plan_names(names)
+    from cca.api import plan_usage  # noqa: PLC0415
+    if refresh:
+        sys.stderr.write("正在取实时额度（直接请求 /usage 接口，一个号不到 1 秒；没取到的号显示本地快照并标出；"
+                         "--cached 可跳过）\n")
+    row_workers = min(16, max(4, len(names)))
+    net_workers = min(16, max(4, 2 + len(plan_names)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=net_workers) as net_pool, \
+            concurrent.futures.ThreadPoolExecutor(max_workers=row_workers) as row_pool:
+        live_future = net_pool.submit(live_usage, targets, force=refresh)
+        subs_future = net_pool.submit(live_subscriptions, targets, force=refresh)
+        plan_futures = {name: net_pool.submit(plan_usage.usage, name, force=refresh, cached_only=cached_only)
+                        for name in plan_names}
+        row_futures = {name: row_pool.submit(_profile_row, name, with_background=with_background)
+                       for name in names}
+        rows = [row_futures[name].result() for name in names]
+        live, live_failures = _collect_live(rows, live_future, subs_future)
+    _merge_live_usage(rows, live, live_failures, plan_futures)
     return rows
 
 def acp_list_row(name: str, *, cached_only: bool = False, refresh: bool = False) -> dict:
@@ -854,9 +942,14 @@ def _acp_running(name: str) -> dict:
     return {"running": running, "total": running, "sessions": []}
 
 
-def list_rows(names: list, *, cached_only: bool = False, refresh: bool = False) -> list:
-    """每个号一行的数据（`cca ls --json` 的 profiles）；handoff 选择框和 cca ls 共用这一个函数。"""
-    return _fetch_list_rows(names, _list_targets(names, cached_only=cached_only), refresh=refresh)
+def list_rows(names: list, *, cached_only: bool = False, refresh: bool = False,
+              with_background: bool = True) -> list:
+    """每个号一行的数据（`cca ls --json` 的 profiles）；handoff 选择框和 cca ls 共用这一个函数。
+
+    `with_background=False` 跳过每号一次 `claude agents --json`：默认表格和只按额度决策的调用方不需要。
+    """
+    return _fetch_list_rows(names, _list_targets(names, cached_only=cached_only), refresh=refresh,
+                            cached_only=cached_only, with_background=with_background)
 
 def _list_roomiest(rows: list):
     """最空闲的号；只有一个号时没有比较对象，返回 None。"""
@@ -915,7 +1008,7 @@ def _list_cells(row: dict, *, wide: bool, countdown: bool = True) -> tuple:
         elif row["kind"] == "api":
             has_key = bool(read_api_key(row["profile"]))
             cells["login"] = _plain("是" if has_key else "否", style="green" if has_key else "yellow")
-            cells["snap"] = _plain("-")
+            cells["snap"] = _plain(format_clock(snap["fetched_at"]) if snap["fetched_at"] else "-")
             cells["extra"] = _plain("-")
         else:
             cells["login"] = _plain("是" if row["logged_in"] else "否",
@@ -950,10 +1043,12 @@ def _collect_list_cells(rows: list, *, wide: bool, countdown: bool = True) -> di
         reset_unclear = reset_unclear or (row["kind"] == "oauth" and (row.get("reset_cards") or {}).get(
             "status") == "unknown")
         body.append(cells)
-    api_rows = [row for row in rows if row["kind"] == "api"]
+    api_rows = [row for row in rows if row["kind"] == "api" and not (row.get("usage") or {}).get("windows")]
+    plan_rows = [row["profile"] for row in rows if row["kind"] == "api" and (row.get("usage") or {}).get("windows")]
     return {"body": body, "stale": stale, "extra_on": extra_on, "missing_key": missing_key,
             "reset_seen": reset_seen, "reset_unclear": reset_unclear, "resets_shown": resets_shown,
-            "api_rows": api_rows, "acp_rows": [row["profile"] for row in rows if row["kind"] == "acp"], "wide": wide, "countdown": countdown,
+            "api_rows": api_rows, "plan_rows": plan_rows,
+            "acp_rows": [row["profile"] for row in rows if row["kind"] == "acp"], "wide": wide, "countdown": countdown,
             "cached_only": cached_only, "live_failed": live_failed}
 
 def _column_width(key: str, body: list) -> int:
@@ -1057,7 +1152,11 @@ def _print_list_notes(console, data: dict) -> None:
     if data["extra_on"]:
         console.print(_plain(f"额外用量可用: {', '.join(data['extra_on'])}（其余号已关闭）", style="yellow"))
     if data["api_rows"]:
-        console.print(_plain("api 号没有订阅额度缓存（按量计费），用量看供应商控制台", style="dim"))
+        console.print(_plain(f"api 号没有订阅额度缓存（按量计费，或供应商没有 API 可查）："
+                             f"{', '.join(r['profile'] for r in data['api_rows'])}，用量看供应商控制台", style="dim"))
+    if data.get("plan_rows"):
+        console.print(_plain(f"Coding Plan 号（{', '.join(data['plan_rows'])}）：5 小时 / 周额度来自供应商的套餐用量接口"
+                             f"（{USAGE_LIVE_TTL // 60} 分钟缓存）", style="dim"))
     if data.get("acp_rows"):
         console.print(_plain(f"ACP 号（{', '.join(data['acp_rows'])}）：额度用它自己的 /usage 查（{USAGE_LIVE_TTL // 60} 分钟缓存），"
                              "只能派活，不能 cca <号> 起会话", style="dim"))
@@ -1116,7 +1215,8 @@ def cmd_list(args: list) -> int:
     # ② 实时额度要打网络（每个号 0.6–1s）。它们互不依赖 —— 逐个等是 1.7s + 1.4s，
     # 并发之后只等最慢的那一个（实测 3.1s → 1.9s；缓存命中时 ~0.4s）。
     acp_names = [n for n in names if profile_kind(n) == "acp"]
-    rows = list_rows([n for n in names if n not in acp_names], cached_only=cached_only, refresh=refresh) \
+    rows = list_rows([n for n in names if n not in acp_names], cached_only=cached_only, refresh=refresh,
+                     with_background=wide or as_json) \
         + [acp_list_row(n, cached_only=cached_only, refresh=refresh) for n in acp_names]
     hidden: dict = {}
     if active:

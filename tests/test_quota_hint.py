@@ -34,6 +34,17 @@ def row(name: str, five: int, seven: int, *, seven_in: float = 72, kind: str = "
     return {"profile": name, "kind": kind, "family": family, "logged_in": logged_in, "usage": {"windows": windows}}
 
 
+def plan_row(name: str, five: int = 0, seven: int = 0, *, seven_in: float = 72, family: str = "GLM") -> dict:
+    """Coding Plan API 号：kind=api，端点认出是套餐，有 5h/7d 窗口。"""
+    item = row(name, 0, 0, kind="api", family=family, seven_in=seven_in)
+    item["base_url"] = "https://open.bigmodel.cn/api/anthropic"
+    now = time.time()
+    item["usage"]["windows"] = {
+        "five_hour": {"percent": five, "resets_at": now + 2 * HOUR, "reset_passed": False},
+        "seven_day": {"percent": seven, "resets_at": now + seven_in * HOUR, "reset_passed": False}}
+    return item
+
+
 def everyone_shares(_name: str) -> bool:
     return True
 
@@ -65,21 +76,28 @@ class AdviseTest(unittest.TestCase):
     def test_api_account_is_never_warned(self):
         self.assertFalse(self.advise([row("ds", 0, 0, kind="api")], account="ds")["warn"])
 
+    def test_coding_plan_api_account_is_warned(self):
+        result = self.advise([plan_row("glm", 97, 20), row("b001", 0, 0)], account="glm")
+        self.assertTrue(result["warn"])
+        self.assertEqual(result["target"], "b001")
+        self.assertIn("5 小时额度已用 97%", result["text"])
+
     def test_account_with_reset_cards_goes_first(self):
-        """有重置卡的号先用（卡到期作废、要撞到额度才能用），卡越早到期越先；过期的卡不算；再按周额度早重置。"""
+        """谁的额度最先作废先用谁：快到期的卡（要撞到额度才能用）和快重置的周额度一起比早晚；
+        到期还远的卡不压过快重置的周额度（12-13 几个月后才到期的卡让会话全挤进有卡的号）；过期的卡不算。"""
         def cards(r: dict, days: float) -> dict:
             expires = datetime.fromtimestamp(time.time() + days * 86400, tz=UTC).isoformat()
             return {**r, "reset_cards": {"status": "cards", "count": 2, "first_expires_at": expires}}
 
         rows = [row("b004", 97, 20),
-                row("b002", 5, 10, seven_in=5),                       # 周额度最早重置，但没卡
-                cards(row("b001", 10, 30, seven_in=100), days=20),
-                cards(row("b003", 10, 30, seven_in=120), days=7),     # 卡最早到期
-                cards(row("b005", 10, 30, seven_in=6), days=-1)]      # 卡已过期：当没卡
+                row("b002", 5, 10, seven_in=30),                      # 周额度 30 小时后重置，没卡
+                cards(row("b001", 10, 30, seven_in=100), days=90),    # 卡还有三个月才到期：按周额度（100 小时）排
+                cards(row("b003", 10, 30, seven_in=120), days=0.5),   # 卡 12 小时后到期：最先
+                cards(row("b005", 10, 30, seven_in=60), days=-1)]     # 卡已过期：当没卡
         ranked = quota_hint.ranked_targets(rows, "b004", limits=quota_hint.thresholds(),
                                            shares=everyone_shares, now=time.time())
-        self.assertEqual([r["profile"] for r in ranked], ["b003", "b001", "b002", "b005"])
-        self.assertIn("有重置卡", quota_hint.target_why(ranked[0], quota_hint.thresholds(), time.time()))
+        self.assertEqual([r["profile"] for r in ranked], ["b003", "b002", "b005", "b001"])
+        self.assertIn("重置卡快到期", quota_hint.target_why(ranked[0], quota_hint.thresholds(), time.time()))
         self.assertIn("周额度较早重置", quota_hint.target_why(rows[4], quota_hint.thresholds(), time.time()))
 
         # 余量优先于卡：快满的有卡号排在余量充足的没卡号后面
@@ -106,13 +124,13 @@ class AdviseTest(unittest.TestCase):
         self.assertIn("`cca handoff --stay`", result["text"])
         self.assertTrue(result["key"].startswith("b004:five_hour:"))
 
-    def test_move_targets_are_same_kind_and_family(self):
-        """换号只换到同一种号、同一模型家族：订阅号换订阅号，DeepSeek 换 DeepSeek；隔离号、停用的、
-        没配 key 的都不行（11-20 b007#9f7501 撞墙后追问两次都在 b007 上接着开、都失败）。"""
+    def test_plan_accounts_rank_before_key_accounts(self):
+        """通用换号：Claude 订阅和 Coding Plan API 号同属套餐层（可跨厂商互搬），按量 key 号最后兜底；
+        隔离号、停用的、没配 key 的、ACP 号都不能当目标。"""
         rows = [row("b007", 97, 20), row("b006", 0, 0), row("b005", 10, 10),
-                row("ds", 0, 0, kind="api", family="DeepSeek"), row("ds2", 0, 0, kind="api", family="DeepSeek"),
-                row("ds3", 0, 0, kind="api", family="DeepSeek"), row("gpt", 0, 0, kind="api", family="GPT"),
-                row("agy", 0, 0, kind="acp", family="Gemini")]
+                plan_row("glm", 10, 10, seven_in=10), row("ds", 0, 0, kind="api", family="DeepSeek"),
+                row("ds2", 0, 0, kind="api", family="DeepSeek"), row("ds3", 0, 0, kind="api", family="DeepSeek"),
+                row("gpt", 0, 0, kind="api", family="GPT"), row("agy", 0, 0, kind="acp", family="Gemini")]
         limits, now = quota_hint.thresholds(), time.time()
 
         def ranked(account: str) -> list:
@@ -121,19 +139,20 @@ class AdviseTest(unittest.TestCase):
                 return [r["profile"] for r in quota_hint.ranked_targets(
                     rows, account, limits=limits, shares=lambda n: n != "b006", now=now, loads={})]
 
-        self.assertEqual(ranked("b007"), ["b005"])          # b006 隔离号；api、ACP 号不同类
-        self.assertEqual(ranked("ds"), ["ds2"])             # ds3 停用；gpt 家族不同；订阅号不同类
-        self.assertEqual(ranked("gpt"), [])                 # 没有别的 GPT 号：不换
+        self.assertEqual(ranked("b007"), ["glm", "b005", "ds2", "gpt"])
+        self.assertEqual(ranked("glm"), ["b005", "ds2", "gpt"])
+        self.assertEqual(ranked("ds"), ["glm", "b005", "ds2", "gpt"])
         self.assertEqual(ranked("b006"), [])                # 源号是隔离号：对话带不走
 
-    def test_accounts_of_unknown_family_are_never_swapped(self):
-        """两个认不出模型的 api 号都显示成“其他”，但不一定是同一家：不自动互换。"""
+    def test_key_accounts_still_move_as_fallback(self):
+        """认不出模型家族的按量 key 号排在套餐号后面，没有套餐号时仍可作为最后目标。"""
         from cca.report import UNKNOWN_FAMILY  # noqa: PLC0415
 
         rows = [row("gw1", 0, 0, kind="api", family=UNKNOWN_FAMILY), row("gw2", 0, 0, kind="api", family=UNKNOWN_FAMILY)]
         with mock.patch.object(quota_hint, "has_api_key", return_value=True):
-            self.assertEqual(quota_hint.ranked_targets(rows, "gw1", limits=quota_hint.thresholds(),
-                                                       shares=everyone_shares, now=time.time(), loads={}), [])
+            got = quota_hint.ranked_targets(rows, "gw1", limits=quota_hint.thresholds(),
+                                            shares=everyone_shares, now=time.time(), loads={})
+        self.assertEqual([r["profile"] for r in got], ["gw2"])
 
     def test_family_looks_at_the_model_before_the_provider(self):
         from cca.report import UNKNOWN_FAMILY, model_family  # noqa: PLC0415
@@ -288,13 +307,15 @@ class PollingTest(unittest.TestCase):
         self.assertEqual(self.interval([row("b004", 82, 20)]), quota_hint.POLL_NEAR_SECONDS)
         self.assertEqual(self.interval([row("b004", 97, 20), row("b001", 0, 0)]), quota_hint.POLL_NEAR_SECONDS)
         self.assertEqual(self.interval([row("ds", 0, 0, kind="api")], account="ds"), quota_hint.POLL_API_SECONDS)
+        self.assertEqual(self.interval([plan_row("glm", 50, 20)], account="glm"), quota_hint.POLL_FAR_SECONDS)
+        self.assertEqual(self.interval([plan_row("glm", 85, 20)], account="glm"), quota_hint.POLL_NEAR_SECONDS)
 
     def rows(self, five: int, age: float, *, cache=None, tried_age=None):
         snapshot = [row("b004", five, 20), row("b001", 0, 0)]
         snapshot[0]["usage"]["fetched_at"] = time.time() - age
         calls = []
 
-        def fetch(names, targets, *, refresh):
+        def fetch(names, targets, *, refresh, cached_only=False, with_background=True):
             calls.append((list(names), list(targets), refresh))
             return snapshot if not targets else [row("b004", five + 1, 20)]
 
@@ -329,6 +350,29 @@ class PollingTest(unittest.TestCase):
         self.assertEqual(self.rows(85, age=60)[0], [])
         self.assertEqual(self.rows(85, age=150)[0], [(["b004"], ["b004"], True)])
 
+    def test_coding_plan_api_refreshes_plan_usage_without_claude_usage_targets(self):
+        snapshot = [plan_row("glm", 85, 20)]
+        calls = []
+
+        def fetch(names, targets, *, refresh, cached_only=False, with_background=True):
+            calls.append((list(names), list(targets), refresh))
+            return snapshot if cached_only else [plan_row("glm", 86, 20)]
+
+        @contextlib.contextmanager
+        def slot(_account):
+            yield True
+
+        with tempfile.TemporaryDirectory() as folder:
+            lock = Path(folder) / "glm.lock"
+            with mock.patch("cca.report._fetch_list_rows", side_effect=fetch), \
+                 mock.patch("cca.account.model.discover_profiles", return_value=["glm"]), \
+                 mock.patch("cca.api.usage.read_usage_cache", return_value={}), \
+                 mock.patch.object(quota_hint, "_slot_path", return_value=lock), \
+                 mock.patch.object(quota_hint, "_refresh_slot", slot):
+                out = quota_hint.account_rows("glm")
+        self.assertEqual(calls[1:], [(["glm"], [], True)])     # 套餐号现取走 plan_usage，不请求 claude /usage
+        self.assertEqual(out[0]["usage"]["windows"]["five_hour"]["percent"], 86)
+
     def test_other_accounts_use_the_cache_when_newer(self):
         """别的号的快照十几天没更新（重置早过了、算成 0%）：缓存里有新的就用缓存那份，挑目标号才不会挑到撞墙的号。"""
         cache = {"b001": {"fetched_at": time.time() - 60,
@@ -352,6 +396,50 @@ class PollingTest(unittest.TestCase):
         """现取失败什么都不写：靠「试过」的记录，2 分钟内别的会话不再去取。"""
         self.assertEqual(self.rows(85, age=600, tried_age=30)[0], [])
 
+    def test_quota_poll_rows_skip_claude_agents_background_probe(self):
+        """额度提醒/换号挑目标每几分钟跑一次，不能为每个号起一次 claude agents --json。"""
+        with mock.patch("cca.account.model.discover_profiles", return_value=["b001"]), \
+             mock.patch("cca.report._fetch_list_rows", return_value=[]) as fetch, \
+             mock.patch("cca.api.usage.read_usage_cache", return_value={}):
+            quota_hint.cached_rows()
+        fetch.assert_called_once_with(["b001"], [], refresh=False, cached_only=True, with_background=False)
+
+    def test_profile_row_without_background_does_not_probe_agents(self):
+        from cca import report  # noqa: PLC0415
+
+        with mock.patch.object(report, "read_identity", return_value={}), \
+             mock.patch.object(report, "profile_kind", return_value="oauth"), \
+             mock.patch.object(report, "has_subscription_login", return_value=True), \
+             mock.patch.object(report, "shares_sessions", return_value=True), \
+             mock.patch.object(report, "usage_snapshot", return_value={}), \
+             mock.patch.object(report, "local_subscription", return_value={}), \
+             mock.patch.object(report, "background_summary") as background:
+            out = report._profile_row("b001", with_background=False)  # noqa: SLF001
+        background.assert_not_called()
+        self.assertEqual(out["background"], {"running": 0, "total": 0, "sessions": []})
+
+    def test_profile_row_reads_each_config_and_credential_file_once(self):
+        from cca import report  # noqa: PLC0415
+
+        config = {"unused": 1}
+        credentials = {"claudeAiOauth": {"subscriptionType": "max"}}
+        with mock.patch.object(report, "read_global_config", return_value=config) as read_cfg, \
+             mock.patch.object(report, "read_credentials", return_value=credentials) as read_cred, \
+             mock.patch.object(report, "read_identity", return_value={}) as identity, \
+             mock.patch.object(report, "profile_kind", return_value="oauth"), \
+             mock.patch.object(report, "has_subscription_login", return_value=True) as logged_in, \
+             mock.patch.object(report, "shares_sessions", return_value=True), \
+             mock.patch.object(report, "usage_snapshot", return_value={}) as snapshot, \
+             mock.patch.object(report, "local_subscription", return_value={}) as local, \
+             mock.patch.object(report, "background_summary"):
+            report._profile_row("b001", with_background=False)  # noqa: SLF001
+        read_cfg.assert_called_once_with("b001")
+        read_cred.assert_called_once_with("b001")
+        identity.assert_called_once_with("b001", config=config)
+        snapshot.assert_called_once_with("b001", config=config)
+        logged_in.assert_called_once_with("b001", credentials=credentials)
+        local.assert_called_once_with("b001", oauth={"subscriptionType": "max"})
+
 
 class EnsureWatchdogTest(unittest.TestCase):
     """cca quota-hint 被调用时顺手保证 watchdog 在跑：只在订阅号的后台会话里，终端里看不拉起。"""
@@ -371,15 +459,29 @@ class EnsureWatchdogTest(unittest.TestCase):
         return ensure
 
     def test_background_session_pulls_up_the_watchdog_even_below_threshold(self):
-        self.call(["--json"]).assert_called_once_with()
+        self.call(["--json"]).assert_called_once_with(only_if_work=True)
 
     def test_every_call_on_a_subscription_account_pulls_it_up(self):
-        self.call(["b004"]).assert_called_once_with()
-        self.call(["--json"], session="").assert_called_once_with()
-        self.call(["--json"], kind="interactive").assert_called_once_with()
+        self.call(["b004"]).assert_called_once_with(only_if_work=True)
+        self.call(["--json"], session="").assert_called_once_with(only_if_work=True)
+        self.call(["--json"], kind="interactive").assert_called_once_with(only_if_work=True)
 
     def test_api_account_does_not(self):
         self.call(["--json"], profile_kind="api").assert_not_called()
+
+    def test_coding_plan_api_account_pulls_it_up_key_does_not(self):
+        marker = {"base_url": "https://open.bigmodel.cn/api/anthropic"}
+        with mock.patch("cca.account.store.profile_kind", return_value="api"), \
+             mock.patch("cca.account.store.read_marker", return_value=(marker, "")), \
+             mock.patch("cca.session.watchdog.ensure_running") as ensure:
+            quota_hint._ensure_watchdog("glm")  # noqa: SLF001
+        ensure.assert_called_once_with(only_if_work=True)
+        key_marker = {"base_url": "https://api.deepseek.com/anthropic"}
+        with mock.patch("cca.account.store.profile_kind", return_value="api"), \
+             mock.patch("cca.account.store.read_marker", return_value=(key_marker, "")), \
+             mock.patch("cca.session.watchdog.ensure_running") as ensure:
+            quota_hint._ensure_watchdog("ds")  # noqa: SLF001
+        ensure.assert_not_called()
 
     def test_a_failing_spawn_never_breaks_the_hint(self):
         with mock.patch("cca.session.watchdog.ensure_running", side_effect=OSError("fork")):
@@ -392,26 +494,36 @@ class EnsureWatchdogTest(unittest.TestCase):
 class RequestSelfMoveTest(unittest.TestCase):
     """`cca handoff <目标> --current`：只登记意图，交给常驻的 watchdog，不再起帮手。"""
 
-    def request(self, entry: dict, *, shares=True, source="b004", target="b002"):
+    def request(self, entry: dict, *, shares=True, source="b004", target="b002", immediate=False,  # noqa: PLR0913
+                problem=""):
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "abcdef12-0000"}), \
              mock.patch.object(lifecycle, "require_profile"), \
+             mock.patch.object(lifecycle, "target_problem", return_value=problem), \
              mock.patch("cca.session.push.shares_sessions", return_value=shares), \
              mock.patch("cca.session.native.registry_entry", return_value=entry), \
              mock.patch.object(lifecycle.subprocess, "Popen") as popen, \
              mock.patch("cca.session.watchdog.request_move") as request, \
-             mock.patch.object(lifecycle, "say"):
-            code = lifecycle._request_self_move(source, target)  # noqa: SLF001
-        return code, request, popen
+             mock.patch.object(lifecycle, "say") as say:
+            code = lifecycle._request_self_move(source, target, immediate=immediate)  # noqa: SLF001
+        return code, request, popen, say
 
     def test_background_session_hands_the_move_to_the_daemon(self):
-        code, request, popen = self.request({"kind": "bg", "status": "busy"})
+        code, request, popen, _ = self.request({"kind": "bg", "status": "busy"})
         self.assertEqual(code, 0)
-        request.assert_called_once_with("b004", "b002", "abcdef12-0000")
+        request.assert_called_once_with("b004", "b002", "abcdef12-0000", immediate=False)
         popen.assert_not_called()
+
+    def test_immediate_move_is_flagged_and_says_it_is_happening_now(self):
+        code, request, popen, say = self.request({"kind": "bg", "status": "busy"}, immediate=True)
+        self.assertEqual(code, 0)
+        request.assert_called_once_with("b004", "b002", "abcdef12-0000", immediate=True)
+        popen.assert_not_called()
+        self.assertIn("马上换到 b002", say.call_args.args[0])
+        self.assertNotIn("现在把进度说清楚", " ".join(c.args[0] for c in say.call_args_list))
 
     def test_repeated_requests_just_overwrite(self):
         self.request({"kind": "bg"})
-        code, request, popen = self.request({"kind": "bg"})
+        code, request, popen, _ = self.request({"kind": "bg"})
         self.assertEqual((code, request.call_count, popen.call_count), (0, 1, 0))
 
     def test_interactive_session_is_refused(self):
@@ -428,12 +540,31 @@ class RequestSelfMoveTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.request({"kind": "bg"}, shares=False)
 
+    def test_unusable_target_is_refused_without_registering_move(self):
+        """目标号被停用/额度满了/没登录：在登记意图前就拒绝，不能让 watchdog 静默改去别的号。"""
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "abcdef12-0000"}), \
+             mock.patch.object(lifecycle, "require_profile"), \
+             mock.patch.object(lifecycle, "target_problem", return_value="已停用：团队组织关闭"), \
+             mock.patch("cca.session.push.shares_sessions", return_value=True), \
+             mock.patch("cca.session.native.registry_entry", return_value={"kind": "bg"}), \
+             mock.patch("cca.session.watchdog.request_move") as request:
+            with self.assertRaises(SystemExit):
+                lifecycle._request_self_move("ds", "b001", immediate=True)  # noqa: SLF001
+        request.assert_not_called()
+
     def test_cli_routes_current_and_drops_the_after_turn_helper(self):
         with mock.patch.object(lifecycle, "_current_profile", return_value="b004"), \
              mock.patch.object(lifecycle, "_current_session_prefix", return_value="abcdef12"), \
              mock.patch.object(lifecycle, "_request_self_move", return_value=0) as request:
             self.assertEqual(lifecycle.cmd_handoff(["b002", "--current"]), 0)
-        request.assert_called_once_with("b004", "b002")
+        request.assert_called_once_with("b004", "b002", immediate=False)
+        with mock.patch.object(lifecycle, "_current_profile", return_value="b004"), \
+             mock.patch.object(lifecycle, "_current_session_prefix", return_value="abcdef12"), \
+             mock.patch.object(lifecycle, "_request_self_move", return_value=0) as request:
+            self.assertEqual(lifecycle.cmd_handoff(["b002", "--current", "--now"]), 0)
+        request.assert_called_once_with("b004", "b002", immediate=True)
+        with self.assertRaises(SystemExit):
+            lifecycle.cmd_handoff(["b002", "--now"])
         with self.assertRaises(SystemExit):
             lifecycle.cmd_handoff(["b004", "b002", "--only=abcdef12", "--after-turn"])
         for gone in ("_helper_alive", "_wait_turn_end", "_settled_watch", "_source_still_limited",
@@ -586,13 +717,14 @@ if __name__ == "__main__":
 class CurrentWithoutTargetTest(unittest.TestCase):
     """会话里的 /cca handoff 不写号：登记一条目标为空的意图，交给 watchdog 按额度挑。"""
 
-    def run_handoff(self, args, *, kind="bg"):
+    def run_handoff(self, args, *, kind="bg", problem=""):
         entry = {"kind": kind, "sessionId": "sid-full"}
         env = {"CLAUDE_CONFIG_DIR": str(accounts_root() / "b005")}
         with mock.patch.dict(os.environ, env), \
              mock.patch("cca.session.native.registry_entry", return_value=entry), \
              mock.patch("cca.session.watchdog.request_move") as move, \
              mock.patch.object(lifecycle, "require_profile"), \
+             mock.patch.object(lifecycle, "target_problem", return_value=problem), \
              mock.patch("cca.session.push.shares_sessions", return_value=True), \
              mock.patch.object(lifecycle, "say"):
             code = lifecycle.cmd_handoff(args)
@@ -601,7 +733,12 @@ class CurrentWithoutTargetTest(unittest.TestCase):
     def test_no_target_registers_auto_pick(self):
         code, move = self.run_handoff(["--current", "--session=sid-full"])
         self.assertEqual(code, 0)
-        move.assert_called_once_with("b005", "", "sid-full")
+        move.assert_called_once_with("b005", "", "sid-full", immediate=False)
+
+    def test_session_flag_with_now_asks_for_immediate_move(self):
+        code, move = self.run_handoff(["b004", "--current", "--now", "--session=sid-other"])
+        self.assertEqual(code, 0)
+        move.assert_called_once_with("b005", "b004", "sid-other", immediate=True)
 
     def test_session_flag_is_used_as_the_current_session(self):
         _, move = self.run_handoff(["b004", "--current", "--session=sid-other"])
@@ -610,6 +747,10 @@ class CurrentWithoutTargetTest(unittest.TestCase):
     def test_session_flag_needs_current_or_stay(self):
         with self.assertRaises(SystemExit):
             lifecycle.cmd_handoff(["b005", "b004", "--session=x"])
+
+    def test_unusable_target_is_refused_by_cli(self):
+        with self.assertRaises(SystemExit):
+            self.run_handoff(["b001", "--current", "--now", "--session=sid-full"], problem="已停用：团队组织关闭")
 
 
 class HintKeyTest(unittest.TestCase):
@@ -645,3 +786,24 @@ class QuietFailureTest(unittest.TestCase):
         code, told = self.run_move(tell=True)
         self.assertEqual(code, 1)
         self.assertIn("没换到 001", told[0][2])
+
+
+class TargetProblemTest(unittest.TestCase):
+    """换号目标预检：API 套餐号也现查额度，按量 key 号要配了 key；ACP/停用的不行。"""
+
+    def problem(self, *, kind="api", key="k", room=True, stopped=""):
+        with mock.patch.object(lifecycle, "profile_kind", return_value=kind), \
+             mock.patch("cca.account.off.why", return_value=stopped), \
+             mock.patch("cca.env.session_env", return_value={}), \
+             mock.patch("cca.account.store.read_api_key", return_value=key), \
+             mock.patch("cca.session.watchdog.fresh_room", return_value=room):
+            return lifecycle.target_problem("target")
+
+    def test_coding_plan_api_quota_is_checked(self):
+        self.assertEqual(self.problem(room=False), "目标号额度已经用满")
+        self.assertEqual(self.problem(), "")
+
+    def test_api_key_and_stopped_and_acp_are_checked(self):
+        self.assertEqual(self.problem(key=""), "没配 key")
+        self.assertEqual(self.problem(stopped="手动停用"), "已停用：手动停用")
+        self.assertEqual(self.problem(kind="acp"), "ACP 号不能接 Claude Code 会话")

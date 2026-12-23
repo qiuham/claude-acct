@@ -149,10 +149,16 @@ def fetch_oauth_usage(name: str, *, with_resets: bool) -> dict:  # noqa: PLR0911
     override = os.environ.get("CCA_OAUTH_USAGE_FILE")   # 测试/离线：不联网，读文件
     if override:
         return _from_fixture(override, name)
-    # 订阅号没配代理（也没明说直连）就不发请求：不能带着令牌从本机出口直连（同 env.session_env 的规则）
+    # 订阅号没配代理（也没明说直连）、或出口在 Claude 不支持的地区就不发请求：不能带着令牌从本机出口直连
+    # （同 env.session_env 的规则）
     proxy, unset = proxy_settings(None, read_account_proxy(name))
     if proxy is None and unset:
         return {"body": None, "status": None, "reason": "没有配置代理"}
+    from cca.env import LaunchBlocked, check_subscription_egress  # noqa: PLC0415 - 避免顶层循环
+    try:
+        check_subscription_egress(name, action="查询额度")
+    except LaunchBlocked as exc:
+        return {"body": None, "status": None, "reason": str(exc)}
     version = claude_version()
     if not version:
         return {"body": None, "status": None, "reason": "取不到本机 claude 的版本号"}

@@ -58,6 +58,17 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual(watchdog.reset_at(quota), 100.0)
         self.assertEqual(watchdog.reset_at(windows(90, 50.0)), 0.0)
 
+    def test_quota_snapshot_reads_plan_usage_for_api_accounts(self):
+        plan_windows = {"five_hour": {"percent": 20, "resets_at": 300.0}}
+        with mock.patch.object(watchdog, "profile_kind", return_value="api"), \
+             mock.patch.object(watchdog, "live_usage") as live, \
+             mock.patch("cca.api.plan_usage.usage",
+                        return_value={"windows": plan_windows, "fetched_at": 5, "error": ""}):
+            quota, failures, overall = watchdog.quota_snapshot(["glm"], force=True)
+        self.assertEqual(quota["glm"]["five_hour"]["percent"], 20)
+        self.assertEqual((failures, overall), ({}, ""))
+        live.assert_not_called()
+
 
 def assistant(text: str, *, is_error: bool = False) -> dict:
     return {"type": "assistant", "isApiErrorMessage": is_error,
@@ -81,15 +92,18 @@ class LimitTest(unittest.TestCase):
 
 
 API_NAMES = {"003", "ds", "openai"}
+API_BASE_URLS = {"003": "https://open.bigmodel.cn/api/anthropic",
+                 "ds": "https://api.deepseek.com/anthropic",
+                 "openai": "https://example.invalid"}
 
 
 def make_accounts(root: Path) -> None:
-    """造几个号目录：001/002 是订阅号，003/ds/openai 带清单文件（API 号）。"""
+    """造几个号目录：001/002 是订阅号；003 是 Coding Plan API 号，ds/openai 是按量 key 号。"""
     for name in ("001", "002", "003", "ds", "openai"):
         (root / name).mkdir(parents=True)
     for name in API_NAMES:
         (root / name / ".cca-profile.json").write_text(
-            json.dumps({"base_url": "https://example.invalid"}), encoding="utf-8")
+            json.dumps({"base_url": API_BASE_URLS[name]}), encoding="utf-8")
     # 缓存目录不是号：discover_profiles 会把它滤掉
     (root / ".cache").mkdir()
 
@@ -109,18 +123,30 @@ class SubscriptionProfilesTest(unittest.TestCase):
         self.addCleanup(model_root.stop)
         # 所有号都在 accounts_root 下；001 也当作一个普通目录存在
         (self.root / "001").mkdir(parents=True, exist_ok=True)
-        # profile_kind 走的是 cca.paths 的 real 目录；测试里直接按名字给类型
-        kind = mock.patch.object(watchdog, "profile_kind",
-                                 side_effect=lambda name: "api" if name in API_NAMES else "oauth")
+        # profile_kind / read_marker 走的是 cca.paths 的 real 目录；测试里按 self.root 的清单给
+        kinds = lambda name: "api" if name in API_NAMES else "oauth"  # noqa: E731
+        kind = mock.patch.object(watchdog, "profile_kind", side_effect=kinds)
         kind.start()
         self.addCleanup(kind.stop)
+        store_kind = mock.patch("cca.account.store.profile_kind", side_effect=kinds)
+        store_kind.start()
+        self.addCleanup(store_kind.stop)
+
+        def read_marker(name):
+            if name not in API_NAMES:
+                return None, ""
+            return json.loads((self.root / name / ".cca-profile.json").read_text(encoding="utf-8")), ""
+
+        marker = mock.patch("cca.account.store.read_marker", side_effect=read_marker)
+        marker.start()
+        self.addCleanup(marker.stop)
         # 默认没有本地快照；需要时在单个测试里覆盖
         snapshot = mock.patch.object(watchdog, "usage_snapshot", return_value={})
         snapshot.start()
         self.addCleanup(snapshot.stop)
 
-    def test_subscription_profiles_skip_cache_and_api(self):
-        self.assertEqual(watchdog.subscription_profiles(), ["001", "002"])
+    def test_plan_profiles_include_coding_plan_apis_skip_cache_and_key_apis(self):
+        self.assertEqual(watchdog.plan_profiles(), ["001", "002", "003"])
 
 
 # ---------------------------------------------------------------- v2：决策、循环、意图、单例、展示
@@ -234,6 +260,20 @@ class DecideTest(unittest.TestCase):
         self.assertEqual(self.action(windows=soon, move=move, last_active=0), watchdog.ARMED)
         self.assertEqual(self.action(windows=win(five=50), move=move), watchdog.ARMED)
 
+    def test_immediate_request_moves_now_even_when_the_source_is_idle_and_healthy(self):
+        move = {"account": "b005", "target": "", "immediate": True}
+        decision = watchdog.decide(obs(windows=win(five=10), move=move, last_active=0))
+        self.assertEqual((decision.action, decision.explicit), (watchdog.MOVE_NOW, True))
+        self.assertIn("马上换号", decision.reason)
+
+    def test_immediate_request_without_any_target_is_skipped_not_queued_for_wake(self):
+        move = {"account": "b005", "target": "", "immediate": True}
+        decision = watchdog.decide(obs(windows=win(five=10), move=move))
+        with mock.patch.object(watchdog, "target_candidates", return_value=[]):
+            out = watchdog._with_target(decision, [], move, LIMITS, time.time())  # noqa: SLF001
+        self.assertEqual((out.action, out.notable), (watchdog.SKIP, True))
+        self.assertIn("没有可去的号", out.reason)
+
 
 LIMIT = {"type": "assistant", "isApiErrorMessage": True,
          "message": {"content": [{"type": "text", "text": "You've hit your 5-hour limit"}]}}
@@ -320,6 +360,16 @@ class IntentTest(AccountsCase):
         watchdog.request_move("b005", "b003", "sid-1")
         self.assertEqual(list(watchdog.read_intents()["moves"]), ["sid-1"])
 
+    def test_immediate_move_is_flagged_and_wakes_the_daemon(self):
+        before = watchdog._wake_stamp()  # noqa: SLF001
+        watchdog.request_move("b005", "b004", "sid-1", immediate=True)
+        self.assertTrue(watchdog.read_intents()["moves"]["sid-1"]["immediate"])
+        self.assertNotEqual(watchdog._wake_stamp(), before)  # noqa: SLF001
+
+    def test_regular_move_does_not_ask_for_immediate(self):
+        watchdog.request_move("b005", "b004", "sid-1")
+        self.assertNotIn("immediate", watchdog.read_intents()["moves"]["sid-1"])
+
     def test_stay_with_unreadable_quota_records_nothing_useful(self):
         with mock.patch("cca.session.quota_hint.account_rows", side_effect=OSError("boom")):
             self.assertEqual(watchdog.request_stay("b005", "sid-1"), {})
@@ -379,7 +429,7 @@ class SnapshotTest(AccountsCase):
             (self.root / name / "sessions").mkdir(parents=True)
         for patch in (mock.patch.object(watchdog, "profile_dir", side_effect=lambda name: self.root / name),
                       mock.patch.object(watchdog, "process_config_dir", side_effect=lambda pid: self.procs.get(pid, "")),
-                      mock.patch.object(watchdog, "subscription_profiles", return_value=["b004", "b005"]),
+                      mock.patch.object(watchdog, "plan_profiles", return_value=["b004", "b005"]),
                       mock.patch.object(watchdog, "shares_sessions", return_value=True),
                       mock.patch.object(watchdog, "session_transcript",
                                         side_effect=lambda _p, short: self.transcripts.get(short))):
@@ -446,6 +496,17 @@ class SnapshotTest(AccountsCase):
         plans, _rows = self.snapshot([row("b005", 96), row("b004", 10), row("b003", 20)])
         self.assertEqual((plans[0].action, plans[0].target), (watchdog.ARMED, "b003"))
 
+    def test_unavailable_requested_target_is_not_silently_replaced(self):
+        """指定目标 b003 不可用（例如被停用）时不能静默改去最空的 b004。"""
+        self.session("cccccccc-3")
+        (self.root / "b003").mkdir()
+        watchdog._write_intents({"version": 1, "stays": {},  # noqa: SLF001
+                                 "moves": {"cccccccc-3": {"account": "b005", "target": "b003", "at": time.time()}}})
+        with mock.patch("cca.session.quota_hint.ranked_targets", return_value=[row("b004", 10)]):
+            plans, _rows = self.snapshot([row("b005", 96), row("b004", 10)])
+        self.assertEqual((plans[0].action, plans[0].target, plans[0].notable), (watchdog.SKIP, "", True))
+        self.assertIn("b003", plans[0].reason)
+
 
     def test_target_that_failed_before_is_not_picked_again(self):
         """b004 最空，但这条会话搬进 b004 失败过：先试 b003，不能因为重新排序又把 b004 放回第一个。"""
@@ -455,6 +516,31 @@ class SnapshotTest(AccountsCase):
                                  "fails": {"cccccccc-3": {"account": "b005", "n": 1, "until": 0, "bad": ["b004"]}}})
         plans, _rows = self.snapshot([row("b005", 96), row("b004", 10), row("b003", 20)])
         self.assertEqual(plans[0].target, "b003")
+
+    def test_explicit_move_intent_from_key_account_is_observed(self):
+        """按量 key 号不进 plan_profiles，但会话里的 /cca handoff 意图必须被看到并执行，不能被当“会话没了”清掉。"""
+        (self.root / "ds" / "sessions").mkdir(parents=True)
+        self.session("eeeeeeee-5", account="ds", status="idle", records=[REPLY, END])
+        watchdog._write_intents({"version": 1, "stays": {},  # noqa: SLF001
+                                 "moves": {"eeeeeeee-5": {"account": "ds", "target": "b004",
+                                                          "at": time.time(), "immediate": True}},
+                                 "fails": {}})
+        plans, _rows = self.snapshot([row("b004", 10)])
+        self.assertEqual(
+            [(d.session, d.account, d.action, d.target, d.explicit) for d in plans],
+            [("eeeeeeee-5", "ds", watchdog.MOVE_NOW, "b004", True)],
+        )
+        watchdog.gc_intents({(d.account, d.session) for d in plans}, time.time(), {})
+        self.assertIn("eeeeeeee-5", watchdog.read_intents()["moves"])
+
+    def test_observed_profiles_adds_only_accounts_with_intents(self):
+        (self.root / "ds").mkdir()
+        self.assertEqual(watchdog.observed_profiles({"moves": {}, "stays": {}, "fails": {}}),
+                         ["b004", "b005"])
+        self.assertEqual(watchdog.observed_profiles({"moves": {"s": {"account": "ds"}}}),
+                         ["b004", "b005", "ds"])
+        self.assertEqual(watchdog.observed_profiles({"stays": {"s": {"account": "missing"}}}),
+                         ["b004", "b005"])
 
 
 class DuplicateSessionTest(SnapshotTest):
@@ -840,11 +926,11 @@ class ExecuteTest(AccountsCase):
     SID = "abcdef12-0000"
 
     def go(self, action=watchdog.ARMED, *, rows=None, turn="ended", live=True, problems=None, code=0, intents=None, outcome=None,  # noqa: PLR0913 - 夹具造数据的开关
-           logged_out=False):
+           logged_out=False, explicit=False):
         from cca.account import lifecycle  # noqa: PLC0415
 
         decision = watchdog.Decision(action, self.SID, "b005", "dagset", "5h 96%", target="b004", cwd="/w",
-                                     logged_out=logged_out)
+                                     logged_out=logged_out, explicit=explicit)
         rows = rows or [row("b005", 96), row("b004", 10), row("b003", 20)]
         problems = problems or {}
         moved, notices, armed, forgotten = [], [], [], []
@@ -930,6 +1016,12 @@ class ExecuteTest(AccountsCase):
                                              turn="logged_out", logged_out=True)
         self.assertEqual((result, moved[0][0][:2], armed), (True, ("b005", "b004"), []))
 
+    def test_explicit_immediate_move_ignores_recovered_source_quota(self):
+        result, moved, _, armed, _ = self.go(watchdog.MOVE_NOW, rows=[row("b005", 30, 30), row("b004", 10)],
+                                             explicit=True)
+        self.assertEqual((result, moved[0][0][:2], moved[0][1]["tell"], armed),
+                         (True, ("b005", "b004"), True, []))
+
 
 class SingletonTest(AccountsCase):
     def setUp(self):
@@ -953,6 +1045,16 @@ class SingletonTest(AccountsCase):
             argv = popen.call_args.args[0]
             self.assertIn("from cca.session.watchdog import daemon", argv[-1])
             self.assertTrue(popen.call_args.kwargs["start_new_session"])
+
+    def test_ensure_running_only_if_work_skips_when_there_is_nothing_to_do(self):
+        with mock.patch.object(watchdog, "has_work", return_value=False), \
+             mock.patch.object(watchdog.subprocess, "Popen") as popen:
+            self.assertFalse(_REAL_ENSURE(only_if_work=True))
+            popen.assert_not_called()
+        with mock.patch.object(watchdog, "has_work", return_value=True), \
+             mock.patch.object(watchdog.subprocess, "Popen") as popen:
+            self.assertTrue(_REAL_ENSURE(only_if_work=True))
+            self.assertEqual(popen.call_count, 1)
 
     def test_ensure_running_does_nothing_while_the_lock_is_held(self):
         holder = watchdog._try_lock()  # noqa: SLF001
@@ -1011,7 +1113,7 @@ class SingletonTest(AccountsCase):
         self.assertFalse(young.should_exit(busy=False, now=young.started + 60))      # 刚起：5 分钟内不退
 
     def test_has_work_sees_sessions_wakes_and_intents(self):
-        with mock.patch.object(watchdog, "subscription_profiles", return_value=["b005"]), \
+        with mock.patch.object(watchdog, "plan_profiles", return_value=["b005"]), \
              mock.patch.object(watchdog, "live_bg_sessions", return_value=[]), \
              mock.patch("cca.session.wake.pending", return_value=[]):
             self.assertFalse(watchdog.has_work())
@@ -1025,7 +1127,7 @@ class SingletonTest(AccountsCase):
 
 class StatusTest(AccountsCase):
     def render(self, plans, rows, **kw):
-        with mock.patch.object(watchdog, "subscription_profiles", return_value=["b005", "b004"]):
+        with mock.patch.object(watchdog, "plan_profiles", return_value=["b005", "b004"]):
             return watchdog.render_status(plans, rows, **kw)
 
     def sample(self):
@@ -1063,7 +1165,7 @@ class StatusTest(AccountsCase):
         plans, rows = self.sample()
         out = []
         with mock.patch.object(watchdog, "snapshot", return_value=(plans, rows)) as snap, \
-             mock.patch.object(watchdog, "subscription_profiles", return_value=["b005", "b004"]), \
+             mock.patch.object(watchdog, "plan_profiles", return_value=["b005", "b004"]), \
              mock.patch("cca.session.wake.pending", return_value=[]), \
              mock.patch.object(watchdog, "say", out.append), \
              mock.patch.object(watchdog, "execute") as execute, \
@@ -1079,7 +1181,7 @@ class StatusTest(AccountsCase):
     def test_cmd_status_reports_the_process(self):
         out = []
         with mock.patch.object(watchdog, "snapshot", return_value=([], [])), \
-             mock.patch.object(watchdog, "subscription_profiles", return_value=[]), \
+             mock.patch.object(watchdog, "plan_profiles", return_value=[]), \
              mock.patch("cca.session.wake.pending", return_value=[]), \
              mock.patch.object(watchdog, "say", out.append):
             watchdog.cmd_watchdog([])
@@ -1096,6 +1198,24 @@ class StatusTest(AccountsCase):
         for args in (["--current"], ["order", "002"], ["--order", "002"], ["bogus"]):
             with self.assertRaises(SystemExit):
                 watchdog.cmd_watchdog(args)
+
+
+class WakeWaitTest(unittest.TestCase):
+    def test_request_move_wakes_the_daemon_before_the_round_deadline(self):
+        class Loop:
+            stopping = False
+
+            def __init__(self):
+                self.armed = {}
+                self.slept = 0
+
+            def sleep(self, _seconds):
+                self.slept += 1
+
+        loop = Loop()
+        with mock.patch.object(watchdog, "_wake_stamp", return_value="requested"):
+            watchdog._wait_for_wake(loop, "before", time.time() + 60)  # noqa: SLF001
+        self.assertEqual(loop.slept, 1)
 
 
 class SourceRecoveredTest(unittest.TestCase):

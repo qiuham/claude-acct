@@ -57,6 +57,52 @@ def _pid_alive(pid) -> bool:
     return pid_alive(pid)
 
 
+def daemon_running(name: str) -> bool:  # noqa: C901, PLR0911
+    """这个号的 Claude daemon 是否真的在运行（roster.supervisorPid 活着且确实是 claude daemon）。
+
+    `claude agents --json` 在没有活 daemon 时会顺手拉起一个 daemon，并预热 spare worker / pty / MCP；
+    只读查询和启动前提示不该为了看一眼状态唤醒一整套后台进程。没有 daemon 时直接视为没有会话。
+    """
+    path = profile_dir(name) / "daemon" / "roster.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        pid = int(data.get("supervisorPid") or 0)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    if pid <= 1 or not _pid_alive(pid):
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        args = [part.decode("utf-8", errors="ignore") for part in raw.split(b"\0") if part]
+    except OSError:
+        return False
+    if "daemon" not in args or "run" not in args:
+        return False
+    argv0 = args[0] if args else ""
+    try:
+        exe = str(Path(f"/proc/{pid}/exe").readlink())
+    except OSError:
+        exe = ""
+    if not ("claude" in argv0 or "claude" in exe or (len(args) > 1 and "claude" in args[1])):
+        return False
+    expected = profile_dir(name).resolve()
+    if "--json-path" in args:
+        index = args.index("--json-path")
+        if index + 1 < len(args) and Path(args[index + 1]).resolve().parent != expected:
+            return False
+    try:
+        raw_env = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        raw_env = b""
+    for item in raw_env.split(b"\0"):
+        if item.startswith(b"CLAUDE_CONFIG_DIR="):
+            config_dir = item.split(b"=", 1)[1].decode("utf-8", errors="ignore")
+            if config_dir and Path(config_dir).resolve() != expected:
+                return False
+            break
+    return True
+
+
 def _roster_sessions(name: str) -> list:
     """回退判据：daemon/roster.json 里 pid 仍存活的 worker，状态记 unknown。
 
@@ -112,13 +158,14 @@ def shares_sessions(name: str) -> bool:
 def _agents_sessions(name: str, *, include_all: bool = False):
     """`claude agents --json` 给出的权威后台会话清单；不可用时返回 None 让调用方回退。
 
-    只在该 profile 出现过 daemon 时才调用：新配置目录首次运行 claude 会自建
-    .claude.json / daemon/ 等文件，只为看一眼后台会话不该产生这种副作用。
+    只在该 profile 的 daemon 真的在跑时才调用：没有活 daemon 时 `claude agents --json`
+    会顺手拉起 daemon + 预热 spare，只为看一眼后台会话不该产生这种副作用；
+    此时返回 None 让调用方回退到 roster/登记表（include_all 直接返回空列表）。
     `include_all=True` 时加 `--all`：不带 `--all` 只看得到仍在登记的后台会话，
     已结束（done/stopped）的不会出现。
     """
-    if not (profile_dir(name) / "daemon").is_dir():
-        return []
+    if not daemon_running(name):
+        return [] if include_all else None
     exe = shutil.which("claude")
     if not exe:
         return None
@@ -128,7 +175,7 @@ def _agents_sessions(name: str, *, include_all: bool = False):
     try:
         r = subprocess.run(  # noqa: S603 - exe 来自 shutil.which("claude")，参数是固定常量
             command,
-            env=build_env(name),
+            env=build_env(name, strict=False),
             capture_output=True,
             stdin=subprocess.DEVNULL,
             text=True,
@@ -217,7 +264,7 @@ def format_running_detail(name: str, summary: dict, limit: int = 3) -> str:
     head = "、".join(names[:limit]) + ("…" if len(names) > limit else "")
     return f"{name}(在跑 {len(running)}: {head})"
 
-def clear_stale_resume_job(name: str, claude_args: list) -> None:
+def clear_stale_resume_job(name: str, claude_args: list) -> None:  # noqa: C901, PLR0912
     """`--resume <id>` 前清掉这条会话的陈旧后台 job 登记。
 
     真机上反复踩：一次无头跑（`-p --resume`）会留下 `jobs/<id>/state.json`，之后前台
@@ -241,17 +288,46 @@ def clear_stale_resume_job(name: str, claude_args: list) -> None:
     hits = [d for d in job_dir.iterdir() if d.is_dir() and d.name.startswith(resume_id[:8])]
     if not hits:
         return
+    from cca.account import lifecycle  # noqa: PLC0415 - 复用它的 worktree 检查
+    from cca.session import job_tmp  # noqa: PLC0415 - 暂存 tmp，避免清理时删掉用户脚本/worktree
+
     exe = shutil.which("claude")
+    live = live_session_ids(name)
+    cleared = skipped = 0
     for job in hits:
-        if exe:
+        full = resume_id
+        try:
+            data = json.loads((job / "state.json").read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("sessionId"):
+                full = str(data["sessionId"])
+        except (OSError, ValueError):
+            pass
+        if any(str(sid) == full or str(sid)[:8] == job.name[:8] for sid in live):
+            note(f"{name}: {job.name} 还在后台跑，没有清（先 claude stop {job.name} 再 --resume）")
+            skipped += 1
+            continue
+        tree = lifecycle.job_worktree(name, job.name)
+        if tree:
+            note(f"{name}: {job.name} 带 worktree（{tree}），没有清（避免删掉续跑还要用的工作树）")
+            skipped += 1
+            continue
+        _count, stuck = job_tmp.stash(name, full)
+        if stuck:
+            note(f"{name}: {job.name} 的临时文件挪不走（{', '.join(stuck[:3])}），没有清")
+            skipped += 1
+            continue
+        if exe and daemon_running(name):
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 subprocess.run(  # noqa: S603
                     [exe, "stop", job.name], capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                    timeout=30, env={**os.environ, "CLAUDE_CONFIG_DIR": str(profile_dir(name))},
+                    timeout=30, env=build_env(name, strict=False),
                     check=False,
                 )
         shutil.rmtree(job, ignore_errors=True)
-    note(f"{name}: 清掉了 {resume_id[:8]} 的陈旧后台登记（{len(hits)} 个），可以直接 --resume")
+        cleared += 1
+    if cleared:
+        note(f"{name}: 清掉了 {resume_id[:8]} 的陈旧后台登记（{cleared} 个）"
+             + (f"，跳过 {skipped} 个" if skipped else "") + "，可以直接 --resume")
 
 def background_guard(name: str) -> None:
     """启动或切号前提示其它号的后台会话：有在跑 → 警告，仅挂起 → 提示。
@@ -262,11 +338,13 @@ def background_guard(name: str) -> None:
     """
     if profile_kind(name) == "api":
         return
+    names = [n for n in discover_profiles() if n != name and profile_kind(n) != "api"]
+    if not names:
+        return
+    with ThreadPoolExecutor(max_workers=max(1, min(len(names), LIVE_INDEX_WORKERS))) as pool:
+        summaries = list(pool.map(background_summary, names))
     running, hanging = [], []
-    for n in discover_profiles():
-        if n == name or profile_kind(n) == "api":
-            continue
-        summary = background_summary(n)
+    for n, summary in zip(names, summaries, strict=True):
         if summary["running"]:
             running.append(format_running_detail(n, summary))
         elif summary["total"]:
@@ -455,22 +533,29 @@ def last_session_model(path: Path) -> str:
 
 
 def _last_session_model_uncached(path: Path) -> str:
-    """一条 transcript 最后用的模型（只读文件尾 256KB）。
+    """一条 transcript 最后用的模型：先读文件尾 256KB，没有就逐次放大往前找。
 
     错误条目记的是 `<synthetic>`，那不是模型，跳过；读不到就返回空串。
+    最后一条消息也可能很大（工具输出几百 KB），只读尾巴会找不到前面 assistant 的模型名，
+    换号续跑时就认不出旧模型；所以尾巴里没有时把窗口放大几倍再读，直到文件头。
     """
     try:
         with path.open("rb") as fh:
             fh.seek(0, 2)
             size = fh.tell()
-            fh.seek(max(0, size - 262144))
-            tail = fh.read().decode("utf-8", "replace")
+            window = 262144
+            while True:
+                start = max(0, size - window)
+                fh.seek(start)
+                tail = fh.read(size - start).decode("utf-8", "replace")
+                for match in reversed(re.findall(r'"model"\s*:\s*"([^"]+)"', tail)):
+                    if match and match != SYNTHETIC_MODEL:
+                        return match
+                if start == 0:
+                    return ""
+                window *= 4
     except OSError:
         return ""
-    for match in reversed(re.findall(r'"model"\s*:\s*"([^"]+)"', tail)):
-        if match and match != SYNTHETIC_MODEL:
-            return match
-    return ""
 
 def resumable_sessions(days: int = SESSIONS_DAYS) -> list:
     """共享会话池里可续的会话，按最后活动倒序（`days=0` 表示不限时间）。
@@ -536,11 +621,15 @@ def all_states_index() -> dict:
 
     `cca sessions` 用它把 stopped/failed 的会话藏起来（和 handoff 一致）。
     """
-    from cca.account.model import discover_profiles  # noqa: PLC0415
-
+    names = discover_profiles()
+    if not names:
+        return {}
+    # 每个有活 daemon 的号要跑一次 `claude agents --json --all`：并行查，避免串行等十几个子进程。
+    with ThreadPoolExecutor(max_workers=max(1, min(len(names), LIVE_INDEX_WORKERS))) as pool:
+        results = list(pool.map(lambda n: _agents_sessions(n, include_all=True), names))
     index: dict = {}
-    for name in discover_profiles():
-        for item in _agents_sessions(name, include_all=True) or []:
+    for name, items in zip(names, results, strict=True):
+        for item in items or []:
             short = str(item.get("id") or "")
             if short:
                 index.setdefault(short, []).append((name, str(item.get("state") or "")))

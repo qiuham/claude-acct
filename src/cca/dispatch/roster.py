@@ -280,14 +280,21 @@ def cleanup(*, force: bool = False) -> None:
             stamp.write_text(str(now), encoding="utf-8")
     alive_by_file = {path.stem: owner_alive(read(path.stem)) for path in _all_files()}
     gone = _sweep_agents(now)
+    _sweep_runtime_files(now)
     if sessions_dir().is_dir():
         _sweep_rosters(gone, alive_by_file)
 
 
-def _sweep_agents(now: float) -> set:
+DEAD_AGENT_GRACE_SECONDS = 3600
+BEAT_KEEP_SECONDS = 7 * DAY_SECONDS
+STACK_KEEP_SECONDS = 7 * DAY_SECONDS
+
+
+def _sweep_agents(now: float) -> set:  # noqa: C901, PLR0912
     """文件夹那一遍：挂上的按有没有活着的主人写上/去掉 finished_at；过了保留天数的删掉。返回删掉的名字。"""
     gone = set()
-    for name in core.agent_names():
+    names = set(core.agent_names())
+    for name in sorted(names):
         state = core._read_state(name)  # noqa: SLF001
         finished = float(state.get("finished_at") or 0)
         if kind_of(state) == ATTACHED:
@@ -300,13 +307,60 @@ def _sweep_agents(now: float) -> set:
                 state.pop("finished_at", None)
                 core._write_state(name, state)  # noqa: SLF001
                 continue
+        elif kind_of(state) == SPAWNED and not finished:
+            # 常驻进程被硬杀/宿主重启后 state.json 里没有 finished_at：pid 早已不在的，过一小时就补记结束
+            try:
+                pid = int(state.get("pid") or 0)
+                mtime = core._state_path(name).stat().st_mtime  # noqa: SLF001
+            except (OSError, ValueError, TypeError):
+                pid, mtime = 0, now
+            if pid > 0 and not core._pid_alive(pid) and now - mtime >= DEAD_AGENT_GRACE_SECONDS:  # noqa: SLF001
+                core.mark_finished(name, mtime)
+                state = core._read_state(name)  # noqa: SLF001
+                finished = float(state.get("finished_at") or 0)
         if finished and core._run_dir(name).exists():  # noqa: SLF001
             # 停了但 run/ 还在（进程被硬杀，来不及收拾）：删掉，免得旧套接字被当成在跑
             shutil.rmtree(core._run_dir(name), ignore_errors=True)  # noqa: SLF001
         if finished and now - finished > SIDEAGENT_KEEP_DAYS * DAY_SECONDS:
             shutil.rmtree(core.agent_dir(name), ignore_errors=True)
             gone.add(name)
+    root = core.SIDEAGENT_DIR
+    if root.is_dir():
+        # 没有 state.json 的 sideagent 目录（启动/退出交界处丢了状态文件）：只认带 # 的 sideagent 名字，过保留期回收
+        for entry in root.iterdir():
+            if not entry.is_dir() or entry.name in names or "#" not in entry.name:
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            if now - mtime > SIDEAGENT_KEEP_DAYS * DAY_SECONDS:
+                shutil.rmtree(entry, ignore_errors=True)
+                gone.add(entry.name)
     return gone
+
+
+def _sweep_runtime_files(now: float) -> None:
+    """清理 cca 自己的心跳与栈转储残留（不属于任何会话数据）。"""
+    root = core.SIDEAGENT_DIR
+    for path in root.glob(".sync-*.beat") if root.is_dir() else []:
+        try:
+            if now - path.stat().st_mtime > BEAT_KEEP_SECONDS:
+                path.unlink()
+        except OSError:
+            continue
+    stacks = root.parent / "mcp-stacks"
+    if stacks.is_dir():
+        for path in stacks.glob("*.txt"):
+            try:
+                age = now - path.stat().st_mtime
+            except OSError:
+                continue
+            stem = path.stem
+            dead = stem.isdigit() and not core._pid_alive(int(stem))  # noqa: SLF001
+            if age > STACK_KEEP_SECONDS or (dead and age > DEAD_AGENT_GRACE_SECONDS):
+                with suppress(OSError):
+                    path.unlink()
 
 
 def _sweep_rosters(gone: set, alive_by_file: dict) -> None:

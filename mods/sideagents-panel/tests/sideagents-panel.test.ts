@@ -2208,7 +2208,7 @@ test('/cca handoff 不写号弹挑选框：第一行自动，选一个号就登�
   expect(await pane.find({ type: 'Text', text: '5h 40% · 7d 90%' })).toBeDefined()
   await pane.press({ key: 'handoff-001' })
   const moved = ran.find((argv) => argv[1] === 'handoff')
-  expect(moved?.slice(0, 4)).toEqual(['cca', 'handoff', '001', '--current'])
+  expect(moved?.slice(0, 5)).toEqual(['cca', 'handoff', '001', '--current', '--now'])
   expect(moved).toContain('--session=' + SID)
 })
 
@@ -2216,12 +2216,12 @@ test('/cca handoff <号> 直接登记，不弹框；挑选框里选「自动」�
   const { opened, ran } = await startPicker($, on)
   await $.command.run({ command: 'cca', args: 'handoff b006' } as any)
   expect(opened.map((one) => one.id)).not.toContain('cca-handoff')
-  expect(ran.find((argv) => argv[1] === 'handoff')?.slice(0, 4)).toEqual(['cca', 'handoff', 'b006', '--current'])
+  expect(ran.find((argv) => argv[1] === 'handoff')?.slice(0, 5)).toEqual(['cca', 'handoff', 'b006', '--current', '--now'])
   ran.length = 0
   await $.command.run({ command: 'cca', args: 'handoff' } as any)
   const pane = await $.ui.mount({ ...PICKER_PANE, requestId: 'cca-handoff', surface: 'terminal' } as any)
   await pane.press({ key: 'handoff-auto' })
-  expect(ran.find((argv) => argv[1] === 'handoff')?.slice(0, 3)).toEqual(['cca', 'handoff', '--current'])
+  expect(ran.find((argv) => argv[1] === 'handoff')?.slice(0, 4)).toEqual(['cca', 'handoff', '--current', '--now'])
 })
 
 test('敲 /cca a… 时补全列表给出子命令；不是 /cca 的不管', () => {

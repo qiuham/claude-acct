@@ -80,3 +80,19 @@ class SyncLoopTest(unittest.TestCase):
             backends.sync_loop(OneShot(), lambda: "S1", interval=0)
         self.assertEqual(seen, ["003#bg-aaaa1111"])
         self.assertTrue(backends.beat_path("S1").is_file())
+
+    def test_loop_without_attached_skips_sync_and_heartbeat(self):
+        import threading  # noqa: PLC0415
+
+        write_roster("S2", {"ds#c1": "spawned"})
+
+        class OneShot(threading.Event):
+            def wait(self, timeout=None):
+                self.set()
+                return True
+
+        seen = []
+        with mock.patch.object(backends.AttachedBackend, "sync", lambda _self, name, **_kw: seen.append(name) or {}):
+            backends.sync_loop(OneShot(), lambda: "S2", interval=0)
+        self.assertEqual(seen, [])
+        self.assertFalse(backends.beat_path("S2").is_file())

@@ -64,8 +64,11 @@ class MoveTargetTest(unittest.TestCase):
     def move(self, account: str, kinds: dict, *, shared=lambda _n: True) -> tuple:
         read = []
 
-        def rows(names):
+        flags = []
+
+        def rows(names, **kwargs):
             read.extend(names)
+            flags.append(kwargs)
             return [row(name, kinds[name]) for name in names]
 
         with mock.patch.object(accounts_api, "discover_profiles", return_value=list(kinds)), \
@@ -73,15 +76,49 @@ class MoveTargetTest(unittest.TestCase):
                 mock.patch.object(accounts_api, "profile_kind", side_effect=kinds.get), \
                 mock.patch.object(accounts_api, "_rows", side_effect=rows), \
                 mock.patch("cca.session.push.shares_sessions", side_effect=shared):
-            return accounts_api.move_target(account), read
+            got = accounts_api.move_target(account)
+            return got, read, flags
 
-    def test_reads_only_accounts_of_the_same_kind(self):
-        got, read = self.move("b001", {"b001": "oauth", "ds": "api", "b005": "oauth"})
-        self.assertEqual((got, read), ("b005", ["b001", "b005"]))   # api 号的额度不读
+    def test_reads_all_claude_compatible_accounts(self):
+        got, read, flags = self.move("b001", {"b001": "oauth", "ds": "api", "b005": "oauth"})
+        self.assertEqual((got, read), ("b005", ["b001", "ds", "b005"]))   # 套餐号优先于按量 key 号
+        self.assertEqual(flags, [{"with_background": False, "cached_only": True}])
 
     def test_isolated_source_reads_nothing(self):
-        got, read = self.move("b001", {"b001": "oauth", "b005": "oauth"}, shared=lambda n: n != "b001")
+        got, read, _flags = self.move("b001", {"b001": "oauth", "b005": "oauth"}, shared=lambda n: n != "b001")
         self.assertEqual((got, read), ("", []))
+
+
+
+class BannedTest(unittest.TestCase):
+    """服务商封号：回复里认出来就自动停用、写明原因；模型正常回答里提到条款不算（见 acp_server 的词元判断）。"""
+
+    BAN = ("⚠ This service has been disabled in this account for violation of Terms of Service. "
+           "Please submit an appeal to continue using this product.")
+
+    def test_banned_text_turns_the_account_off_once(self):
+        from cca import accounts_api  # noqa: PLC0415
+        from cca.account import off  # noqa: PLC0415
+
+        name = "banned1"
+        self.addCleanup(off.turn_on, name)
+        reason = accounts_api.note_banned(name, self.BAN)
+        self.assertIn("服务商停用", reason)
+        self.assertIn("violation of Terms of Service", off.why(name))
+        self.assertEqual(accounts_api.note_banned(name, "普通回答"), "")
+        org = ("Your organization has disabled Claude subscription access for Claude Code · "
+               "Use an Anthropic API key instead, or ask your admin to enable access")
+        self.assertIn("服务商停用", accounts_api.note_banned("banned2", org))
+        off.turn_on("banned2")
+
+    def test_off_switch_accepts_acp_accounts(self):
+        from cca.account import acp, lifecycle, off  # noqa: PLC0415
+
+        acp.write("acpoff1")
+        self.addCleanup(off.turn_on, "acpoff1")
+        with mock.patch.object(lifecycle, "say"):
+            self.assertEqual(lifecycle._set_off(["acpoff1", "封号"]), 0)  # noqa: SLF001
+        self.assertEqual(off.why("acpoff1"), "封号")
 
 
 if __name__ == "__main__":

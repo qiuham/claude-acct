@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
-from cca import report
+from cca import env, report
 from cca.config import AGENTS_TIMEOUT
 from cca.session import (
     agents_view,
@@ -216,18 +216,36 @@ class FailedAccountTest(unittest.TestCase):
     def test_timeout_is_passed_to_subprocess(self):
         done = mock.Mock(returncode=0, stdout="[]")
         with mock.patch.object(native, "_claude", return_value="claude"), \
+                mock.patch.object(env, "profile_kind", return_value="oauth"), \
+                mock.patch.object(env, "proxy_settings", return_value=(None, True)), \
+                mock.patch.object(env.egress, "probe_cached", return_value=None), \
+                mock.patch.object(native, "daemon_running", return_value=True), \
                 mock.patch.object(native.subprocess, "run", return_value=done) as run:
             native.agents_or_none("001", timeout=3)
             native.agents_or_none("001")
         self.assertEqual([c.kwargs["timeout"] for c in run.call_args_list], [3, native.AGENTS_LIST_TIMEOUT])
 
+    def test_no_daemon_returns_empty_without_starting_one(self):
+        with mock.patch.object(native, "daemon_running", return_value=False), \
+                mock.patch.object(native.subprocess, "run") as run:
+            self.assertEqual(native.agents_or_none("001"), [])
+        run.assert_not_called()
+
     def test_hung_account_times_out_to_none(self):
         with mock.patch.object(native, "_claude", return_value="claude"), \
+                mock.patch.object(env, "profile_kind", return_value="oauth"), \
+                mock.patch.object(env, "proxy_settings", return_value=(None, True)), \
+                mock.patch.object(env.egress, "probe_cached", return_value=None), \
+                mock.patch.object(native, "daemon_running", return_value=True), \
                 mock.patch.object(native.subprocess, "run", side_effect=subprocess.TimeoutExpired("claude", 1)):
             self.assertIsNone(native.agents_or_none("slow", timeout=1))
 
     def test_run_failure_returns_none(self):
         with mock.patch.object(native, "_claude", return_value="claude"), \
+                mock.patch.object(env, "profile_kind", return_value="oauth"), \
+                mock.patch.object(env, "proxy_settings", return_value=(None, True)), \
+                mock.patch.object(env.egress, "probe_cached", return_value=None), \
+                mock.patch.object(native, "daemon_running", return_value=True), \
                 mock.patch.object(native.subprocess, "run", side_effect=OSError("x")):
             self.assertIsNone(native.agents_or_none("001"))
 

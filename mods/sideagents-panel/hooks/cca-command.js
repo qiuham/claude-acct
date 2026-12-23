@@ -1,7 +1,7 @@
 // /cca：cca 的几个面板都收在这一个斜杠命令下面。
 //   /cca            小菜单，回车进去
 //   /cca attach [--all] [第一句话]   挂上挑选框；后面跟的话在接上后作为第一句话发给它
-//   /cca handoff [号]   本会话这一轮结束后换号；不写号弹挑选框（第一行「自动」= 按额度挑）
+//   /cca handoff [号]   马上把本会话换号；不写号弹挑选框（第一行「自动」= 按额度挑）
 //   /cca stay           本会话留在本号
 // 搬别的会话、看门狗不在面板里做，在终端用 cca handoff、cca watchdog。
 // 每个子命令的面板自己管自己（attach-picker.js），这里只分发。
@@ -24,14 +24,14 @@ export function setHandoffTargets(list) {
 // 子命令（菜单里的顺序）：名字、中文名、一句说明
 export const SUBCOMMANDS = [
   { name: 'attach', title: '挂上', note: '把本机别的会话挂到这里的 sideagent 面板上' },
-  { name: 'handoff', title: '换号', note: '这一轮结束后把本会话换到别的号（选号，或自动按额度挑）' },
+  { name: 'handoff', title: '换号', note: '马上把本会话换到别的号（选号，或自动按额度挑）' },
   { name: 'stay', title: '留下', note: '本会话留在这个号，额度到提醒点也不搬（撞墙照搬）' },
 ]
 
 // 换号 / 留下：交给 cca（它登记给常驻的 watchdog），把 cca 的回话原样显示
 async function runCcaHandoff($, name, args) {
   const sid = await sessionId($)
-  const words = name === 'stay' ? ['--stay'] : [...args.split(/\s+/).filter(Boolean).slice(0, 1), '--current']
+  const words = name === 'stay' ? ['--stay'] : [...args.split(/\s+/).filter(Boolean).slice(0, 1), '--current', '--now']
   const argv = ['cca', 'handoff', ...words, ...(sid ? ['--session=' + sid] : [])]
   try {
     const out = await $.process.run(argv, { timeoutMs: 60000 })
@@ -81,7 +81,7 @@ function handoffNote(targets) {
 export async function openHandoffPicker($) {
   await openList($, {
     id: HANDOFF_ID,
-    title: '换到哪个号（这一轮结束后换）',
+    title: '换到哪个号（马上换）',
     header: false,
     columns: [{ key: 'name', header: '', cap: 8 }, { key: 'usage', header: '', cap: 18 }, { key: 'note', header: '' }],
     rows: handoffRows(handoffTargets),

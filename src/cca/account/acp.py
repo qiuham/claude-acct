@@ -29,7 +29,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from cca.account.model import valid_name
+from cca.account.model import looks_temporary, valid_name
 from cca.api.usage import usage_windows
 from cca.config import NO_PROXY_VALUE, PROXY_KEYS, USAGE_LIVE_TTL
 from cca.paths import accounts_root, acp_marker_file, acp_usage_file, profile_dir
@@ -68,8 +68,23 @@ def discover() -> list:
     root = accounts_root()
     if not root.is_dir():
         return []
-    return [p.name for p in sorted(root.iterdir())
-            if p.is_dir() and valid_name(p.name) and (p / acp_marker_file(p.name).name).is_file()]
+    out = []
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                name = entry.name
+                if looks_temporary(name) or not valid_name(name):
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=True):
+                        continue
+                except OSError:
+                    continue
+                if (Path(entry.path) / acp_marker_file(name).name).is_file():
+                    out.append(name)
+    except OSError:
+        return []
+    return sorted(out)
 
 
 def agent_of(command: list) -> str:
@@ -113,7 +128,7 @@ def read(name: str) -> dict:
     if flag and flag not in commands["command"]:
         commands["command"].append(flag)
     home = Path(str(data.get("home") or profile_dir(name) / "home")).expanduser()
-    return {"name": name, "agent": agent, **commands, "home": str(home),
+    return {"name": name, "agent": agent, **commands, "home": str(home), "bypass_flag": str(flag or ""),
             "update_stamp": str(defaults.get("update_stamp") or ""),
             "family": str(data.get("family") or defaults.get("family") or "")}
 
@@ -163,8 +178,9 @@ def launch_env(info: dict) -> dict:
     """
     from cca.account.store import read_account_proxy  # noqa: PLC0415
     from cca.api.client import proxy_settings  # noqa: PLC0415
+    from cca.env import scrub_child_env  # noqa: PLC0415
 
-    env = {**os.environ, "HOME": info["home"]}
+    env = scrub_child_env({**os.environ, "HOME": info["home"]})
     proxy, _unset = proxy_settings(None, read_account_proxy(str(info.get("name") or "")))
     if proxy is not None:
         env.update(dict.fromkeys(PROXY_KEYS, proxy))
@@ -180,7 +196,7 @@ def launch(name: str) -> dict:
         return info
     prepare_home(info)
     return {"command": info["command"], "env": launch_env(info), "home": info["home"],
-            "family": info["family"]}
+            "family": info["family"], "bypass_flag": info["bypass_flag"]}
 
 
 # ---------------------------------------------------------------- 额度

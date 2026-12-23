@@ -56,6 +56,12 @@ class TranscriptCacheTest(unittest.TestCase):
         self.assertEqual(push._scan_transcript(self.path)["title"], "第二个，长一点")  # noqa: SLF001
         self.assertEqual(push.last_session_model(self.path), "m-2")
 
+    def test_model_before_a_large_final_message_is_still_found(self):
+        lines = [{"type": "assistant", "message": {"model": "MiniMax-M4"}},
+                 {"type": "user", "message": {"content": "x" * (300 * 1024)}}]
+        self.path.write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+        self.assertEqual(push.last_session_model(self.path), "MiniMax-M4")
+
     def test_saved_and_reloaded_and_gone_files_dropped(self):
         push._scan_transcript(self.path)  # noqa: SLF001
         gone = self.path.with_name("gone.jsonl")

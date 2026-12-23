@@ -38,6 +38,26 @@ class LocalLoginTest(unittest.TestCase):
         creds("w3", accessToken="a", refreshToken="r", expiresAt=1, refreshTokenExpiresAt=(time.time() + 86400) * 1000)
         self.assertTrue(model.has_subscription_login("w3"))
 
+    def test_preloaded_credentials_and_oauth_are_reused(self):
+        creds("w6", accessToken="a", refreshToken="r", subscriptionType="max",
+              expiresAt=1, refreshTokenExpiresAt=(time.time() + 86400) * 1000)
+        data = model.read_credentials("w6")
+        oauth = model.credential_oauth(data)
+        self.assertTrue(model.has_subscription_login("w6", credentials=data))
+        self.assertEqual(usage.local_subscription("w6", oauth=oauth),
+                         {"type": "max", "status": "", "source": "local"})
+
+    def test_preloaded_config_builds_identity_and_usage_snapshot(self):
+        data = {
+            "oauthAccount": {"emailAddress": "a@example.com", "organizationType": "team",
+                             "seatTier": "team", "userRateLimitTier": "max_20x"},
+            "cachedUsageUtilization": {"fetchedAtMs": 1000, "utilization": {}},
+        }
+        ident = model.read_identity("any", config=data)
+        snap = usage.usage_snapshot("any", config=data)
+        self.assertEqual((ident["email"], ident["seat_tier"], snap["email"]), ("a@example.com", "team", "a@example.com"))
+        self.assertEqual(snap["fetched_at"], 1.0)
+
 
 class SubscriptionPollingTest(unittest.TestCase):
     def test_logged_out_accounts_are_not_queried(self):

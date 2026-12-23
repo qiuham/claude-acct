@@ -1,6 +1,6 @@
-"""额度看门狗 v2：全机一个常驻进程，管订阅号后台会话的换号和叫醒。
+"""额度看门狗 v2：全机一个常驻进程，管套餐号（Claude 订阅 + 套餐 API 号）后台会话的换号和叫醒。
 
-**什么时候搬**（只对订阅号的后台会话；交互会话搬不了，由提醒请人处理）：
+**什么时候搬**（只对套餐号的后台会话；交互会话搬不了，由提醒请人处理）：
 
 - 号上某个窗口到了提醒点（`quota_hint.thresholds()`：5 小时 95%、7 天 100%），这个号上还在干活的会话，
   在**这一轮结束时**搬走：登记表连续两次 idle，或对话记录末尾是 turn_duration（后台 shell 还在跑时登记表是
@@ -12,9 +12,9 @@
 - 搬去哪：`quota_hint.ranked_targets` 的第一个（按负载装箱，一批会话分散开；搬进去失败过的号跳过）。全都满、没有可去的号：撞墙的会话
   排进 wake（`wake.json`），等最早的重置后叫醒。
 
-**怎么跑**：`ensure_running()` 由 `cca quota-hint`（面板插件定时调）、`cca <号>` 启动订阅号会话、
+**怎么跑**：`ensure_running()` 由 `cca quota-hint`（面板插件定时调）、`cca <号>` 启动套餐号会话、
 `cca wake` 排期、`cca handoff --current/--stay` 顺手调；全机靠 `watchdog.lock` 的 flock 保证只有一个，
-崩了内核自动放锁，下次调用再拉起；订阅号上没有活着的后台会话、也没有待叫醒的条目和意图，连续 10 轮
+崩了内核自动放锁，下次调用再拉起；套餐号上没有活着的后台会话、也没有待叫醒的条目和意图，连续 10 轮
 （且启动满 5 分钟）后自己退出。
 
 **内存守护**（`memguard`）：常驻进程里另开一个线程，每 2 秒看一眼容器内存，快满时提醒、再杀掉占得最多
@@ -45,7 +45,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
-from cca.account.model import discover_profiles
+from cca.account.model import discover_profiles, valid_name
 from cca.account.store import profile_kind
 from cca.api.usage import live_usage, usage_snapshot
 from cca.errors import die, say
@@ -102,14 +102,35 @@ def log(text: str) -> None:
         return
 
 
-def subscription_profiles() -> list[str]:
-    """所有订阅号（没有清单文件的号）。
+def plan_profiles() -> list[str]:
+    """所有套餐号：Claude 订阅（oauth）和 套餐 API 号。
 
+    按量 key 号没有套餐额度窗口，不纳入看门狗；ACP 号不能接 Claude Code 会话，也不纳入。
     号清单统一走 `discover_profiles()`（和 `cca ls` 一样）：它只认合法的号名，
-    不会把 `.cache` 这类缓存目录当成号。
+    不会把 `.cache` 这类缓存目录当成号；套餐/按量按 `account.tier` 统一判断。
     """
-    return sorted(name for name in discover_profiles()
-                  if profile_kind(name) == "oauth")
+    from cca.account import tier  # noqa: PLC0415
+
+    return sorted(name for name in discover_profiles() if tier.is_plan_profile(name))
+
+
+def observed_profiles(intents: dict | None = None) -> list[str]:
+    """本轮要观察的号：所有套餐号 + 当前带显式意图（move/stay）的非套餐号。
+
+    自动换号只负责套餐号；但会话里的 `/cca handoff` 和 `cca handoff --current` 可以来自按量 key 号，
+    这些意图必须被观察到，否则 gc_intents 会把会话当成“已经不在这个号上了”把意图清掉。
+    """
+    profiles = plan_profiles()
+    data = read_intents() if intents is None else intents
+    wanted = {
+        str(item.get("account") or "")
+        for kind in ("moves", "stays")
+        for item in (data.get(kind) or {}).values()
+        if isinstance(item, dict)
+    }
+    extra = sorted(name for name in wanted - set(profiles)
+                   if name and valid_name(name) and profile_dir(name).is_dir())
+    return sorted(set(profiles) | set(extra))
 
 
 def has_room(windows: dict) -> bool:
@@ -134,22 +155,39 @@ def quota_snapshot(profiles: list[str], *, force: bool = False) -> tuple:
 
     单个号取不到 → 记在第二个返回值（面板挂到那个号上）。
     整批请求本身出错 → 记在第三个返回值（面板挂到最外层）。
-    `live_usage` 自己有超时；这里再兜一层异常，面板不能因为取额度失败就整个崩掉。
+    订阅号走 Claude 的 /usage（live_usage）；API 套餐号走供应商的套餐额度接口（plan_usage）。
+    这里再兜一层异常，面板不能因为取额度失败就整个崩掉。
     """
-    try:
-        snapshots, failures = live_usage(profiles, force=force)
-    except Exception as exc:  # noqa: BLE001
-        return {}, {}, f"{type(exc).__name__}: {exc}"
+    from cca.api import plan_usage  # noqa: PLC0415
+
+    oauth = [name for name in profiles if profile_kind(name) != "api"]
+    api = [name for name in profiles if profile_kind(name) == "api"]
+    snapshots, failures, overall = {}, {}, ""
+    if oauth:
+        try:
+            snapshots, failures = live_usage(oauth, force=force)
+        except Exception as exc:  # noqa: BLE001
+            snapshots, failures, overall = {}, {}, f"{type(exc).__name__}: {exc}"
     failures = failures or {}
+    for name in api:
+        try:
+            got = plan_usage.usage(name, force=force)
+        except Exception as exc:  # noqa: BLE001
+            failures[name] = f"{type(exc).__name__}: {exc}"
+            continue
+        if got.get("windows"):
+            snapshots[name] = {"windows": got["windows"], "fetched_at": got.get("fetched_at")}
+        if got.get("error"):
+            failures[name] = str(got["error"])
     quota = {}
     for name in profiles:
         windows = (snapshots.get(name) or {}).get("windows") or {}
-        if not windows and name not in failures:
+        if not windows and name not in failures and profile_kind(name) != "api":
             # live_usage 有时只“建议用本地快照”就跳过该号、不把快照放进返回值；
             # 这里直接读一次 `.claude.json` 里的快照，别把有额度的号显示成空白。
             windows = (usage_snapshot(name) or {}).get("windows") or {}
         quota[name] = windows
-    return quota, failures, ""
+    return quota, failures, overall
 
 
 
@@ -324,13 +362,33 @@ def _write_intents(data: dict) -> None:
     temporary.replace(path)
 
 
-def request_move(account: str, target: str, session: str) -> None:
-    """`cca handoff <目标> --current`：这条会话这一轮结束就搬到 target。同一条会话只留一条意图，后写的覆盖先写的。"""
+def _wake_path() -> Path:
+    """request_move 写完意图写一个记号进去，让常驻进程不用等满一整轮（30 秒）才醒来。"""
+    return accounts_root() / "watchdog.wake"
+
+
+def _wake_stamp() -> str:
+    try:
+        return _wake_path().read_text(encoding="utf-8")
+    except OSError:
+        return ""
+
+
+def request_move(account: str, target: str, session: str, *, immediate: bool = False) -> None:
+    """`cca handoff <目标> --current`：这条会话这一轮结束就搬到 target；`immediate` 时马上搬。
+
+    同一条会话只留一条意图，后写的覆盖先写的。
+    """
     with _state_lock():
         data = read_intents()
         data["stays"].pop(session, None)
-        data["moves"][session] = {"account": account, "target": target, "at": int(time.time())}
+        entry = {"account": account, "target": target, "at": int(time.time())}
+        if immediate:
+            entry["immediate"] = True
+        data["moves"][session] = entry
         _write_intents(data)
+    with contextlib.suppress(OSError):
+        _wake_path().write_text(f"{time.time_ns()}-{os.getpid()}\n", encoding="utf-8")
     ensure_running()
 
 
@@ -419,6 +477,9 @@ def live_bg_sessions(account: str) -> list[dict]:
     if not folder.is_dir():
         return out
     for path in sorted(folder.glob("*.json")):
+        # 登记文件名就是进程号：死进程的登记文件长期留在磁盘上，不用读 JSON。
+        if path.stem.isdigit() and not _alive(int(path.stem)):
+            continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -509,7 +570,7 @@ def real_live(raw: dict) -> tuple[dict, dict]:
     """按进程真正用的号整理各号登记表：返回 ({号: [条目]}, {会话: [(号, 条目), ...]})，后者是重复会话（在 2 个以上的号上各有进程）。
 
     同一个 pid 有时在几个号的 sessions/ 下都留着登记，属于残留：按 /proc/<pid>/environ 里的 CLAUDE_CONFIG_DIR
-    认它真正在哪个号，只算一次。读不到环境、或环境指向不在订阅号里的目录（API 号、隔离目录）时，沿用登记的号，
+    认它真正在哪个号，只算一次。读不到环境、或环境指向不在观察的号里的目录（按量 key 号、隔离目录）时，沿用登记的号，
     照旧观察；但读不到环境又在几个号下都有登记的 pid，认不出真实号，那条会话这一轮不做重复处理（不 stop、不 rm）。
     pid 不同、真实号也不同才是重复；同一个号里同一条会话有几个进程，只留最近启动的那个。条目里的 "account" 写成真实的号。
     """
@@ -668,6 +729,9 @@ def decide(obs: Obs) -> Decision:  # noqa: PLR0911
                 if int(w.get("percent") or 0) >= FULL] or hot
         return make(MOVE_NOW, "撞墙", resets_at=max((float(w.get("resets_at") or 0) for _k, w in full), default=0.0),
                     explicit=bool(obs.move))
+    if obs.move and obs.move.get("immediate"):
+        # `/cca handoff`（--now）：不等这一轮结束，马上停源号、在目标号续上
+        return make(MOVE_NOW, "会话自己要求马上换号", explicit=True)
     if obs.move:
         # `cca handoff <目标> --current` 是明确的要求：不看阈值，也不受快重置 / stay / 闲置影响
         return make(ARMED, f"{_hot_text(hot)}；会话自己要求换号" if hot else "会话自己要求换号", explicit=True)
@@ -690,19 +754,25 @@ def decide(obs: Obs) -> Decision:  # noqa: PLR0911
 
 
 def target_candidates(rows: list, decision: Decision, move: dict | None, limits: dict, now: float) -> list:
-    """这条会话的目标号候选，先试哪个在前：会话指定的（--current）在前，其余按 ranked_targets。"""
+    """这条会话的目标号候选：会话指定的（--current）只能去指定号；没指定才按 ranked_targets 自动挑。"""
     from cca.session import quota_hint  # noqa: PLC0415
 
     ranked = quota_hint.ranked_targets(rows, decision.account, limits=limits, shares=shares_sessions, now=now)
     # 这条会话之前搬进去失败过的号不再试（例如在那个号上总被 CC 复制成副本）：下一轮换别的号
     bad = set((read_intents()["fails"].get(decision.session) or {}).get("bad") or [])
     names = [row["profile"] for row in ranked if row["profile"] not in bad]
-    first = [move["target"]] if move and move.get("target") in names else []
-    return first + [name for name in names if name not in first]
+    target = str((move or {}).get("target") or "")
+    if target:
+        return [target] if target in names else []
+    return names
 
 
 def _with_target(decision: Decision, rows: list, move: dict | None, limits: dict, now: float) -> Decision:
     names = target_candidates(rows, decision, move, limits, now)
+    explicit_target = str((move or {}).get("target") or "")
+    if not names and explicit_target:
+        return replace(decision, action=SKIP, notable=True,
+                       reason=f"{decision.reason}；指定目标 {explicit_target} 不可用")
     if names:
         row = next(r for r in rows if r.get("profile") == names[0])
         from cca.session import quota_hint  # noqa: PLC0415
@@ -711,6 +781,8 @@ def _with_target(decision: Decision, rows: list, move: dict | None, limits: dict
     if decision.action == MOVE_NOW and decision.logged_out:
         return replace(decision, action=SKIP, notable=True,
                        reason=f"{decision.reason}；没有可去的号：请重新登录（cca login {decision.account}）")
+    if decision.action == MOVE_NOW and decision.explicit:
+        return replace(decision, action=SKIP, notable=True, reason=f"{decision.reason}；没有可去的号")
     if decision.action == MOVE_NOW:
         return replace(decision, action=WAIT_WAKE, notable=True,
                        reason=f"{decision.reason}；全满，没有可去的号：排叫醒，等重置")
@@ -721,22 +793,20 @@ def _quota_rows(profiles: list, live: dict, *, fresh: bool) -> list:
     """每号一行。fresh：有活会话的号走提醒共用的现取规则（近阈值 2 分钟、远 5 分钟，按号共享）；否则只用缓存。"""
     from cca.session import quota_hint  # noqa: PLC0415
 
-    rows = None
+    rows = quota_hint.cached_rows()
     if fresh:
         for account in profiles:
             if not live.get(account):
                 continue
             try:
-                got = quota_hint.account_rows(account)
+                got = quota_hint.account_rows(account, base_rows=rows)
             except Exception as exc:  # noqa: BLE001
                 log(f"{account} 的额度读不到：{exc}")
                 continue
-            if rows is None:
-                rows = got
-            else:
-                mine = next((row for row in got if row.get("profile") == account), None)
-                rows = [mine if mine and row.get("profile") == account else row for row in rows]
-    return rows if rows is not None else quota_hint.cached_rows()
+            mine = next((row for row in got if row.get("profile") == account), None)
+            if mine is not None:
+                rows = [mine if row.get("profile") == account else row for row in rows]
+    return rows
 
 
 def snapshot(now: float | None = None, *, fresh: bool = False) -> tuple:
@@ -744,11 +814,11 @@ def snapshot(now: float | None = None, *, fresh: bool = False) -> tuple:
     from cca.session import quota_hint  # noqa: PLC0415
 
     now = time.time() if now is None else now
-    profiles = subscription_profiles()
+    intents = read_intents()
+    profiles = observed_profiles(intents)
     live, dups = real_live({account: live_bg_sessions(account) for account in profiles})
     rows = _quota_rows(profiles, live, fresh=fresh)
     limits = quota_hint.thresholds()
-    intents = read_intents()
     plans = []
     # 重复会话：这一轮只做一个决定（留哪份、停哪份），其余份不再当普通会话观察
     for full, group in sorted(dups.items()):
@@ -826,7 +896,7 @@ def execute(decision: Decision, *, now: float | None = None, outcome: dict | Non
     limits = quota_hint.thresholds()
     rows = quota_hint.account_rows(source)
     if decision.action == MOVE_NOW:
-        if not decision.logged_out and source_recovered(_windows_of(rows, source), limits, now):
+        if not decision.explicit and not decision.logged_out and source_recovered(_windows_of(rows, source), limits, now):
             log(f"不搬：{short} 撞墙后 {source} 的额度已经恢复，交给 wake 叫醒")
             wake.arm(source, full, resets_at=now - wake.RESET_MARGIN_SECONDS, name=decision.name, cwd=decision.cwd)
             outcome["abandoned"] = True
@@ -900,9 +970,9 @@ def _restore_where_live(full: str) -> None:
     from cca.session import job_tmp  # noqa: PLC0415
     from cca.session.push import live_session_ids  # noqa: PLC0415
 
-    for account in subscription_profiles():
+    for account in plan_profiles():
         if full in live_session_ids(account):
-            job_tmp.restore(account, full)
+            job_tmp.restore(account, full, background_repair=True)
             return
 
 
@@ -1158,12 +1228,22 @@ def running() -> bool:
 
 
 def has_work() -> bool:
-    """还有没有理由留着：订阅号上有活着的后台会话、有待叫醒的条目、有意图、容器内存快满了（内存守护得在）。"""
+    """还有没有理由留着：套餐号上有活着的后台会话、有待叫醒的条目、有意图、容器内存快满了（内存守护得在）。"""
     from cca.session import wake  # noqa: PLC0415
 
     intents = read_intents()
-    return bool(any(live_bg_sessions(account) for account in subscription_profiles())
+    return bool(any(live_bg_sessions(account) for account in plan_profiles())
                 or wake.pending() or intents["moves"] or intents["stays"] or memguard.under_pressure())
+
+
+def _wait_for_wake(loop: Loop, wake_stamp: str, deadline: float) -> None:
+    """两轮之间等下一轮或意图（request_move 写的唤醒记号）；有唤醒记号就提前结束等待。"""
+    while not loop.stopping and time.time() < deadline:
+        loop.sleep(ARMED_POLL if loop.armed else 1.0)
+        if loop.armed:
+            loop.poll_armed()
+        if _wake_stamp() != wake_stamp:
+            return
 
 
 def daemon() -> int:
@@ -1181,6 +1261,8 @@ def daemon() -> int:
             log(f"发现旧文件 {old}：v2 不再读它，可以删掉")
     try:
         while not loop.stopping:
+            # 轮次开始前取时间戳：这一轮跑的时候有人 request_move 也能立刻发现，不用再等 30 秒
+            wake_stamp = _wake_stamp()
             try:
                 busy = loop.round()
             except Exception as exc:  # noqa: BLE001
@@ -1190,11 +1272,9 @@ def daemon() -> int:
                 handle = _confirm_idle(loop, handle)
                 if handle is None:
                     break
-            deadline = time.time() + ROUND_SECONDS
-            while not loop.stopping and time.time() < deadline:
-                loop.sleep(ARMED_POLL if loop.armed else 1.0)
-                if loop.armed:
-                    loop.poll_armed()
+            if _wake_stamp() != wake_stamp:
+                continue
+            _wait_for_wake(loop, wake_stamp, time.time() + ROUND_SECONDS)
     finally:
         log("看门狗退出")
         with contextlib.suppress(OSError):
@@ -1225,13 +1305,17 @@ def _autostart_allowed() -> bool:
     return "unittest" not in sys.modules
 
 
-def ensure_running() -> bool:
+def ensure_running(*, only_if_work: bool = False) -> bool:
     """保证有一个常驻进程；已经在跑就什么都不做。返回这次是不是新起的。
 
     探测是对锁文件做一次非阻塞共享 flock（微秒级）；拿到说明没人持排它锁，立刻放掉再 fork。
     并发起多个没关系（多出来的拿不到锁就退出）；10 秒的 spawn 戳避免同时到来的多次调用反复 fork Python。
+    `only_if_work=True`：没活（后台会话 / 意图 / 待叫醒 / 内存压力都没有）就不拉起，
+    给面板插件定时调用的 `quota-hint` 用，避免空闲时反复拉起看门狗空转一个启动宽限期。
     """
     if not _autostart_allowed():
+        return False
+    if only_if_work and not has_work():
         return False
     handle = _try_lock(shared=True)
     if handle is None:
@@ -1306,7 +1390,7 @@ def render_status(plans: list, rows: list, *, dry_run: bool = False, process: st
     limits = quota_hint.thresholds()
     lines = [process] if process else []
     lines.append(f"额度（阈值 5h {limits['five_hour']} / 7d {limits['seven_day']}）")
-    lines += [_account_line(account, rows, limits, now) for account in subscription_profiles()] or ["  （没有订阅号）"]
+    lines += [_account_line(account, rows, limits, now) for account in plan_profiles()] or ["  （没有套餐号）"]
     todo = [d for d in plans if d.action in (DUPLICATE, MOVE_NOW, ARMED, WAIT_WAKE, WAKE_NOW)]
     lines.append("下一步" + ("  [只看不做]" if dry_run else ""))
     for d in todo:

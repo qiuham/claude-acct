@@ -114,6 +114,12 @@ def claim_reset(name: str, grant_id: str, request_id: str) -> dict:  # noqa: PLR
     proxy, unset = proxy_settings(None, read_account_proxy(name))
     if not override and proxy is None and unset:
         return {**base, "error": "没有配置代理"}
+    if not override:
+        from cca.env import LaunchBlocked, check_subscription_egress  # noqa: PLC0415 - 避免顶层循环
+        try:
+            check_subscription_egress(name, action="用重置卡")
+        except LaunchBlocked as exc:
+            return {**base, "error": str(exc)}
     version = claude_version()
     if not override and not version:
         return {**base, "error": "取不到本机 claude 的版本号"}

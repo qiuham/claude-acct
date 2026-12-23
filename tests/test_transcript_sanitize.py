@@ -62,6 +62,13 @@ class StripTest(unittest.TestCase):
         bad.write_text('{"message": {"content": [{"type": "tool_use", "signature": "x"}]}\n', encoding="utf-8")
         self.assertEqual(transcript.strip_tool_use_signature(bad), 0)   # 解析不了就不动
 
+    def test_file_without_markers_is_not_read_whole(self):
+        path = Path(self.tmp.name) / "plain.jsonl"
+        path.write_text(
+            "".join(json.dumps({"type": "user", "pad": "x" * 2000}) + "\n" for _ in range(300)), encoding="utf-8")
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("没有要清理的内容不该整份读")):
+            self.assertEqual(transcript.strip_tool_use_signature(path), 0)
+
 
 class ResumeIdTest(unittest.TestCase):
     def test_reads_all_forms(self):
@@ -144,19 +151,120 @@ class StripSessionTest(unittest.TestCase):
         sub.write_text(record("m2", [{"type": "tool_use", "signature": "y"}]), encoding="utf-8")
 
     def test_strips_main_and_sidecars(self):
-        self.assertEqual(transcript.strip_session(self.sid, self.proj), 2)
+        self.assertEqual(transcript.strip_session(self.sid, self.proj).total, 2)
         self.assertNotIn('"signature"', self.main.read_text(encoding="utf-8"))
         sidecar = next((self.project / self.sid / "subagents").glob("*.jsonl"))
         self.assertNotIn('"signature"', sidecar.read_text(encoding="utf-8"))
 
     def test_short_id_prefix_works_when_unique(self):
-        self.assertEqual(transcript.strip_session("aaaa1111", self.proj), 2)
+        self.assertEqual(transcript.strip_session("aaaa1111", self.proj).total, 2)
 
     def test_ambiguous_prefix_is_left_alone(self):
         other = self.project / "aaaa1111-9999-8888-7777-666666666666.jsonl"
         other.write_text(record("m3", [{"type": "tool_use", "signature": "z"}]), encoding="utf-8")
-        self.assertEqual(transcript.strip_session("aaaa1111", self.proj), 0)
+        self.assertEqual(transcript.strip_session("aaaa1111", self.proj).total, 0)
         self.assertIn('"signature"', other.read_text(encoding="utf-8"))
+
+
+class BuiltinBlockStripTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.sid = "bbbb1111-2222-3333-4444-555555555555"
+        self.proj = self.root / "proj"
+        self.path = self.proj / "proj" / f"{self.sid}.jsonl"
+        self.path.parent.mkdir(parents=True)
+
+    def clean(self, *, keep_blocks=False, drop_signature=True):
+        with mock.patch.object(transcript, "target_needs_strip", return_value=drop_signature), \
+                mock.patch.object(transcript, "target_keeps_builtin_blocks", return_value=keep_blocks):
+            return transcript.strip_session(self.sid, self.proj, account="target")
+
+    def test_strips_glm_builtin_blocks_and_replaces_only_block_message(self):
+        use = {"type": "mcp_tool_use", "id": "call_1", "name": "webReader", "server_name": "web_reader",
+               "input": {"url": "https://example.invalid"}}
+        result = {"type": "mcp_tool_result", "tool_use_id": "call_1",
+                  "content": [{"type": "text", "text": "ok"}], "is_error": False}
+        lines = [
+            json.dumps({"type": "assistant", "uuid": "u1", "parentUuid": "p0",
+                        "message": {"role": "assistant", "content": [use]}}),
+            json.dumps({"type": "assistant", "uuid": "u2", "parentUuid": "u1",
+                        "message": {"role": "assistant", "content": [result, {"type": "text", "text": "说明"}]}}),
+            json.dumps({"type": "assistant", "uuid": "u3", "parentUuid": "u2",
+                        "message": {"role": "assistant", "content": [
+                            {"type": "text", "text": "继续"},
+                            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}},
+                            use, result,
+                        ]}}),
+            json.dumps({"type": "last-prompt", "lastPrompt": "hi"}),
+        ]
+        self.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        cleaned = self.clean()
+        self.assertEqual((cleaned.blocks, cleaned.signatures), (4, 0))
+        rows = [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines()]
+        # 只有内建块的记录不能留空 content：换成说明性 text，uuid / parentUuid 链不动
+        self.assertEqual(rows[0]["uuid"], "u1")
+        self.assertEqual([b["type"] for b in rows[0]["message"]["content"]], ["text"])
+        self.assertIn("webReader", rows[0]["message"]["content"][0]["text"])
+        self.assertEqual([b["type"] for b in rows[1]["message"]["content"]], ["text"])
+        self.assertEqual([b["type"] for b in rows[2]["message"]["content"]], ["text", "tool_use"])
+        self.assertEqual(rows[3], {"type": "last-prompt", "lastPrompt": "hi"})
+        self.assertNotIn("mcp_tool_", self.path.read_text(encoding="utf-8"))
+        self.assertEqual(len(list(self.path.parent.glob("*.bak-blocks-*"))), 1)
+
+    def test_glm_target_keeps_the_blocks(self):
+        use = {"type": "mcp_tool_use", "id": "call_1", "name": "webReader", "input": {}}
+        self.path.write_text(record("m1", [use]), encoding="utf-8")
+        cleaned = self.clean(keep_blocks=True)
+        self.assertEqual(cleaned.total, 0)
+        self.assertIn("mcp_tool_use", self.path.read_text(encoding="utf-8"))
+
+    def test_second_run_is_noop_and_no_extra_backup(self):
+        use = {"type": "mcp_tool_use", "id": "call_1", "name": "webReader", "input": {}}
+        self.path.write_text(record("m1", [use]), encoding="utf-8")
+        self.assertEqual(self.clean().blocks, 1)
+        before = self.path.read_text(encoding="utf-8")
+        self.assertEqual(self.clean().total, 0)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), before)
+        self.assertEqual(len(list(self.path.parent.glob("*.bak-*"))), 1)
+
+    def test_cleans_both_signature_and_blocks_and_sidecars(self):
+        block = {"type": "mcp_tool_result", "tool_use_id": "c1", "content": []}
+        self.path.write_text(record("m1", [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}, "signature": "DROP"},
+            block,
+        ]), encoding="utf-8")
+        sub = self.path.parent / self.sid / "subagents" / "agent-1.jsonl"
+        sub.parent.mkdir(parents=True)
+        sub.write_text(record("m2", [block]), encoding="utf-8")
+        cleaned = self.clean()
+        self.assertEqual((cleaned.signatures, cleaned.blocks), (1, 2))
+        self.assertEqual(len(list(self.path.parent.glob("*.bak-sanitize-*"))), 1)
+        self.assertNotIn("mcp_tool_", sub.read_text(encoding="utf-8"))
+        self.assertNotIn('"signature"', self.path.read_text(encoding="utf-8"))
+
+    def test_live_session_is_not_rewritten(self):
+        use = {"type": "mcp_tool_use", "id": "call_1", "name": "webReader", "input": {}}
+        self.path.write_text(record("m1", [use]), encoding="utf-8")
+        before = self.path.read_text(encoding="utf-8")
+        with mock.patch.object(transcript, "target_needs_strip", return_value=True), \
+                mock.patch.object(transcript, "target_keeps_builtin_blocks", return_value=False), \
+                mock.patch.object(transcript, "session_live", return_value=True):
+            cleaned = transcript.clean_for_resume("target", self.sid, projects_dir=self.proj)
+        self.assertEqual(cleaned.total, 0)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), before)
+
+    def test_target_gating(self):
+        def keeps(kind: str, marker: dict | None = None):
+            with mock.patch("cca.account.store.profile_kind", return_value=kind), \
+                    mock.patch("cca.account.store.read_marker", return_value=(marker, "")):
+                return transcript.target_keeps_builtin_blocks("x")
+
+        self.assertFalse(keeps("oauth"))
+        self.assertTrue(keeps("api", {"provider": "generic", "base_url": "https://open.bigmodel.cn/api/anthropic"}))
+        self.assertTrue(keeps("api", {"provider": "glm", "base_url": "https://api.example.invalid"}))
+        self.assertFalse(keeps("api", {"provider": "generic", "base_url": "https://api.kimi.com/coding"}))
 
 
 class SessionLiveTest(unittest.TestCase):

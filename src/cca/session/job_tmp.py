@@ -13,16 +13,17 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
+import os
+import re
 import shutil
 import subprocess
+import sys
 import time
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 from cca.paths import profile_dir, state_dir
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def holding(full: str) -> Path:
@@ -102,12 +103,63 @@ def _worktrees_under(paths: list, depth: int = 4) -> list:
     return found
 
 
+def _main_repo_for_worktree(path: Path) -> str:
+    """worktree 的 `.git` 文件指向 `<主仓库>/.git/worktrees/<名字>`；取主仓库路径做分组键。"""
+    try:
+        text = (path / ".git").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return str(path)
+    match = re.search(r"^gitdir:\s*(.+?)/\.git/worktrees/", text, re.MULTILINE)
+    return match.group(1) if match else str(path)
+
+
 def _repair_worktrees(paths: list) -> None:
-    """挪过的 git worktree：让主仓库记着的路径跟上。"""
+    """挪过的 git worktree：让主仓库记着的路径跟上。
+
+    按主仓库分组：一个 `git -C <主仓库> worktree repair <新路径…>` 一次修完同仓库的多个 worktree，
+    不同主仓库并行跑。以前每个 worktree 起一次 git，54 个在共享盘上要 4 分多钟。
+    """
+    groups: dict[str, list] = {}
     for path in _worktrees_under(paths):
+        groups.setdefault(_main_repo_for_worktree(path), []).append(path)
+    if not groups:
+        return
+
+    def repair_git(cwd: str, worktrees: list) -> None:
+        command = ["git", "-C", cwd, "worktree", "repair", *(str(p) for p in worktrees)]
         with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(["git", "-C", str(path), "worktree", "repair"],  # noqa: S603, S607 - 参数是本模块拼的路径
-                           capture_output=True, timeout=30, check=False, stdin=subprocess.DEVNULL)
+            subprocess.run(command,  # noqa: S603 - 参数是本模块拼的路径
+                           capture_output=True, timeout=30 + 10 * len(worktrees),
+                           check=False, stdin=subprocess.DEVNULL)
+
+    def repair_group(item: tuple) -> None:
+        main, worktrees = item
+        if Path(main).is_dir():
+            repair_git(str(main), worktrees)
+            return
+        # 主仓库本身也被挪走/找不到：只能逐个别修，修不动的等下次
+        for path in worktrees:
+            repair_git(str(path), [])
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(groups))) as pool:
+        list(pool.map(repair_group, groups.items()))
+
+
+def _repair_worktrees_async(paths: list) -> None:
+    """在独立进程里修 worktree，不占着 handoff 等它（会话先收到「接着跑」，git 记录随后修好）。"""
+    if not paths:
+        return
+    src = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(src) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    code = ("import sys\nfrom pathlib import Path\n"
+            "from cca.session.job_tmp import _repair_worktrees\n"
+            "_repair_worktrees([Path(p) for p in sys.argv[1:]])")
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.Popen(  # noqa: S603 - 参数是本模块拼的
+            [sys.executable, "-c", code, *(str(p) for p in paths)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, env=env, cwd=str(src))
 
 
 def _box_order(box: Path) -> tuple:
@@ -117,11 +169,11 @@ def _box_order(box: Path) -> tuple:
     return (parts[0], -stamp)
 
 
-def restore(account: str, full: str) -> int:
-    """会话在这个号上续上了：把暂存挪进它的 tmp/；返回挪了几项。出错不抛，挪不动的留在暂存里下次再放。"""
+def _restore_files(account: str, full: str) -> list:
+    """把暂存挪回新号的 tmp/；返回挪过去的顶层路径（同一块盘上是改名，很快）。"""
     root = holding(full)
     if not root.is_dir():
-        return 0
+        return []
     moved = []
     try:
         for box in sorted(root.iterdir(), key=_box_order):
@@ -134,5 +186,18 @@ def restore(account: str, full: str) -> int:
             root.rmdir()
     except OSError:
         pass
-    _repair_worktrees(moved)
+    return moved
+
+
+def restore(account: str, full: str, *, background_repair: bool = False) -> int:
+    """会话在这个号上续上了：把暂存挪进它的 tmp/；返回挪了几项。出错不抛，挪不动的留在暂存里下次再放。
+
+    `background_repair=True`：worktree 的 `git worktree repair` 交给独立进程，不在 handoff 里等
+    （很多 worktree 时每个 git 命令在共享盘上要几秒，等完才发「接着跑」会让会话停几分钟）。
+    """
+    moved = _restore_files(account, full)
+    if background_repair:
+        _repair_worktrees_async(moved)
+    else:
+        _repair_worktrees(moved)
     return len(moved)

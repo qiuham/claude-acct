@@ -25,10 +25,11 @@ from pathlib import Path
 
 from cca.account.model import discover_profiles
 from cca.config import ATTACH_CARD_ROUNDS
+from cca.env import build_env
 from cca.errors import say
 from cca.paths import accounts_root, global_config_file, profile_dir
 from cca.proc import pid_alive
-from cca.session.push import session_name
+from cca.session.push import daemon_running, session_name
 
 PROJECTS_DIR = Path("~/.claude/projects").expanduser()
 WAKE_TIMEOUT = 30        # 唤醒后等它出现在登记表里最多多久
@@ -45,8 +46,16 @@ AGENTS_LIST_TIMEOUT = 20   # handoff / attach 取单号列表的默认超时；c
 
 
 def agents_or_none(account: str, timeout: float = AGENTS_LIST_TIMEOUT) -> list | None:
-    """这个号的 `claude agents --json --all`；取不到（起不来、超时、不是 JSON 列表）返回 None。"""
-    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(profile_dir(account))}
+    """这个号的 `claude agents --json --all`；取不到（起不来、超时、不是 JSON 列表）返回 None。
+
+    只在 daemon 真的在跑时才调用：该命令会顺手拉起没有运行的 daemon 并预热 spare worker，
+    只读查询不该产生这种副作用（没有 daemon = 没有会话，返回空列表）。
+    环境走 build_env（代理、出口时区、英文 locale、关遥测、清 ANTHROPIC_*），
+    不走 session_env —— 辅助查询不该因出口地区被拦住；连接活着的 daemon 时口径也和起会话一致。
+    """
+    if not daemon_running(account):
+        return []
+    env = build_env(account, strict=False)
     try:
         out = subprocess.run(  # noqa: S603 - 参数固定
             [_claude(), "agents", "--json", "--all"], env=env, capture_output=True, stdin=subprocess.DEVNULL,
@@ -155,10 +164,55 @@ def installed_plugins(account: str) -> dict:
     return plugins if isinstance(plugins, dict) else {}
 
 
+_TRANSCRIPT_PATHS: dict[str, Path] = {}
+
+
 def transcript(session_id: str) -> Path | None:
-    """会话的对话记录（各号共用的那份 ~/.claude/projects）；没有是 None。"""
+    """会话的对话记录（各号共用的那份 ~/.claude/projects）；没有是 None。
+
+    同一进程内记住上次找到的路径（仍然校验文件还在）：sideagent 的归属解析每 2 秒查一次
+    同一条会话，不必每次对整个 projects 根做 glob。
+    """
+    cached = _TRANSCRIPT_PATHS.get(session_id)
+    if cached is not None:
+        try:
+            if cached.is_file():
+                return cached
+        except OSError:
+            pass
     hits = sorted(PROJECTS_DIR.glob(f"*/{session_id}.jsonl"))
-    return hits[0] if hits else None
+    if hits:
+        _TRANSCRIPT_PATHS[session_id] = hits[0]
+        return hits[0]
+    _TRANSCRIPT_PATHS.pop(session_id, None)
+    return None
+
+
+def transcript_index() -> dict[str, Path]:
+    """共享对话池里 `会话编号 -> 对话记录路径` 的一次性索引。
+
+    `transcript()` 每次都对整个 projects 做一次 glob；面板的 `sideagent latest` 一次要查几十个
+    会话编号，逐个 glob 会变成几十倍目录枚举。批量查询时用这个索引一次 scandir 建好，
+    优先级和原来的 `sorted(PROJECTS_DIR.glob(...))[0]` 一致（项目目录名/文件名排序后先到先得）。
+    目录不存在或某层读不了时跳过，不影响其他项目目录。
+    """
+    projects = PROJECTS_DIR
+    index: dict[str, Path] = {}
+    try:
+        with os.scandir(projects) as entries:
+            dirs = sorted((entry.name, entry.path) for entry in entries if entry.is_dir(follow_symlinks=True))
+    except OSError:
+        return index
+    for _dirname, dirpath in dirs:
+        try:
+            with os.scandir(dirpath) as files:
+                items = sorted((entry.name, entry.path) for entry in files
+                               if entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=True))
+        except OSError:
+            continue
+        for filename, filepath in items:
+            index.setdefault(filename[:-len(".jsonl")], Path(filepath))
+    return index
 
 
 def transcript_in(session_id: str, account: str | None = None) -> Path | None:
@@ -578,33 +632,51 @@ def clear_stale_registrations(account: str, full: str) -> list:
     return removed
 
 
+def prepare_resume(account: str, full: str, *, why: str) -> str:
+    """在 account 上续跑前清理这条会话的旧痕迹；返回错误，空串表示可以启动。
+
+    进程已不在的 sessions 登记会让 CC 以为它还在跑；旧 job 条目带着当时的 saved options，
+    `--bg --resume` 见到本次选项对不上也会另起新编号副本（"started a copy as …"）。两样都在
+    启动前清掉；旧 job 的 tmp 由 drop_stale_job 暂存，续上后再 restore。
+    """
+    clear_stale_registrations(account, full)
+    from cca.account import lifecycle  # noqa: PLC0415 - 延迟导入，避免号生命周期与本模块互相导入
+
+    return lifecycle.drop_stale_job(account, full, why=why)
+
+
 def resume_quietly(account: str, session_id: str, cwd: str = "") -> str:
     """在原号把一条后台会话重新挂上：编号、名字、原设置都不变，不跑模型。返回错误，空串是成功。"""
     return wake({"account": account, "session_id": session_id, "kind": "background", "cwd": cwd})
 
 
-def wake(row: dict) -> str:
+def wake(row: dict) -> str:  # noqa: PLR0911 - 每种启动前失败都给一句明确原因
     """没在跑：在原号接着跑。原来是后台会话就不带参数（保留编号和原设置）。返回错误，空串是成功。"""
     # 必须用完整会话编号：只给前 8 位，claude 会复制出一个新编号的会话（实测）
-    if len(str(row["session_id"])) < FULL_SESSION_ID_LEN:
-        return f"会话编号不完整：{row['session_id']}，要完整编号才能原样接着跑"
+    account, session_id = str(row["account"]), str(row["session_id"])
+    if len(session_id) < FULL_SESSION_ID_LEN:
+        return f"会话编号不完整：{session_id}，要完整编号才能原样接着跑"
     # 有名字时启动提示换成 /rename 保住原名；用户的话唤醒后由外层 deliver，这里不用管 pending
-    launch, _pending = resume_launch(str(row["account"]), row["session_id"])
-    clear_stale_registrations(str(row["account"]), str(row["session_id"]))
-    cmd = [_claude(), "--bg", "--resume", row["session_id"], *launch]
+    launch, _pending = resume_launch(account, session_id)
+    problem = prepare_resume(account, session_id, why="唤醒前清掉旧登记，留着续跑会另起一份副本")
+    if problem:
+        return problem
+    args = ["--bg", "--resume", session_id, *launch]
     if row["kind"] != "background":
         # 普通会话：没有存下的设置，接着跑时一律全部自动批准，后台不会卡在等确认
-        cmd += ["--permission-mode", "bypassPermissions"]
+        args += ["--permission-mode", "bypassPermissions"]
+    from cca.api.client import api_launch_args  # noqa: PLC0415 - 起进程时才需要
     from cca.env import LaunchBlocked, session_env  # noqa: PLC0415 - env 顶部导入本模块族，延迟破环
-    from cca.session.transcript import strip_session, target_needs_strip  # noqa: PLC0415
+    from cca.session.transcript import clean_for_resume  # noqa: PLC0415
 
-    if target_needs_strip(str(row["account"])):
-        stripped = strip_session(row["session_id"])
-        if stripped:
-            say(f"清掉了 {stripped} 处 tool_use.signature（Gemini 历史），再接着跑")
+    cmd = [_claude(), *api_launch_args(account, args)]
+
+    cleaned = clean_for_resume(account, session_id)
+    if cleaned:
+        say(f"清掉了 {cleaned.describe()}，再接着跑")
     # 起会话统一走 session_env：代理注入、地区检查、出口时区、语言。
     try:
-        env = session_env(str(row["account"]))
+        env = session_env(account)
     except LaunchBlocked as exc:
         return f"起不来：{exc}"
     cwd = row["cwd"] if row["cwd"] and Path(row["cwd"]).is_dir() else None
@@ -618,22 +690,23 @@ def wake(row: dict) -> str:
         return ((out.stderr or out.stdout or "").strip().splitlines() or ["起不来"])[-1]
     # 别处（面板点开、守护进程自己拉起）刚把它续上，我们这一下被 CC 复制成了副本：副本删掉，
     # 原会话在跑就算成功（11-30 换 workspace 后 resume-bg 和面板前后脚，复制出 train-improve-parsed-pnueli）
-    _drop_copy(str(row["account"]), f"{out.stdout or ''}\n{out.stderr or ''}")
+    copy = drop_copy(account, f"{out.stdout or ''}\n{out.stderr or ''}")
     deadline = time.time() + WAKE_TIMEOUT
     while time.time() < deadline:
-        if registry_entry(row["account"], row["session_id"]):
+        if registry_entry(account, session_id):
             from cca.session import job_tmp  # noqa: PLC0415
 
-            job_tmp.restore(str(row["account"]), str(row["session_id"]))   # 之前换号 / 清条目时暂存的临时文件
+            job_tmp.restore(account, session_id, background_repair=True)   # 之前换号 / 清条目时暂存的临时文件
             return ""
         time.sleep(0.5)
-    return f"等了 {WAKE_TIMEOUT} 秒没在登记表里看到它"
+    tail = f"（CC 起了副本 {copy}，已清掉）" if copy else ""
+    return f"等了 {WAKE_TIMEOUT} 秒没在登记表里看到它{tail}"
 
 
 COPY_RE = re.compile(r"started a copy as\s+([0-9a-fA-F][0-9a-fA-F-]{5,})")
 
 
-def _drop_copy(account: str, output: str) -> str:
+def drop_copy(account: str, output: str) -> str:
     """续跑输出里有「started a copy as X」：把副本 X 停掉、从面板删掉，返回它的短编号；没有返回空串。"""
     found = COPY_RE.search(output)
     if not found:
@@ -727,7 +800,7 @@ def _wake_target(hits: list, *, account: str, usable, move) -> tuple:
         if spare:
             # 换号接着跑：这个号上没有它的后台登记，按普通会话起（全部自动批准，后台不会卡在等确认）
             return {**hits[0], "account": spare, "kind": "session"}, ""
-        tried.append("没有能换过去的号（要同一种号、同一模型家族、共用对话目录）")
+        tried.append("没有能换过去的号（要共用对话目录；ACP、隔离号不能接）")
     return None, "、".join(tried) or "没有候选"
 
 

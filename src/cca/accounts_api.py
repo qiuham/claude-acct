@@ -26,6 +26,7 @@ from cca.account.model import discover_profiles
 from cca.account.store import profile_kind
 from cca.config import ACCOUNTS_USAGE, SESSION_USAGE
 from cca.errors import die
+from cca.paths import continued_cache_file as _continued_cache_file
 from cca.session import native
 from cca.session.push import session_name
 
@@ -82,6 +83,16 @@ def transcript(*args, **kwargs):
     return native.transcript(*args, **kwargs)
 
 
+def transcript_index(*args, **kwargs):
+    """共享会话记录的批量索引：会话编号 -> 路径。见 session.native。"""
+    return native.transcript_index(*args, **kwargs)
+
+
+def continued_cache_file():
+    """continued-in 接力查询的跨进程缓存文件路径。"""
+    return _continued_cache_file()
+
+
 def transcript_in(*args, **kwargs):
     """这个号自己看得见的对话记录（不给号是当前会话的）；没有是 None。见 session.native。"""
     return native.transcript_in(*args, **kwargs)
@@ -113,6 +124,13 @@ def config_dir(*args, **kwargs):
 def settings_path(*args, **kwargs):
     """号的 settings.json。见 session.native。"""
     return native.settings_path(*args, **kwargs)
+
+
+def apply_default_mcp(name: str) -> list:
+    """把本机清单 ~/.cca/defaults/mcp.json 里的 MCP 服务写进这个号（sideagents 以外的）。见 account.mcp_defaults。"""
+    from cca.account import mcp_defaults  # noqa: PLC0415
+
+    return mcp_defaults.apply(name)
 
 
 def global_config(*args, **kwargs):
@@ -155,13 +173,46 @@ def one_per_session(*args, **kwargs):
     return native.one_per_session(*args, **kwargs)
 
 
-__all__ = ["RUNNING_STATES", "accounts", "acp_launch", "candidates", "claude_launch", "clean_for_resume",
-           "config_dir", "current_account", "deliver", "find", "find_session", "from_transcript", "global_config",
-           "installed_plugins", "kind", "last_ask", "last_line", "link_transcript", "move_target",
-           "narrow_by_name", "one_per_session", "profiles", "recap", "recent_rounds", "registration_rank",
-           "registry_dir", "registry_entry", "session_name", "settings_path", "stopped_reason",
-           "subagent_transcript", "transcript", "transcript_in", "unusable_reason",
-           "wake", "wake_and_deliver"]
+__all__ = [
+    "RUNNING_STATES",
+    "accounts",
+    "acp_launch",
+    "candidates",
+    "claude_launch",
+    "clean_for_resume",
+    "config_dir",
+    "continued_cache_file",
+    "current_account",
+    "deliver",
+    "find",
+    "find_session",
+    "from_transcript",
+    "global_config",
+    "installed_plugins",
+    "kind",
+    "last_ask",
+    "last_line",
+    "link_transcript",
+    "move_target",
+    "narrow_by_name",
+    "one_per_session",
+    "profiles",
+    "recap",
+    "recent_rounds",
+    "registration_rank",
+    "registry_dir",
+    "registry_entry",
+    "session_name",
+    "settings_path",
+    "stopped_reason",
+    "subagent_transcript",
+    "transcript",
+    "transcript_in",
+    "transcript_index",
+    "unusable_reason",
+    "wake",
+    "wake_and_deliver",
+]
 
 
 def find_session(key: str, *, account: str = "", fallback: str = "") -> dict:
@@ -177,26 +228,23 @@ def wake_and_deliver(hits: list, text: str, sender: dict, *, account: str = "") 
 
 def move_target(account: str) -> str:
     """号 account 上的会话起不来时换到哪个号接着跑：和 watchdog 换号同一条规则
-    （quota_hint.move_problem，同一种号、同一模型家族，见 ranked_targets 的排序）。没有能换的返回空串。"""
+    （quota_hint.move_problem / ranked_targets：套餐号优先，按量 key 号最后）。没有能换的返回空串。"""
     from cca.session.push import shares_sessions as shares  # noqa: PLC0415
     from cca.session.quota_hint import pick_target, thresholds  # noqa: PLC0415
 
     if not shares(account):
         return ""                                  # 隔离号（ACP 号都是）：对话带不走
-    # 只读同一种号：别的种类换不过去，也不用为它们读额度（ACP 号读额度要起一次代理）
-    same = [name for name in discover_profiles() + acp.discover() if profile_kind(name) == profile_kind(account)]
-    rows = _rows(same)
+    # ACP 号不能接 Claude Code 会话，不列；其余号按通用规则过滤和排序
+    rows = _rows(discover_profiles(), with_background=False, cached_only=True)
     target = pick_target(rows, account, limits=thresholds(), shares=shares, now=time.time())
     return str(target["profile"]) if target else ""
 
 
-def clean_for_resume(account: str, session: str) -> int:
-    """在 account 上续 session 前：历史里有 Gemini 写的 tool_use.signature 就清掉（会话还活着不动）。返回清了几处。"""
-    from cca.session.transcript import session_live, strip_session, target_needs_strip  # noqa: PLC0415
+def clean_for_resume(account: str, session: str):
+    """在 account 上续 session 前：按目标号清掉历史里它不认的内容（会话还活着不动）。返回 Cleaned。"""
+    from cca.session.transcript import clean_for_resume as _clean  # noqa: PLC0415
 
-    if not target_needs_strip(account) or session_live(session):
-        return 0
-    return strip_session(session)
+    return _clean(account, session)
 
 
 # ---------------------------------------------------------------- 号
@@ -210,6 +258,31 @@ def profiles() -> list:
 def kind(name: str) -> str:
     """oauth / api / acp。"""
     return profile_kind(name)
+
+
+def helper_env(name: str) -> dict:
+    """在号 name 上跑 claude 辅助命令（plugin 等）要的环境：走 build_env(strict=False)。
+
+    带代理、出口时区、英文 locale、关遥测、first-party，清掉父环境里的 ANTHROPIC_* / 模型；
+    不走地区检查；坏清单不 die。
+    """
+    from cca.env import build_env  # noqa: PLC0415
+
+    return build_env(name, strict=False)
+
+
+def summary_env(name: str) -> tuple[dict, str]:
+    """挂上会话 / ACP sideagent 写进度短语（claude -p）的环境：先过订阅出口检查再 build_env。
+
+    返回 (env, 原因)；不能发（没代理、出口在不支持地区、坏号）时返回 ({}, 原因)，调用方跳过。
+    """
+    from cca.env import LaunchBlocked, build_env, check_subscription_egress  # noqa: PLC0415
+
+    try:
+        check_subscription_egress(name, action="写进度短语")
+    except LaunchBlocked as exc:
+        return {}, str(exc)
+    return build_env(name, strict=False), ""
 
 
 def claude_launch(name: str, claude_args: list) -> tuple[list, dict]:
@@ -244,6 +317,7 @@ def _windows_fields(entry: dict, windows: dict) -> bool:
 
 def _account_entry(row: dict) -> dict:
     """`cca ls` 的一行 → 给模型看的一条：只留挑号要用的字段。"""
+    from cca.account import tier  # noqa: PLC0415
     from cca.account.store import read_api_key  # noqa: PLC0415 - 只在列号时用
 
     name = row["profile"]
@@ -251,14 +325,22 @@ def _account_entry(row: dict) -> dict:
     if kind_ == "acp":
         return _acp_entry(row)
     model = str(row.get("model") or "")
-    entry = {"name": name, "kind": "api 按量" if kind_ == "api" else "claude 订阅", "family": row["family"]}
+    if kind_ == "api":
+        kind_label = "api 套餐" if tier.is_api_plan_row(row) else "api 按量"
+    else:
+        kind_label = "claude 订阅"
+    entry = {"name": name, "kind": kind_label, "family": row["family"]}
     if model:
         entry["model"] = model
     if kind_ == "api":
         entry["endpoint"] = row.get("api_label") or row.get("base_url") or ""
-        entry["usable"] = bool(read_api_key(name))
-        if not entry["usable"]:
+        windows = (row.get("usage") or {}).get("windows") or {}
+        full = _windows_fields(entry, windows)
+        entry["usable"] = bool(read_api_key(name)) and not full
+        if not read_api_key(name):
             entry["why"] = "没配 key"
+        elif full:
+            entry["why"] = "套餐额度用满，等重置"
     else:
         full = _windows_fields(entry, (row.get("usage") or {}).get("windows") or {})
         entry["usable"] = bool(row.get("logged_in")) and not full
@@ -293,12 +375,13 @@ def _mark_stopped(entry: dict) -> dict:
     return entry
 
 
-def _rows(names: list) -> list:
+def _rows(names: list, *, with_background: bool = True, cached_only: bool = False) -> list:
     from cca.report import _fetch_list_rows, _list_targets, acp_list_row  # noqa: PLC0415
 
     claude = [n for n in names if profile_kind(n) != "acp"]
-    rows = _fetch_list_rows(claude, _list_targets(claude, cached_only=False), refresh=False) if claude else []
-    return rows + [acp_list_row(n) for n in names if profile_kind(n) == "acp"]
+    rows = _fetch_list_rows(claude, _list_targets(claude, cached_only=cached_only), refresh=False,
+                            cached_only=cached_only, with_background=with_background) if claude else []
+    return rows + [acp_list_row(n, cached_only=cached_only) for n in names if profile_kind(n) == "acp"]
 
 
 def stopped_reason(name: str) -> str:
@@ -308,9 +391,19 @@ def stopped_reason(name: str) -> str:
     return off.why(name)
 
 
+def note_banned(name: str, text: str) -> str:
+    """派活的回复 / 报错说这个号被服务商停用了：自动 `cca set off`（写明原因），返回原因；不是返回空串。"""
+    from cca.account import off  # noqa: PLC0415
+
+    reason = off.banned_reason(text)
+    if reason and not off.why(name):
+        off.turn_off(name, reason)
+    return reason
+
+
 def unusable_reason(name: str) -> str:
     """这个号现在能不能起会话：能用返回空串，不能用返回原因（额度用满、没登录、没配 key）。"""
-    rows = _rows([name])
+    rows = _rows([name], with_background=False, cached_only=True)
     if not rows:
         return "读不到这个号"
     entry = _account_entry(rows[0])
@@ -324,24 +417,32 @@ def accounts() -> list:
 
 
 def _by_priority(pairs: list) -> list:
-    """能用的订阅号排最前，按 use_first_key（有重置卡的先用，再按周额度早重置）标 priority（1 最先用）；
-    再是 ACP 号、api 号；用不了的最后。和换号挑目标号是同一个先后。
+    """能用的套餐号（Claude 订阅 + api 套餐）排最前，按 use_first_key（有重置卡的先用，再按
+    周额度早重置）标 priority（1 最先用）；再是 ACP 号；按量 key 号最后；用不了的最后。
+    和换号挑目标号是同一个先后。分类看行的 kind / 套餐端点（`account.tier`），不看显示标签。
     """
+    from cca.account import tier  # noqa: PLC0415
     from cca.api.usage import use_first_key  # noqa: PLC0415
+
+    def group(row: dict) -> int:
+        kind = row.get("kind")
+        if kind == "acp":
+            return 1
+        return 0 if kind == "oauth" or tier.is_api_plan_row(row) else 2
 
     def key(pair: tuple) -> tuple:
         entry, row = pair
-        sub = entry["kind"] == "claude 订阅"
-        return (not entry.get("usable"), not sub, not entry["kind"].startswith("acp"),
-                use_first_key(row) if sub else (float("inf"), float("inf")))
+        bucket = group(row)
+        return (not entry.get("usable"), bucket,
+                use_first_key(row) if bucket == 0 else (float("inf"), float("inf")))
 
-    ranked = [entry for entry, _ in sorted(pairs, key=key)]
+    ordered = sorted(pairs, key=key)
     rank = 0
-    for entry in ranked:
-        if entry.get("usable") and entry["kind"] == "claude 订阅":
+    for entry, row in ordered:
+        if entry.get("usable") and group(row) == 0:
             rank += 1
             entry["priority"] = rank
-    return ranked
+    return [entry for entry, _ in ordered]
 
 
 # ---------------------------------------------------------------- 命令行

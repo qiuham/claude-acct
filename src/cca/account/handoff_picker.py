@@ -141,8 +141,13 @@ def _age(row: dict) -> str:
 
 
 def _account_line(row: dict, note: str) -> str:
-    if row.get("kind") == "api":
-        quota = "按量号，没有额度"
+    from cca.account import tier  # noqa: PLC0415
+
+    windows = (row.get("usage") or {}).get("windows") or {}
+    if tier.is_key_row(row):
+        quota = "按量 key 号，没有额度"
+    elif row.get("kind") == "api" and not windows:
+        quota = "套餐号，额度查不到"
     else:
         quota = f"5 小时 {_percent(row, 'five_hour')}  7 天 {_percent(row, 'seven_day')}  {_age(row)}"
     return f"{clip(row['profile'], PICKER_ACCOUNT_WIDTH)}  {quota}{('  ' + note) if note else ''}"
@@ -163,7 +168,8 @@ def source_choices(rows: list, shares) -> list:
 
 
 def target_choices(rows: list, source: str, shares) -> list:
-    """目标号选项：和 watchdog 换号同一条规则（quota_hint.move_problem），换不过去的灰掉并写原因。
+    """目标号选项：和 watchdog 换号同一条规则（quota_hint.move_problem）：套餐号在前、按量 key 号最后，
+    换不过去的灰掉并写原因。
 
     能换的按 ranked_targets 的顺序排在前面（第一个就是不指定号时自动挑的那个），灰掉的跟在后面。
     """

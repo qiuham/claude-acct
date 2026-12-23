@@ -1,0 +1,202 @@
+"""全量替换 session id：改 transcript、各号状态和 cca 状态，别的会话内容不动。"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import isolate  # noqa: F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
+
+from cca.session import refresh_id
+
+OLD = "11111111-2222-4333-8444-555555555555"
+NEW = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+
+class RefreshIdTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.accounts = root / ".claude-accounts"
+        self.projects = root / ".claude" / "projects"
+        self.cca = root / ".cca"
+        for patch in (
+            mock.patch.object(refresh_id, "accounts_root", return_value=self.accounts),
+            mock.patch.object(refresh_id, "shared_pool_root", return_value=self.projects),
+            mock.patch.object(refresh_id, "state_dir", return_value=self.cca),
+            mock.patch("cca.session.transcript.session_live", return_value=False),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.project = self.projects / "-proj"
+        self.project.mkdir(parents=True)
+        self.transcript = self.project / f"{OLD}.jsonl"
+        self.transcript.write_text(
+            json.dumps({"type": "custom-title", "customTitle": "t", "sessionId": OLD}) + "\n"
+            + json.dumps({"type": "user", "sessionId": OLD,
+                          "message": {"content": f"path /tmp/x/{OLD}/scratchpad"}}) + "\n",
+            encoding="utf-8",
+        )
+        side = self.project / OLD
+        (side / "subagents").mkdir(parents=True)
+        (side / "tool-results").mkdir()
+        (side / "subagents" / "agent-a.jsonl").write_text(
+            json.dumps({"type": "assistant", "sessionId": OLD}) + "\n", encoding="utf-8")
+        (side / "tool-results" / "t.txt").write_text(f"out {OLD}\n", encoding="utf-8")
+        self.other = self.project / "other-session.jsonl"
+        self.other.write_text(json.dumps({"type": "user", "text": f"ref {OLD}"}) + "\n", encoding="utf-8")
+
+        self.profile = self.accounts / "acc"
+        for folder, content in ((self.profile / "session-env" / OLD / "starter", None),
+                                (self.profile / "file-history" / OLD / "snap", f"snap {OLD}\n"),
+                                (self.profile / "sessions" / "999.json",
+                                 json.dumps({"pid": 999999, "sessionId": OLD}))):
+            folder.parent.mkdir(parents=True, exist_ok=True)
+            folder.write_text(content or "", encoding="utf-8")
+        (self.profile / "history.jsonl").write_text(
+            json.dumps({"sessionId": OLD, "display": "hi"}) + "\n", encoding="utf-8")
+        (self.profile / ".claude.json").write_text(
+            json.dumps({"projects": {"/x": {"lastSessionId": OLD}}}, indent=2), encoding="utf-8")
+        (self.accounts / ".cache").mkdir()
+        (self.accounts / ".cache" / "transcripts.json").write_text(
+            json.dumps({str(self.transcript): {"info2": {"title": "t"}}}), encoding="utf-8")
+
+        (self.cca / "sessions").mkdir(parents=True)
+        (self.cca / "sessions" / f"{OLD}.json").write_text(
+            json.dumps({"session": OLD, "agents": {}}), encoding="utf-8")
+        (self.cca / "inbox" / OLD).mkdir(parents=True)
+        (self.cca / "inbox" / OLD / "note").write_text(f"inbox {OLD}", encoding="utf-8")
+        (self.cca / "sideagents" / "acc#123").mkdir(parents=True)
+        (self.cca / "sideagents" / f".sync-{OLD}.beat").write_text("1.0", encoding="utf-8")
+        (self.cca / "sideagents" / "acc#123" / "state.json").write_text(
+            json.dumps({"owner_session": OLD, "session_id": "other", "pid": 999999}), encoding="utf-8")
+        (self.cca / "sideagents" / "acc#123" / "events.jsonl").write_text(f"ev {OLD}\n", encoding="utf-8")
+        (self.cca / "moves.jsonl").write_text(
+            json.dumps({"session": OLD, "from": "acc", "to": "b"}) + "\n", encoding="utf-8")
+
+    def run_cmd(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = refresh_id.cmd_refresh_id(list(args))
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_full_replace(self):
+        code, out, _ = self.run_cmd(OLD, f"--to={NEW}", "--no-backup")
+        self.assertEqual(code, 0)
+        self.assertIn(NEW, out)
+        self.assertFalse(self.transcript.exists())
+        new_transcript = self.project / f"{NEW}.jsonl"
+        self.assertTrue(new_transcript.is_file())
+        text = new_transcript.read_text(encoding="utf-8")
+        rows = [json.loads(line) for line in text.splitlines()]
+        self.assertEqual(rows[0]["sessionId"], NEW)
+        self.assertEqual(rows[1]["sessionId"], NEW)
+        self.assertIn(f"/tmp/x/{OLD}/scratchpad", rows[1]["message"]["content"])   # 正文不改
+        self.assertFalse((self.project / OLD).exists())
+        side = self.project / NEW
+        self.assertTrue((side / "subagents" / "agent-a.jsonl").is_file())
+        self.assertIn(NEW, (side / "subagents" / "agent-a.jsonl").read_text(encoding="utf-8"))
+        self.assertIn(OLD, (side / "tool-results" / "t.txt").read_text(encoding="utf-8"))   # 附件内容不改
+        self.assertIn(OLD, self.other.read_text(encoding="utf-8"))   # 别的会话不动
+
+        self.assertFalse((self.profile / "session-env" / OLD).exists())
+        self.assertTrue((self.profile / "session-env" / NEW / "starter").is_file())
+        self.assertFalse((self.profile / "file-history" / OLD).exists())
+        self.assertIn(OLD, (self.profile / "file-history" / NEW / "snap").read_text(encoding="utf-8"))
+        self.assertNotIn(OLD, (self.profile / "history.jsonl").read_text(encoding="utf-8"))
+        self.assertIn(NEW, (self.profile / ".claude.json").read_text(encoding="utf-8"))
+        self.assertFalse((self.profile / "sessions" / "999.json").exists())
+        cache = json.loads((self.accounts / ".cache" / "transcripts.json").read_text(encoding="utf-8"))
+        self.assertIn(str(new_transcript), cache)
+
+        self.assertFalse((self.cca / "sessions" / f"{OLD}.json").exists())
+        self.assertIn(NEW, (self.cca / "sessions" / f"{NEW}.json").read_text(encoding="utf-8"))
+        self.assertTrue((self.cca / "inbox" / NEW / "note").is_file())
+        self.assertTrue((self.cca / "sideagents" / f".sync-{NEW}.beat").is_file())
+        self.assertIn(NEW, (self.cca / "sideagents" / "acc#123" / "state.json").read_text(encoding="utf-8"))
+        self.assertIn(NEW, (self.cca / "sideagents" / "acc#123" / "events.jsonl").read_text(encoding="utf-8"))
+        self.assertIn(NEW, (self.cca / "moves.jsonl").read_text(encoding="utf-8"))
+
+    def test_dry_run_does_nothing(self):
+        before = self.transcript.read_text(encoding="utf-8")
+        code, out, _ = self.run_cmd(OLD, f"--to={NEW}", "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("--dry-run", out)
+        self.assertTrue(self.transcript.is_file())
+        self.assertFalse((self.project / f"{NEW}.jsonl").exists())
+        self.assertEqual(self.transcript.read_text(encoding="utf-8"), before)
+
+    def test_random_id_prefix_and_backup(self):
+        code, out, _ = self.run_cmd(OLD[:8])
+        self.assertEqual(code, 0)
+        self.assertFalse(self.transcript.exists())
+        new_files = list(self.project.glob("*.jsonl"))
+        self.assertEqual(len(new_files), 2)   # target + other
+        new_id = next(p.stem for p in new_files if p.name != "other-session.jsonl")
+        self.assertNotEqual(new_id, OLD)
+        backups = list((self.accounts / "_session-backups").rglob(self.transcript.name))
+        self.assertTrue(backups)
+        self.assertIn(OLD, backups[0].read_text(encoding="utf-8"))
+
+    def test_live_session_refused(self):
+        with mock.patch("cca.session.transcript.session_live", return_value=True):
+            code, _, err = self.run_cmd(OLD, f"--to={NEW}", "--no-backup")
+        self.assertNotEqual(code, 0)
+        self.assertIn("还有活着的", err)
+        self.assertTrue(self.transcript.is_file())
+        self.assertFalse((self.project / f"{NEW}.jsonl").exists())
+
+    def test_live_sideagent_refused(self):
+        state = self.cca / "sideagents" / "acc#123" / "state.json"
+        state.write_text(json.dumps({"owner_session": OLD, "pid": os.getpid()}), encoding="utf-8")
+        code, _, err = self.run_cmd(OLD, f"--to={NEW}", "--no-backup")
+        self.assertNotEqual(code, 0)
+        self.assertIn("sideagent", err)
+        self.assertTrue(self.transcript.is_file())
+
+    def test_invalid_or_colliding_new_id_refused(self):
+        code, _, err = self.run_cmd(OLD, "--to=not-a-uuid")
+        self.assertNotEqual(code, 0)
+        self.assertIn("--to", err)
+        existing = self.project / f"{NEW}.jsonl"
+        existing.write_text("{}\n", encoding="utf-8")
+        code, _, err = self.run_cmd(OLD, f"--to={NEW}", "--no-backup")
+        self.assertNotEqual(code, 0)
+        self.assertIn("已存在", err)
+        self.assertTrue(self.transcript.is_file())
+        code, _, err = self.run_cmd(OLD, f"--to={OLD}", "--no-backup")
+        self.assertNotEqual(code, 0)
+
+    def test_session_keys_only(self):
+        before = self.transcript.read_text(encoding="utf-8")
+        count = refresh_id.replace_session_keys(self.transcript, OLD.encode(), NEW.encode(), None)
+        self.assertEqual(count, 2)   # 两行 sessionId；正文路径里的旧 id 不算
+        after = self.transcript.read_text(encoding="utf-8")
+        self.assertIn(NEW, after)
+        self.assertEqual(before.count(f"/tmp/x/{OLD}/scratchpad"), after.count(f"/tmp/x/{OLD}/scratchpad"))
+
+    def test_chunked_replace_handles_boundaries(self):
+        f = self.project / "chunk.txt"
+        f.write_bytes(b"aa" + OLD.encode() + b"bb" + OLD.encode() + b"cc")
+        with mock.patch.object(refresh_id, "CHUNK_BYTES", 7):
+            count = refresh_id.replace_file(f, OLD.encode(), NEW.encode(), None)
+        self.assertEqual(count, 2)
+        self.assertEqual(f.read_bytes(), b"aa" + NEW.encode() + b"bb" + NEW.encode() + b"cc")
+
+
+if __name__ == "__main__":
+    unittest.main()

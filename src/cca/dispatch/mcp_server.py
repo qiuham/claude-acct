@@ -34,11 +34,15 @@ import sys
 import threading
 import uuid
 from contextlib import redirect_stderr
+from typing import TYPE_CHECKING
 
 from cca import accounts_api as accounts
 from cca.dispatch import attach, backends, inbox, jobs, plugin, sideagent
 from cca.errors import die, say
 from cca.paths import mcp_stack_file
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "sideagents"
@@ -75,6 +79,10 @@ TOOLS = [
                 "model": {"type": "string",
                           "description": "可选：这个实例用哪个模型（如 sonnet、opus、haiku，按那个号的配置解析）；"
                                          "只对派新活有用，追问时沿用原来的"},
+                "readonly": {"type": "boolean",
+                             "description": ("可选：只读实例（评审、核对、调研用）。只能读文件、搜索、跑只读的 shell 命令"
+                                             "（git show/log/diff、grep、rg、ls、cat 等），写文件和其它命令一律拒绝、不会卡在等确认；"
+                                             "只对派新活有用，追问时沿用原来的")},
                 "message": {"type": "string", "description": "要它做的事"},
                 "timeout_seconds": {"type": "number", "description": "background=false 时最多等多久，默认 600 秒；后台派活不限时"},
                 "background": {"type": "boolean",
@@ -161,12 +169,13 @@ TOOLS = [
     },
     {
         "name": "sideagent_accounts",
-        "description": ("列出本机能派活的号（不起进程）：号名、类型（claude 订阅号 / api 按量号 / acp 订阅号，例如 agy）、"
-                        "模型家族（Claude、DeepSeek、GPT、Gemini 等）和模型名、订阅号和 ACP 号（agy）5 小时和 7 天已用百分比、"
-                        "额度满没满、后台在跑几个。号名因人而异，派活前用它查，别照搬例子里的名字。"
-                        "sideagent_send 的 account 就填这里的 name。"
-                        "排序即推荐顺序：能用的订阅号在前，按周额度从早到晚重置排，priority 1 最先用"
-                        "（快重置的那部分额度不用就作废）；api 号按量计费排在后面；用不了的在最后。"),
+        "description": ("列出本机能派活的号（不起进程）：号名、类型（claude 订阅号 / api 套餐 / api 按量号 / "
+                        "acp 订阅号，例如 agy）、模型家族（Claude、DeepSeek、GPT、Gemini 等）和模型名、"
+                        "套餐号 5 小时和 7 天已用百分比、额度满没满、后台在跑几个。"
+                        "号名因人而异，派活前用它查，别照搬例子里的名字。sideagent_send 的 account 就填这里的 name。"
+                        "排序即推荐顺序：能用的套餐号（claude 订阅 + api 套餐）在前，按重置卡/周额度从早到晚"
+                        "重置排，priority 1 最先用（快重置的那部分额度不用就作废）；再是 acp 订阅号（agy 只能派 sideagent）；"
+                        "api 按量号按 token 花真钱，排在最后；用不了的在最后。"),
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -268,7 +277,16 @@ def serve() -> int:
     if not _instance():
         threading.Thread(target=backends.sync_loop, args=(stop_sync, jobs.my_session),
                          daemon=True, name="sideagent-sync").start()
-    workers: list = []
+    workers: set = set()
+    workers_lock = threading.Lock()
+
+    def run_tool(req) -> None:
+        try:
+            reply(handle(req))
+        finally:
+            with workers_lock:
+                workers.discard(threading.current_thread())
+
     for line in sys.stdin:
         if not line.strip():
             continue
@@ -277,14 +295,19 @@ def serve() -> int:
         except ValueError:
             continue
         if request.get("method") == "tools/call":
-            worker = threading.Thread(target=lambda req=request: reply(handle(req)),
-                                      daemon=True)
+            worker = threading.Thread(target=run_tool, args=(request,), daemon=True)
+            with workers_lock:
+                workers.add(worker)
             worker.start()
-            workers.append(worker)
         else:
             reply(handle(request))
-    for worker in workers:
-        worker.join()
+    while True:
+        with workers_lock:
+            pending = list(workers)
+        if not pending:
+            break
+        for worker in pending:
+            worker.join()
     stop_sync.set()
     return 0
 
@@ -355,7 +378,7 @@ def _named_by_label(tool: str, arguments: dict) -> dict:
     """面板名字换成记录名：只在本会话名单里找，且只有一条对上才换；别的原样返回。"""
     key = _NAME_ARGS.get(tool)
     value = str(arguments.get(key) or "").strip() if key else ""
-    if not value or "#" in value or value in sideagent.agent_names():
+    if not value or "#" in value or sideagent.agent_exists(value):
         return arguments
     mine = jobs.my_roster()
     hits = [name for name, entry in mine.items()
@@ -376,8 +399,8 @@ def _instances(account: str) -> list:
     if "#" in account:
         return [account] if _owned(account) else []
     mine = jobs.my_roster()
-    return [name for name in sideagent.agent_names(include_finished=False)
-            if (name == account or name.startswith(account + "#")) and _owned(name, mine)]
+    return [name for name in sideagent.agent_names(include_finished=False, account=account)
+            if _owned(name, mine)]
 
 
 def _queue_note(info: dict) -> str:
@@ -421,7 +444,7 @@ def _running_instances(account: str) -> list:
 
 
 def _route(account: str, context: str = "", label: str = "", *, description: str = "",  # noqa: PLR0913
-           model: str = "", caller_agent: str = "") -> tuple:
+           model: str = "", caller_agent: str = "", readonly: bool = False) -> tuple:
     """这句话交给哪个 sideagent：返回（实例名，是不是新起的，要告诉派活人的一句说明，例如换了号）。
 
     号名（ds）= 派新活：一律新开实例，上下文从零开始（像 Agent）。
@@ -433,7 +456,7 @@ def _route(account: str, context: str = "", label: str = "", *, description: str
             message = f"{account} 已停用（{stopped}）：换一个号，sideagent_accounts 看哪些能用"
             raise sideagent.SideagentError(message)
         name, started = sideagent.prepare(account, context=context, label=label, description=description,
-                                          model=model, caller_agent=caller_agent)
+                                          model=model, caller_agent=caller_agent, readonly=readonly)
         return name, started, ""
     if not _owned(account):
         message = f"{account} 不是本会话派的，看不到也发不了"
@@ -446,10 +469,14 @@ def _route(account: str, context: str = "", label: str = "", *, description: str
 def _revive(name: str) -> tuple:
     """已经退出的实例：用它的 claude 会话记录接着开，上下文还在。返回（接着开的实例名，是不是新起的，说明）。
 
-    原号能用就在原号、用原名字；原号看着用不了就换一个同类的号（新名字），对话记录照样接上。
+    原号能用就在原号、用原名字；原号看着用不了就按通用排序换一个能用的号（套餐号优先，按量 key 号最后；
+    新名字），对话记录照样接上。跨号时原实例的模型 slug 可能在新号的端点上不存在：只保留 opus/sonnet/haiku/fable
+    这类按号配置解析的别名，其它自定义模型名丢掉，让新号用自己的默认模型。
     没有能换的号时仍在原号上试（“用不了”可能是旧额度数据，试一下起不来会照常报错），说明里写清；
     原号被 `cca set off` 停用了就不试。
     """
+    from cca.config import MODEL_ALIAS_FLAGS  # noqa: PLC0415
+
     record = _read_job_exact(name)
     session = str(record.get("session_id") or "")
     if not session:
@@ -469,16 +496,21 @@ def _revive(name: str) -> tuple:
     why = accounts.unusable_reason(account)
     spare = accounts.move_target(account) if why else ""
     target = sideagent._oneshot_name(spare) if spare else name  # noqa: SLF001
+    model = str(record.get("model") or "")
+    aliases = {flag.lstrip("-") for flag in MODEL_ALIAS_FLAGS}
+    if spare and model.lower() not in aliases:
+        model = ""
     started = sideagent.ensure(target, cwd=str(record.get("cwd") or ""), resume=session,
                                label=str(record.get("label") or ""),
                                description=str(record.get("description") or ""),
-                               model=str(record.get("model") or ""),
-                               caller_agent=str(record.get("caller_agent") or ""))
+                               model=model,
+                               caller_agent=str(record.get("caller_agent") or ""),
+                               readonly=bool(record.get("readonly")))
     if spare:
         note = (f"{account} 现在用不了（{why}），已换到 {spare} 用同一段会话记录接着开（上下文还在）；"
                 f"以后追问用新名字 {target}。")
     elif why:
-        note = f"{account} 看着用不了（{why}），也没有同一种号、同一模型家族的号可换：先在 {account} 上试。"
+        note = f"{account} 看着用不了（{why}），也没有能换的号（其它套餐号都满了/不可用）：先在 {account} 上试。"
     else:
         note = ""
     return target, started, note
@@ -511,6 +543,8 @@ def _send_job(arguments: dict) -> str:
         context = _caller_context()
         if context:
             message = f"{context}\n\n现在要做的事：{message}"
+    if arguments.get("readonly") and "#" not in account:
+        message = sideagent.READONLY_NOTE + message
     # 照 SendMessage：给实例发消息默认在它下一个工具调用结束时送到；queue 只作显式选项
     mode = str(arguments.get("mode") or "interject")
     if mode not in ("queue", "interject"):
@@ -521,7 +555,8 @@ def _send_job(arguments: dict) -> str:
                             description=str(arguments.get("description") or ""),
                             model=str(arguments.get("model") or ""),
                             # 面板插件按 tool.call 的 agentId 塞进来：派活的是哪个子代理（主对话派的没有）
-                            caller_agent=str(arguments.get("caller_agent") or ""))
+                            caller_agent=str(arguments.get("caller_agent") or ""),
+                            readonly=bool(arguments.get("readonly")))
     keep = bool(arguments.get("keep"))
     interject = mode == "interject"
     info = sideagent.status(name)
@@ -675,16 +710,37 @@ def _tool_result(arguments: dict) -> str:
     return json.dumps(backends.backend_for(account).result(account, job_id), ensure_ascii=False)
 
 
+def _tail_transcript_lines(path: Path, *, max_lines: int = 200, initial_bytes: int = 512 * 1024,
+                           cap_bytes: int = 8 * 1024 * 1024) -> list:
+    """只读对话记录尾部，返回最后 max_lines 行；大文件不整份读入内存。"""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    window = min(size, initial_bytes)
+    while True:
+        start = max(0, size - window)
+        try:
+            with path.open("rb") as handle:
+                handle.seek(start)
+                data = handle.read()
+        except OSError:
+            return []
+        lines = data.splitlines()
+        if start > 0 and lines:
+            lines = lines[1:]                     # 丢掉从半行开始的第一行
+        if len(lines) >= max_lines or start == 0 or window >= min(size, cap_bytes):
+            return [line.decode("utf-8", errors="replace") for line in lines[-max_lines:]]
+        window = min(size, window * 2)
+
+
 def _caller_context(max_chars: int = 4000) -> str:
     """主会话最近的对话摘要：给sideagent补上它看不到的背景。"""
     session_id = _my_session() or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
     path = accounts.transcript_in(session_id) if session_id else None
     if path is None:
         return ""
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()[-200:]
-    except OSError:
-        return ""
+    lines = _tail_transcript_lines(path)
     picked = []
     for raw in lines:
         try:
@@ -843,7 +899,9 @@ def _install(args: list) -> int:
         path = register(profile)
         if path is None:
             die("找不到 cca 可执行文件，没法写进 MCP 配置")
-        say(f"{profile}: 已注册 {SERVER_KEY}（{path}）—— 重启该号的会话后生效")
+        extra = accounts.apply_default_mcp(profile)
+        also = f"；按 ~/.cca/defaults/mcp.json 更新了 {', '.join(extra)}" if extra else ""
+        say(f"{profile}: 已注册 {SERVER_KEY}{also}（{path}）—— 该号新起的会话才有；已在跑的要重启（/mcp 只重连已有的服务，不读新加的）")
     return 0
 
 

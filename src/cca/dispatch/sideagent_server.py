@@ -161,7 +161,8 @@ class _SideagentServer:
 
     def _initial_state(self) -> dict:
         """起来时 state.json 里随后端不同的几项。claude 的会话编号要等 init 事件才知道。"""
-        return {"session_id": "", "model": core._model_arg(self.claude_args)}
+        return {"session_id": "", "model": core._model_arg(self.claude_args),
+                "readonly": core.is_readonly(self.claude_args)}
 
     def _start_reader(self) -> None:
         """开始读子进程的输出；另起登记表镜像、进度短语两条后台线程。"""
@@ -220,6 +221,8 @@ class _SideagentServer:
         if not self.busy:
             return "skip idle"
         account, env = self._summary_writer()
+        if not account or not env:
+            return "skip no-env"
         folder = accounts_api.config_dir(account)
         model = summary.configured_model(folder) if folder is not None else ""
         if not model:
@@ -262,7 +265,10 @@ class _SideagentServer:
 
     def _summary_writer(self) -> tuple[str, dict]:
         """谁来写进度短语：(号, 环境)。claude 后端用这个 sideagent 自己的号和它起 claude 的那套环境。"""
-        return self.account, self.child_env or dict(os.environ)
+        if self.child_env:
+            return self.account, self.child_env
+        env, _reason = accounts_api.summary_env(self.account)
+        return self.account, env
 
     def _summary_log(self, text: str) -> None:
         """每次写短语记一行（时间、结果、耗时、词元、短语），查“一小时调了几次”用。"""
@@ -674,6 +680,9 @@ class _SideagentServer:
 
     def _note_result(self, event: dict) -> str:
         text = str(event.get("result") or "")
+        if event.get("is_error") and accounts_api.note_banned(self.account, text):
+            text = (f"（{self.account} 被服务商停用：{text[:200]}。cca 已把这个号停用，不再往它派活；"
+                    f"换一个号重派。恢复用 cca set on {self.account}）")
         usage = event.get("usage") or {}
         # 结果里的 usage 是整轮累计；没有就用流里自己数的
         tokens_in = core.usage_in(usage) or self.turn_in

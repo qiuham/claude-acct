@@ -174,6 +174,30 @@ class DeadOwnerTest(unittest.TestCase):
             roster.cleanup()
         holders.assert_not_called()
 
+    def test_cleanup_marks_dead_spawned_and_removes_nostate_and_runtime_residue(self):
+        state = self.root / "ds#dead" / "state.json"
+        sideagent._write_state("ds#dead", {"kind": "spawned", "pid": 999999})  # noqa: SLF001
+        stale = time.time() - roster.DEAD_AGENT_GRACE_SECONDS - 60
+        os.utime(state, (stale, stale))
+        old = time.time() - (SIDEAGENT_KEEP_DAYS + 2) * DAY
+        orphan = self.root / "ds#nostate"
+        orphan.mkdir()
+        os.utime(orphan, (old, old))
+        stacks = self.root.parent / "mcp-stacks"
+        stacks.mkdir(exist_ok=True)
+        stack = stacks / "999998.txt"
+        stack.write_text("", encoding="utf-8")
+        os.utime(stack, (old, old))
+        beat = self.root / ".sync-old.beat"
+        beat.write_text("", encoding="utf-8")
+        os.utime(beat, (old, old))
+        with mock.patch.object(sideagent, "_pid_alive", return_value=False):
+            roster.cleanup(force=True)
+        self.assertGreater(sideagent._read_state("ds#dead")["finished_at"], 0)  # noqa: SLF001
+        self.assertFalse(orphan.exists())
+        self.assertFalse(stack.exists())
+        self.assertFalse(beat.exists())
+
 
 class ChainTest(unittest.TestCase):
     """主会话换了编号（/bg 等）：一串编号的名单合起来算；写到最新编号，旧文件并过来删掉。"""

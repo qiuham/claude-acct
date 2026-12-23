@@ -1,6 +1,6 @@
 # sideagent 排障
 
-按现象查。cca 的完整机制见 `platform/claude-acct` 仓库 README 的「sideagent」一节。
+按现象查。cca 的完整机制见 `qiuham/claude-acct` 仓库 README 的「sideagent」一节。
 
 | 现象 | 查哪里 / 怎么办 |
 | --- | --- |

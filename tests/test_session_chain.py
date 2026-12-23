@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -35,7 +36,13 @@ class SessionChainTest(unittest.TestCase):
         ]
         for patcher in self.patches:
             patcher.start()
+        self._clear_caches()
+
+    def _clear_caches(self):
         sideagent._continued_cache.clear()  # noqa: SLF001
+        sideagent._continued_table = None  # noqa: SLF001
+        sideagent._continued_table_path = None  # noqa: SLF001
+        sideagent._continued_dirty = False  # noqa: SLF001
 
     def tearDown(self):
         for patcher in self.patches:
@@ -86,6 +93,41 @@ class SessionChainTest(unittest.TestCase):
         self.assertEqual(sideagent.continued_in("a"), "b")
         with mock.patch.object(Path, "open", side_effect=AssertionError("不该重读")):
             self.assertEqual(sideagent.continued_in("a"), "b")
+
+    def test_latest_sessions_batches_transcript_lookup(self):
+        self.transcript("a", "b")
+        self.transcript("b", "c")
+        self.transcript("c")
+        self.transcript("x")
+        with mock.patch.object(sideagent.accounts_api, "transcript",
+                               side_effect=AssertionError("批量查询不该逐条 glob")):
+            got = sideagent.latest_sessions(["a", "b", "c", "x", "zzz"])
+        self.assertEqual(got, {"a": "c", "b": "c", "c": "c", "x": "x", "zzz": "zzz"})
+
+    def test_persistent_cache_skips_transcript_read_after_restart(self):
+        self.transcript("a", "b")
+        self.assertEqual(sideagent.latest_sessions(["a"]), {"a": "b"})
+        # 模拟另一个 cca 进程：清掉进程内缓存，从磁盘上的 continued-in 缓存重新加载
+        self._clear_caches()
+        original_open = Path.open
+
+        def guarded_open(path, *args, **kwargs):
+            if path.parent == self.projects:
+                message = "对话记录没变，不该重读"
+                raise AssertionError(message)
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", guarded_open):
+            self.assertEqual(sideagent.latest_sessions(["a"]), {"a": "b"})
+
+    def test_same_size_mtime_change_invalidates_cache(self):
+        path = self.projects / "a.jsonl"
+        self.transcript("a", "b")
+        self.assertEqual(sideagent.continued_in("a"), "b")
+        self.transcript("a", "d")                 # 同样字节数，只有 mtime 变
+        st = path.stat()
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        self.assertEqual(sideagent.continued_in("a"), "d")
 
 
 if __name__ == "__main__":

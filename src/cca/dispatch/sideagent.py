@@ -21,6 +21,8 @@ sideagent 一个一个文件夹：`~/.cca/sideagents/<名字>/`（state.json 等
 
 from __future__ import annotations
 
+import atexit
+import glob
 import hashlib
 import json
 import os
@@ -73,6 +75,26 @@ ACTIONS = ("start", "send", "stop", "ls", "status")
 # sideagent固定要传的 claude 参数。
 STREAM_ARGS = ("-p", "--input-format", "stream-json", "--output-format", "stream-json",
                "--verbose", "--include-partial-messages")
+# 只读实例（sideagent_send readonly）：dontAsk = 没在允许清单里的工具一律拒绝，不会卡在等确认；
+# 允许清单只有读文件、搜索和只读的 shell 命令，写文件的工具再显式拒绝一遍（号的 settings 里就算放行了也不行）。
+# ACP 号（agy）看同一个 --permission-mode：不带 bypass 参数起，权限请求只放行读类（见 acp_server）。
+READONLY_MODE = "dontAsk"
+# 只读的 shell 命令（按开头匹配）。不放会写文件的：find（-delete、-exec）、sort -o、uniq 出文件、tree -o、
+# git branch（建删分支）；能写文件或跑别的程序的参数另在 READONLY_DENIED 里拦。
+READONLY_COMMANDS = ("git show", "git log", "git diff", "git status", "git blame", "git grep", "git ls-files",
+                     "git rev-parse", "grep", "rg", "ls", "cat", "head", "tail", "wc", "stat", "file", "diff",
+                     "jq", "pwd", "which")
+# 放行的命令里仍会写文件、跑别的程序的参数（Claude Code 的拒绝规则，* 可以出现在任何位置）
+READONLY_DENIED = ("git * --output*", "rg *--pre*", "git grep *-O*", "git grep *--open-files-in-pager*")
+READONLY_ALLOW = ("Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "TodoWrite",
+                  *(f"Bash({cmd}:*)" for cmd in READONLY_COMMANDS))
+READONLY_DENY = ("Edit", "MultiEdit", "Write", "NotebookEdit", *(f"Bash({rule})" for rule in READONLY_DENIED))
+# 只读实例的交办前面加这一句：它不知道哪些命令放行，按前缀匹配（`git -C 目录 log` 不算 `git log`）
+READONLY_NOTE = ("（只读实例：能用 Read、Grep、Glob、WebFetch，和只读的 shell 命令（git show/log/diff/status/blame/grep、"
+                 "grep、rg、ls、cat、head、tail、wc 等，单条命令，不要管道、分号、重定向）；"
+                 "写文件和别的命令会被拒绝，被拒绝就在回报里说明，不要绕。"
+                 "命令按开头匹配：git 只能在当前工作目录里直接跑（`git log …`，不要 `cd 别处 &&`、不要 `git -C`）；"
+                 "别的目录的文件用 Read / Grep / Glob 看。）\n\n")
 # 代码版本：这份文件内容的哈希。serve 起来时写进状态，查状态时比对，
 # 对不上就说明是改代码前起的老进程，要重启才用上新功能。
 # 代码版本：常驻进程拆成了几个文件（sideagent_*.py），哪个改了都算新版本
@@ -372,20 +394,65 @@ def _lock_path(name: str) -> Path:
     return agent_dir(name) / "lock"
 
 
-def agent_names(*, include_finished: bool = True) -> list:
+_FINISHED_RE = re.compile(rb'"finished_at"\s*:\s*([^,}\s]+)')
+
+
+def _state_is_finished(raw: bytes) -> bool:
+    """不解析整份 JSON，只判断 state.json 里的 finished_at 是不是非零值（列表/统计用）。"""
+    match = _FINISHED_RE.search(raw)
+    return bool(match and match.group(1) not in (b"null", b"false", b"0", b"0.0"))
+
+
+def agent_exists(name: str) -> bool:
+    """名字是不是已知的 sideagent（有 state.json）；只做一次路径检查，不扫描整个目录。"""
+    return bool(name) and "/" not in name and "\\" not in name and _state_path(name).is_file()
+
+
+AGENT_NAMES_CACHE_SECONDS = 1.0
+_agent_names_cache: dict = {}
+
+
+def _clear_agent_names_cache() -> None:
+    _agent_names_cache.clear()
+
+
+def agent_names(*, include_finished: bool = True, account: str = "") -> list:
     """有 state.json 的 sideagent 名字（perm/ 这类不是 sideagent 的文件夹没有它）。
 
-    include_finished 为假时只要还没停的（state.json 里没写 finished_at）。
+    include_finished 为 False 时只要还没停的（state.json 里没写 finished_at）。
+    给了 account 时只查这个号的 `<号>` 和 `<号>#…` 目录：状态面板、运行数这类按号查询不必扫全部历史。
+    判断是否结束只看字节里的 finished_at，不建完整 dict（历史目录有几百个，全量解析是白开销）。
+    结果在进程内缓存 1 秒；本进程写状态/起进程会立刻清缓存，跨进程变化最多晚 1 秒看到。
     """
+    key = (str(SIDEAGENT_DIR), include_finished, account)
+    now = time.monotonic()
+    cached = _agent_names_cache.get(key)
+    if cached and now - cached[0] < AGENT_NAMES_CACHE_SECONDS:
+        return list(cached[1])
     if not SIDEAGENT_DIR.is_dir():
-        return []
-    names = []
-    for path in sorted(SIDEAGENT_DIR.glob("*/state.json")):
-        name = path.parent.name
-        if not include_finished and _read_state(name).get("finished_at"):
-            continue
-        names.append(name)
-    return names
+        names: list = []
+    else:
+        if account:
+            prefix = glob.escape(account)
+            exact = SIDEAGENT_DIR / account / "state.json"
+            paths = [exact] if exact.is_file() else []
+            paths += sorted(SIDEAGENT_DIR.glob(f"{prefix}#*/state.json"))
+        else:
+            paths = sorted(SIDEAGENT_DIR.glob("*/state.json"))
+        if include_finished:
+            names = [path.parent.name for path in paths]
+        else:
+            names = []
+            for path in paths:
+                try:
+                    raw = path.open("rb").read()
+                except OSError:
+                    continue
+                if not _state_is_finished(raw):
+                    names.append(path.parent.name)
+            names.sort()
+    _agent_names_cache[key] = (now, list(names))
+    return list(names)
 
 
 def mark_finished(name: str, at: float = 0.0) -> None:
@@ -396,6 +463,7 @@ def mark_finished(name: str, at: float = 0.0) -> None:
         shutil.rmtree(_run_dir(name))
     state = _read_state(name)
     if not state:
+        _clear_agent_names_cache()
         return
     if not state.get("finished_at"):
         state["finished_at"] = at or time.time()
@@ -481,32 +549,71 @@ def _session_dirs(first: Path) -> list:
 
 CONTINUED_TAIL_BYTES = 65536
 CHAIN_LIMIT = 20
-_continued_cache: dict = {}   # 会话编号 → (对话记录大小, 接着在哪个会话里跑)
+_continued_cache: dict = {}   # 对话记录路径 → ((大小, mtime_ns), 接着在哪个会话里跑)
+_continued_table: dict | None = None
+_continued_table_path: Path | None = None
+_continued_dirty = False
 
 
-def continued_in(session: str) -> str:
-    """这段对话被 Claude Code 挪到了哪个新会话（/bg、← 挪后台都会复制成新编号接着跑）。
+def _persistent_cache_file() -> Path:
+    return accounts_api.continued_cache_file()
 
-    依据：原来那份对话记录的最后会写一行 {"type":"continued-in","continuedInSessionId":...}。
-    这是 Claude Code 内部格式（2.1.278 前后才有），只当线索；找不到就是空串。按文件大小缓存，
-    文件没变就不重读；只读末尾一段。
-    """
-    if not session:
-        return ""
-    path = accounts_api.transcript(session)
-    if path is None:
-        return ""
+
+def _continued_store() -> dict:
+    """跨进程的 continued-in 缓存：按 (路径, 大小, mtime_ns) 失效，文件没变就不读 64KiB 尾巴。"""
+    global _continued_table, _continued_table_path, _continued_dirty  # noqa: PLW0603
+    path = _persistent_cache_file()
+    if _continued_table is not None and _continued_table_path == path:
+        return _continued_table
     try:
-        size = path.stat().st_size
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    _continued_table = data if isinstance(data, dict) else {}
+    _continued_table_path = path
+    _continued_dirty = False
+    atexit.register(_save_continued_store)
+    return _continued_table
+
+
+def _save_continued_store() -> None:
+    """原子写回；写不了不影响查询，下一次查询仍会按文件重新算。"""
+    global _continued_dirty  # noqa: PLW0603
+    if not _continued_dirty or _continued_table is None or _continued_table_path is None:
+        return
+    _continued_dirty = False
+    path = _continued_table_path
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        temp.write_text(json.dumps(_continued_table, ensure_ascii=False), encoding="utf-8")
+        temp.replace(path)
+    except OSError:
+        pass
+
+
+def _continued_for_path(path: Path) -> str:
+    global _continued_dirty  # noqa: PLW0603
+    try:
+        stat = path.stat()
     except OSError:
         return ""
-    cached = _continued_cache.get(session)
-    if cached and cached[0] == size:
+    stamp = (stat.st_size, stat.st_mtime_ns)
+    key = str(path)
+    cached = _continued_cache.get(key)
+    if cached and cached[0] == stamp:
         return cached[1]
+    store = _continued_store()
+    entry = store.get(key)
+    if isinstance(entry, dict) and entry.get("stamp") == [stamp[0], stamp[1]] \
+            and isinstance(entry.get("continued"), str):
+        found = entry["continued"]
+        _continued_cache[key] = (stamp, found)
+        return found
     found = ""
     try:
         with path.open("rb") as handle:
-            handle.seek(max(0, size - CONTINUED_TAIL_BYTES))
+            handle.seek(max(0, stamp[0] - CONTINUED_TAIL_BYTES))
             tail = handle.read().decode("utf-8", errors="replace").splitlines()
     except OSError:
         tail = []
@@ -518,8 +625,26 @@ def continued_in(session: str) -> str:
             if item.get("type") == "continued-in":
                 found = str(item.get("continuedInSessionId") or "")
                 break
-    _continued_cache[session] = (size, found)
+    _continued_cache[key] = (stamp, found)
+    store[key] = {"stamp": [stamp[0], stamp[1]], "continued": found}
+    _continued_dirty = True
     return found
+
+
+def continued_in(session: str, *, index: dict | None = None) -> str:
+    """这段对话被 Claude Code 挪到了哪个新会话（/bg、← 挪后台都会复制成新编号接着跑）。
+
+    依据：原来那份对话记录的最后会写一行 {"type":"continued-in","continuedInSessionId":...}。
+    这是 Claude Code 内部格式（2.1.278 前后才有），只当线索；找不到就是空串。按文件大小和
+    mtime_ns 缓存，文件没变就不重读；只读末尾一段。`index` 是批量查询时预先建好的
+    transcript_index()，不传就单条查。
+    """
+    if not session:
+        return ""
+    path = index.get(session) if index is not None else accounts_api.transcript(session)
+    if path is None:
+        return ""
+    return _continued_for_path(path)
 
 
 def _cca_lineage() -> dict:
@@ -564,6 +689,31 @@ def latest_session(session: str) -> str:
     return chain[-1] if chain else ""
 
 
+def latest_sessions(sessions: list) -> dict:
+    """批量版 latest_session：一次建 transcript 索引、一次读 lineage 和缓存，供面板一次查很多编号。"""
+    index = accounts_api.transcript_index()
+    links = _cca_lineage()
+    memo: dict = {}
+
+    def resolve(session: str) -> str:
+        if session in memo:
+            return memo[session]
+        chain = [session] if session else []
+        seen = {session}
+        while chain and len(chain) < CHAIN_LIMIT:
+            nxt = continued_in(chain[-1], index=index) or links.get(chain[-1], "")
+            if not nxt or nxt in seen:
+                break
+            chain.append(nxt)
+            seen.add(nxt)
+        memo[session] = chain[-1] if chain else ""
+        return memo[session]
+
+    result = {session: resolve(session) for session in sessions if session.strip()}
+    _save_continued_store()
+    return result
+
+
 def _alive_entries(dirs: list) -> list:
     """各号登记表里还活着的进程条目。"""
     out = []
@@ -583,7 +733,7 @@ def _alive_entries(dirs: list) -> list:
     return out
 
 
-def resolve_owner(sessions: Path, owner: dict) -> dict:
+def resolve_owner(sessions: Path, owner: dict) -> dict:  # noqa: C901, PLR0911, PLR0912
     """按归属在登记表里找主会话现在的条目（唯一的来源：<配置目录>/sessions/<进程号>.json）。
 
     1. 那个进程还活着：<进程号>.json 存在、进程启动时刻对得上（防进程号被别的程序复用），
@@ -593,12 +743,13 @@ def resolve_owner(sessions: Path, owner: dict) -> dict:
        换号重开（003 → 002）后，新进程登记在 002 下。死掉的进程的登记文件会留着，一律跳过。
     都找不到就是空字典，调用方不投递并写明原因。
     """
-    dirs = _session_dirs(sessions)
     session = str(owner.get("session") or "")
+    dirs = None
     alive = None
     # 0. 对话被挪走了（/bg 等会复制成新编号接着跑）：先找最新那一份还活着的进程，原来的进程可能还开着
     chain = session_chain(session)
     if len(chain) > 1:
+        dirs = _session_dirs(sessions)
         alive = _alive_entries(dirs)
         for sid in reversed(chain[1:]):
             for entry in alive:
@@ -607,12 +758,25 @@ def resolve_owner(sessions: Path, owner: dict) -> dict:
     pid = int(owner.get("pid") or 0)
     if pid > 0 and _pid_alive(pid):
         start = str(owner.get("proc_start") or "")
+        # 快路径：主会话就在派活那个号上且没 park 到后台 —— 只读自己号的 1 个登记文件，不枚举全部号。
+        entry = caller_entry_by_pid(sessions, pid, depth=1)
+        if entry and (not start or str(entry.get("procStart") or "") == start):
+            if not entry.get("parkedJobId"):
+                return entry
+            dirs = dirs if dirs is not None else _session_dirs(sessions)
+            return _follow_parked(entry, dirs)
+        if dirs is None:
+            dirs = _session_dirs(sessions)
         for path in dirs:
+            if path == sessions:
+                continue
             entry = caller_entry_by_pid(path, pid, depth=1)
             if entry and (not start or str(entry.get("procStart") or "") == start):
                 return _follow_parked(entry, dirs)
     if not session:
         return {}
+    if dirs is None:
+        dirs = _session_dirs(sessions)
     alive = alive if alive is not None else _alive_entries(dirs)
     for entry in alive:
         if entry.get("sessionId") == session:
@@ -744,9 +908,37 @@ def _write_state(name: str, data: dict) -> None:
     with suppress(OSError):
         temp.chmod(0o600)
     temp.replace(path)
+    _clear_agent_names_cache()
 
 
-RECORD_KEYS = ("session_id", "code_version", "cwd", "label", "description", "model", "caller_agent")
+RECORD_KEYS = ("session_id", "code_version", "cwd", "label", "description", "model", "caller_agent", "readonly")
+
+
+def readonly_args() -> list:
+    """只读实例多带的 claude 参数。"""
+    return ["--permission-mode", READONLY_MODE, "--allowedTools", ",".join(READONLY_ALLOW),
+            "--disallowedTools", ",".join(READONLY_DENY)]
+
+
+def readonly_command_ok(command: str) -> bool:
+    """ACP 号（agy）执行命令的权限请求：只读实例只放行单条只读命令（和 Claude Code 那边同一份清单）。
+
+    比 Claude Code 更保守：有管道、分号、重定向、命令替换一律不放（Claude Code 会拆开逐条判，这里不拆）。
+    """
+    import fnmatch  # noqa: PLC0415
+
+    text = " ".join(str(command or "").split())
+    if not text or any(mark in text for mark in (";", "&", "|", "`", "$(", ">", "<", "\n")):
+        return False
+    if any(fnmatch.fnmatchcase(text, rule) for rule in READONLY_DENIED):
+        return False
+    return any(text == cmd or text.startswith(cmd + " ") for cmd in READONLY_COMMANDS)
+
+
+def is_readonly(args: list) -> bool:
+    """claude 参数里是不是只读实例（追问已退出的实例时照原样接着用）。"""
+    return any(item == "--permission-mode" and index + 1 < len(args) and args[index + 1] == READONLY_MODE
+               for index, item in enumerate(args)) or f"--permission-mode={READONLY_MODE}" in args
 
 
 def _model_arg(args: list) -> str:
@@ -792,7 +984,7 @@ def running(name: str) -> bool:
 
 def _ensure_started(name: str, cwd: str, idle_seconds: int, claude_args: list,  # noqa: PLR0913, PLR0915
                     *, context: str = "", resume: str = "", label: str = "", description: str = "",
-                    model: str = "", caller_agent: str = "") -> bool:
+                    model: str = "", caller_agent: str = "", readonly: bool = False) -> bool:
     """没在跑就起一个；已经在跑就什么都不做。返回这次是不是新起的。"""
     from cca.dispatch import roster  # noqa: PLC0415 - roster 反过来要用本模块
 
@@ -834,13 +1026,15 @@ def _ensure_started(name: str, cwd: str, idle_seconds: int, claude_args: list,  
     if model:
         # 照子代理的 model 参数：这个实例用哪个模型（按它那个号的配置解析别名）
         claude_args = ["--model", model, *claude_args]
+    if readonly:
+        claude_args = [*readonly_args(), *claude_args]
     if resume:
         # 追问已经退出的实例：同一个 claude 会话接着开，上下文还在。
-        # 历史里有 Gemini 写的 tool_use.signature 时先清掉（这个号不是 Gemini 才清）；
+        # 历史里有目标号不认的字段/块（Gemini 签名、GLM 内建工具块）时先清掉；
         # 会话要是还活着就别动它的记录。
-        stripped = 0 if acp else accounts_api.clean_for_resume(account, resume)
-        if stripped:
-            say(f"{name}: 清掉了 {stripped} 处 tool_use.signature（Gemini 历史）")
+        cleaned = None if acp else accounts_api.clean_for_resume(account, resume)
+        if cleaned:
+            say(f"{name}: 清掉了 {cleaned.describe()}")
         claude_args = ["--resume", resume, *claude_args]
     elif context:
         sid = _context_session(context)
@@ -864,6 +1058,7 @@ def _ensure_started(name: str, cwd: str, idle_seconds: int, claude_args: list,  
         if process.poll() is not None:
             die(f"{name}: sideagent启动失败，看日志 {_log_path(name)}")
         if running(name):
+            _clear_agent_names_cache()
             say(f"{name}: sideagent已起（会话 {_read_state(name).get('session_id') or '启动中'}）")
             return True
         time.sleep(0.2)
@@ -1096,12 +1291,12 @@ def interrupt(name: str) -> dict:
 
 def ensure(name: str, *, cwd: str = "", idle_minutes: int = DEFAULT_IDLE_MINUTES,  # noqa: PLR0913
            context: str = "", resume: str = "", label: str = "", description: str = "",
-           model: str = "", caller_agent: str = "") -> bool:
+           model: str = "", caller_agent: str = "", readonly: bool = False) -> bool:
     """对外入口：没起就起。context 传给 `--resume --fork-session`（分叉主会话）；
-    resume 是这个实例自己的 claude 会话编号（退出后接着开）。返回是不是新起的。"""
+    resume 是这个实例自己的 claude 会话编号（退出后接着开）。readonly 见 READONLY_MODE。返回是不是新起的。"""
     return _ensure_started(name, cwd or str(Path.cwd()), idle_minutes * 60, [],
                            context=context, resume=resume, label=label, description=description,
-                           model=model, caller_agent=caller_agent)
+                           model=model, caller_agent=caller_agent, readonly=readonly)
 
 
 def stop(name: str) -> None:

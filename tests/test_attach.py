@@ -215,7 +215,9 @@ class SummaryTest(SyncTest):
             calls.append((model, env.get("CLAUDE_CONFIG_DIR")))
             return {"ok": True, "text": "Running the bash command"}
 
-        with mock.patch("cca.dispatch.attach.summary.configured_model", return_value="haiku"):
+        with mock.patch("cca.dispatch.attach.summary.configured_model", return_value="haiku"), \
+                mock.patch.object(attach.accounts, "summary_env",
+                                  return_value=({"CLAUDE_CONFIG_DIR": str(self.account_dir)}, "")):
             self.assertEqual(attach.summarize_once(self.name, runner), "ok")
         state = sideagent._read_state(self.name)  # noqa: SLF001
         self.assertEqual(state["summary"], "Running the bash command")

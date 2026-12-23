@@ -60,6 +60,29 @@ class ModelPinTest(unittest.TestCase):
         self.account("b003", "claude-fable-5-2")
         self.assertEqual(model_pin.enforce("b003"), "")
 
+    def test_autocompact_window_drift_is_restored_without_touching_effort(self):
+        self.defaults.write_text(json.dumps({
+            "model": "opus[1m]",
+            "modelSettings": {"claude-opus-5-5": {"effortLevel": "high", "autoCompactWindow": 1000000}},
+        }), encoding="utf-8")
+        folder = self.root / "b004"
+        folder.mkdir()
+        path = folder / "settings.json"
+        path.write_text(json.dumps({
+            "model": "opus[1m]",
+            "modelSettings": {
+                "claude-opus-5-5": {"effortLevel": "xhigh", "autoCompactWindow": "auto"},
+                "claude-fable-5-2": {"autoCompactWindow": "auto"},
+            },
+        }), encoding="utf-8")
+        self.assertIn("claude-opus-5-5: auto → 1000000", model_pin.enforce_compact_window("b004"))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["modelSettings"]["claude-opus-5-5"],
+                         {"effortLevel": "xhigh", "autoCompactWindow": 1000000})
+        self.assertEqual(data["modelSettings"]["claude-fable-5-2"], {"autoCompactWindow": "auto"})  # 默认没写的不动
+        self.assertEqual(model_pin.enforce_compact_window("b004"), "")           # 一致就不动
+        self.assertEqual(model_pin.enforce_compact_window("gpt"), "")            # API 号不归这里管
+
 
 if __name__ == "__main__":
     unittest.main()

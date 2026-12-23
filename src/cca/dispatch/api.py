@@ -49,7 +49,7 @@ def summary_model(folder: Path) -> str:
 
 def running_on(account: str) -> int:
     """这个号上在跑几个 sideagent。"""
-    return sum(1 for name in sideagent.agent_names(include_finished=False)
+    return sum(1 for name in sideagent.agent_names(include_finished=False, account=account)
                if sideagent.account_of(name) == account and sideagent.running(name))
 
 

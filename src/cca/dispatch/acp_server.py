@@ -49,6 +49,10 @@ CLIENT_INFO = {"name": "cca-sideagent", "version": "1"}
 METHOD_NOT_FOUND = -32601
 # 权限请求自动选哪种选项（实测 agy 只给 allow_once、reject_once 两种）
 AUTO_ALLOW_KIND = "allow_once"
+REJECT_KIND = "reject_once"
+# 只读实例（--permission-mode dontAsk，见 sideagent.READONLY_MODE）：起代理时不带 bypass 参数，
+# 权限请求只放行这几类工具（ACP 的 ToolKind），编辑、删除、移动、执行命令一律拒绝
+READONLY_KINDS = frozenset({"read", "search", "fetch", "think"})
 # 第一轮提示前面加的说明：怎么中途给主会话发消息（MCP 工具在 agy 里叫 mcp_<服务名>_<工具名>）
 MCP_SERVER_NAME = "sideagents"
 REPORT_NOTE = ("（你是主会话派出来干活的 sideagent。这一轮干完，最后的回答会自动交回主会话，不用另外发。"
@@ -219,10 +223,12 @@ class _AcpServer(_SideagentServer):
         self.prompts: list = []
         self.turn_usage: dict = {}
         self.turn_error = ""
+        self.turn_rejected: list = []   # 只读实例这一轮拒掉的工具（agy 被拒后常直接结束这一轮、什么都不说）
         self.segment = ""       # 正在说的这一段话（遇到工具调用、思考或一轮结束就收成一条“说的话”）
         self.thought = ""
         self.tools_seen: set = set()
-        self.permission_mode = "acp-auto-allow"
+        self.readonly = _flag(self.claude_args, "--permission-mode") == core.READONLY_MODE
+        self.permission_mode = "acp-readonly" if self.readonly else "acp-auto-allow"
 
     # ------------------------------------------------------------ 起进程、握手
 
@@ -233,6 +239,8 @@ class _AcpServer(_SideagentServer):
         if launch.get("error"):
             say(f"{self.name}: {launch['error']}")
             return False
+        if self.readonly:
+            launch = {**launch, "command": [part for part in launch["command"] if part != launch.get("bypass_flag")]}
         self._refresh_caller()
         try:
             self.process = subprocess.Popen(  # noqa: S603 - 命令来自号的清单
@@ -297,7 +305,7 @@ class _AcpServer(_SideagentServer):
 
     def _initial_state(self) -> dict:
         agent = self.agent_info.get("agentInfo") or {}
-        return {"session_id": self.session_id, "model": self.model, "engine": "acp",
+        return {"session_id": self.session_id, "model": self.model, "engine": "acp", "readonly": self.readonly,
                 "agent": f"{agent.get('name') or ''} {agent.get('version') or ''}".strip()}
 
     def _start_reader(self) -> None:
@@ -311,14 +319,31 @@ class _AcpServer(_SideagentServer):
 
     # ------------------------------------------------------------ 代理调过来的
 
+    @staticmethod
+    def _readonly_allows(tool: dict) -> bool:
+        """只读实例放不放行这个工具：读类放行；执行命令只放单条只读命令（agy 的 run_command 带 CommandLine）。"""
+        kind = str(tool.get("kind") or "")
+        if kind in READONLY_KINDS:
+            return True
+        raw = tool.get("rawInput") if isinstance(tool.get("rawInput"), dict) else {}
+        command = raw.get("CommandLine") or raw.get("command") or raw.get("cmd") or ""
+        return kind == "execute" and isinstance(command, str) and core.readonly_command_ok(command)
+
     def _on_agent_request(self, method: str, params: dict) -> dict:
         """代理调客户端：权限请求自动放行，别的回“不支持”。"""
         self.last_activity = self.last_output = time.time()
         if method == "session/request_permission":
             options = [one for one in params.get("options") or [] if isinstance(one, dict)]
-            chosen = next((one for one in options if one.get("kind") == AUTO_ALLOW_KIND), None)
             tool = params.get("toolCall") or {}
             what = str(tool.get("title") or tool.get("name") or "?")
+            if self.readonly and not self._readonly_allows(tool):
+                reject = next((one for one in options if one.get("kind") == REJECT_KIND), None)
+                self._note_text(f"PERMISSION 只读实例，拒绝（{tool.get('kind') or '?'}）{what}")
+                self.turn_rejected.append(f"{tool.get('kind') or '?'} {what}")
+                if reject is None:
+                    return {"result": {"outcome": {"outcome": "cancelled"}}}
+                return {"result": {"outcome": {"outcome": "selected", "optionId": reject.get("optionId")}}}
+            chosen = next((one for one in options if one.get("kind") == AUTO_ALLOW_KIND), None)
             if chosen is None:
                 self._note_event({"kind": "error", "text": f"权限请求没有 {AUTO_ALLOW_KIND} 选项，回了取消：{what}"})
                 return {"result": {"outcome": {"outcome": "cancelled"}}}
@@ -404,6 +429,7 @@ class _AcpServer(_SideagentServer):
             self.turn_usage = {}
             self.turn_error = ""
             self.tools_seen = set()
+            self.turn_rejected = []
         if self.first_prompt:
             self.first_prompt = False
             text = REPORT_NOTE + text
@@ -454,7 +480,23 @@ class _AcpServer(_SideagentServer):
                  "result": self.turn_error or ("模型拒绝回答（refusal）" if stop == "refusal" else self.last_say)}
         if not failed:
             event["result"] = self.last_say
+            if not str(self.last_say or "").strip() and self.turn_rejected:
+                event["result"] = (f"（只读实例：这一轮拒绝了 {len(self.turn_rejected)} 个写入或执行类操作"
+                                   f"（{'；'.join(self.turn_rejected[:3])}），代理随即结束了这一轮，没有给出回复。"
+                                   "要继续就追问它，交办里说明只读、不要写。）")
+        # 只认服务方直接回的话（这一轮一个词元都没花）：模型自己的回答里提到这些字样（比如评审一份条款）不算
+        banned = "" if any(usage.values()) else self._note_banned(str(event.get("result") or ""))
+        if banned:
+            event["is_error"] = True
+            event["result"] = (f"（{self.account} {banned}。cca 已把这个号停用，不再往它派活；"
+                               f"换一个号重派。是否申诉由用户决定，恢复用 cca set on {self.account}）")
         return event
+
+    def _note_banned(self, text: str) -> str:
+        """回复说这个号被服务商停用了（封号）：经 accounts_api 自动停用这个号，返回原因。"""
+        from cca import accounts_api  # noqa: PLC0415 - 只有守护进程要
+
+        return accounts_api.note_banned(self.account, text)
 
     def _inject(self, text: str, *, notify: bool, job: str, conn) -> bool:
         """插话：它忙就再发一条 session/prompt（agy 把它并进这一轮）。闲着返回 False，走普通的开一轮。"""
@@ -489,9 +531,15 @@ class _AcpServer(_SideagentServer):
         return busy
 
     def _summary_writer(self) -> tuple[str, dict]:
-        """ACP 号没有 Claude 登录，写不了：改用派活的主会话的号（本进程的环境就是主会话的），
-        和 Claude Code 给自己的子代理写进度短语一样花主会话的额度。"""
-        return self.owner_account, dict(os.environ)
+        """ACP 号没有 Claude 登录，写不了：改用派活的主会话的号，和 Claude Code 给自己的子代理
+        写进度短语一样花主会话的额度；环境走主会话号的 build_env + 出口检查，不继承父环境。"""
+        account = self.owner_account
+        if not account:
+            return "", {}
+        from cca import accounts_api  # noqa: PLC0415 - 只有写短语要
+
+        env, _reason = accounts_api.summary_env(account)
+        return account, env
 
 
 def serve() -> None:

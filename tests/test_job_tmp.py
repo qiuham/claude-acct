@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -69,13 +70,45 @@ class JobTmpTest(unittest.TestCase):
         subprocess.run(["git", "init", "-q", str(repo)], check=True)
         subprocess.run(["git", "-C", str(repo), "-c", "user.email=a@b", "-c", "user.name=a",
                         "commit", "-q", "--allow-empty", "-m", "x"], check=True)
-        tree = self.tmp("b008") / "wts" / "wt"
-        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(tree)], check=True)
+        trees = [self.tmp("b008") / "wts" / name for name in ("wt1", "wt2")]
+        for tree in trees:
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(tree)], check=True)
         job_tmp.stash("b008", FULL)
         job_tmp.restore("b007", FULL)
         listed = subprocess.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"],
                                 capture_output=True, text=True, check=True).stdout
-        self.assertIn(str(self.tmp("b007") / "wts" / "wt"), listed)   # 嵌在下一层的也修
+        for tree in trees:
+            self.assertIn(str(self.tmp("b007") / "wts" / tree.name), listed)   # 嵌套的、同仓多个都修
+
+    def test_background_repair_returns_before_git_runs(self):
+        (self.tmp("b008") / "a.txt").write_text("x", encoding="utf-8")
+        job_tmp.stash("b008", FULL)
+        with mock.patch.object(job_tmp, "_repair_worktrees_async") as async_repair, \
+                mock.patch.object(job_tmp, "_repair_worktrees") as sync_repair:
+            self.assertEqual(job_tmp.restore("b007", FULL, background_repair=True), 1)
+        sync_repair.assert_not_called()
+        self.assertEqual([p.name for p in async_repair.call_args.args[0]], ["a.txt"])
+        self.assertTrue((self.tmp("b007") / "a.txt").is_file())
+
+    def test_background_repair_worker_repairs_the_worktree(self):
+        repo = self.root / "repo"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.email=a@b", "-c", "user.name=a",
+                        "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        tree = self.tmp("b008") / "wts" / "wt"
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", str(tree)], check=True)
+        job_tmp.stash("b008", FULL)
+        job_tmp.restore("b007", FULL, background_repair=True)
+        expected = str(self.tmp("b007") / "wts" / "wt")
+        deadline = time.time() + 10
+        listed = ""
+        while time.time() < deadline:
+            listed = subprocess.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+                                    capture_output=True, text=True, check=True).stdout
+            if expected in listed:
+                break
+            time.sleep(0.1)
+        self.assertIn(expected, listed)
 
 
 if __name__ == "__main__":

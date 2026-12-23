@@ -312,14 +312,17 @@ class ResumeBackTest(NameTestCase):
 
 
 class WakeTest(NameTestCase):
-    def wake(self):
+    def wake(self, *, stdout: str = ""):
         entry = {"account": "001", "cwd": ""}
+        done = mock.Mock(returncode=0, stdout=stdout, stderr="")
         with mock.patch.object(wake.shutil, "which", return_value="/usr/bin/claude"), \
              mock.patch("cca.env.session_env", return_value={}), \
              mock.patch.object(wake, "_log_path", return_value=self.root / "wake.log"), \
-             mock.patch.object(wake.subprocess, "Popen") as popen:
+             mock.patch.object(native, "clear_stale_registrations", return_value=[]), \
+             mock.patch.object(lifecycle, "drop_stale_job", return_value=""), \
+             mock.patch.object(wake.subprocess, "run", return_value=done) as run:
             error = wake._wake(entry, SID)  # noqa: SLF001
-        return error, popen.call_args.args[0]
+        return error, run.call_args.args[0]
 
     def test_named(self):
         self.named()
@@ -340,6 +343,24 @@ class WakeTest(NameTestCase):
         self.deliver_errors = ["发不出去：x"] * 1000
         error, _cmd = self.wake()
         self.assertIn("发不出去：x", error)
+
+    def test_copy_is_reported_and_dropped(self):
+        self.named()
+        self.registry = {}
+        ran = []
+        done = mock.Mock(returncode=0, stdout="session x started a copy as d3c532fd-3c91-49b2-86a3-108cfafa6d19", stderr="")
+        entry = {"account": "001", "cwd": ""}
+        with mock.patch.object(wake.shutil, "which", return_value="/usr/bin/claude"), \
+             mock.patch("cca.env.session_env", return_value={}), \
+             mock.patch.object(wake, "_log_path", return_value=self.root / "wake.log"), \
+             mock.patch.object(native, "clear_stale_registrations", return_value=[]), \
+             mock.patch.object(lifecycle, "drop_stale_job", return_value=""), \
+             mock.patch.object(wake.subprocess, "run", return_value=done), \
+             mock.patch("cca.session.push._run_claude",
+                        side_effect=lambda argv, acct, **_k: ran.append((acct, argv)) or mock.Mock(returncode=0)):
+            error = wake._wake(entry, SID)  # noqa: SLF001
+        self.assertIn("副本 d3c532fd", error)
+        self.assertEqual(ran, [("001", ["stop", "d3c532fd"]), ("001", ["rm", "d3c532fd"])])
 
     def test_round_budget_caps_the_wait(self):
         from cca.session.native import REGISTER_WAIT  # noqa: PLC0415
@@ -436,13 +457,20 @@ class ResumeOnTargetTest(unittest.TestCase):
             jobs.mkdir(parents=True)
             if stale_job:
                 (jobs / "75842125").mkdir()
+            def fake_drop(account, job, _full, *, why):
+                calls.append(("drop", account, job))
+                folder = Path(tmp) / account / "jobs" / job
+                if folder.is_dir():
+                    folder.rmdir()
+                return "已清"
             def fake_run(args, name, **_):
                 calls.append((name, list(args)))
                 return mock.Mock(returncode=code if args[0] == "--bg" else 0, stdout=output if args[0] == "--bg" else "",
                                  stderr="")
             with mock.patch.object(lifecycle, "profile_dir", side_effect=lambda n: Path(tmp) / n), \
+                 mock.patch.object(native, "profile_dir", side_effect=lambda n: Path(tmp) / n), \
                  mock.patch.object(lifecycle, "live_session_ids", return_value=set()), \
-                 mock.patch.object(lifecycle, "drop_entry", side_effect=lambda a, j, f, why: calls.append(("drop", a, j)) or "ok"), \
+                 mock.patch.object(lifecycle, "drop_entry", side_effect=fake_drop), \
                  mock.patch.object(lifecycle, "_run_claude", side_effect=fake_run), \
                  mock.patch.object(lifecycle, "_wait_stopped", return_value=True), \
                  mock.patch.object(lifecycle, "say"):
@@ -499,6 +527,50 @@ class StaleRegistrationTest(unittest.TestCase):
             native.wake(row)
         self.assertEqual(seen, [("001", SID)])
 
+    def test_stale_job_is_cleared_before_wake(self):
+        """号上留着旧 job（带当时的选项）会让 CC 另起副本：唤醒前先清掉，再启动。"""
+        calls = []
+        row = {"session_id": SID, "kind": "background", "account": "001", "cwd": ""}
+        done = mock.Mock(returncode=0, stdout="", stderr="")
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = Path(tmp) / "001" / "jobs"
+            (jobs / SID[:8]).mkdir(parents=True)
+            def fake_drop(account, job, _full, *, why):
+                calls.append(("drop", account, job))
+                (jobs / job).rmdir()
+                return "已清"
+            with mock.patch.object(lifecycle, "profile_dir", side_effect=lambda n: Path(tmp) / n), \
+                 mock.patch.object(lifecycle, "live_session_ids", return_value=set()), \
+                 mock.patch.object(lifecycle, "drop_entry", side_effect=fake_drop), \
+                 mock.patch.object(lifecycle, "say"), \
+                 mock.patch.object(native, "clear_stale_registrations", return_value=[]), \
+                 mock.patch.object(native, "_claude", return_value="claude"), \
+                 mock.patch.object(native, "resume_launch", return_value=([], "")), \
+                 mock.patch.object(native, "registry_entry", return_value={"pid": 1}), \
+                 mock.patch("cca.env.session_env", return_value={}), \
+                 mock.patch.object(native.subprocess, "run", return_value=done) as run:
+                self.assertEqual(native.wake(row), "")
+            self.assertEqual(calls, [("drop", "001", SID[:8])])
+            run.assert_called_once()
+
+    def test_unclearable_stale_job_blocks_wake(self):
+        row = {"session_id": SID, "kind": "background", "account": "001", "cwd": ""}
+        with tempfile.TemporaryDirectory() as tmp:
+            jobs = Path(tmp) / "001" / "jobs"
+            (jobs / SID[:8]).mkdir(parents=True)
+            with mock.patch.object(lifecycle, "profile_dir", side_effect=lambda n: Path(tmp) / n), \
+                 mock.patch.object(lifecycle, "live_session_ids", return_value=set()), \
+                 mock.patch.object(lifecycle, "drop_entry", return_value="没清：有 worktree"), \
+                 mock.patch.object(lifecycle, "say"), \
+                 mock.patch.object(native, "clear_stale_registrations", return_value=[]), \
+                 mock.patch.object(native, "_claude", return_value="claude"), \
+                 mock.patch.object(native, "resume_launch", return_value=([], "")), \
+                 mock.patch("cca.env.session_env", return_value={}), \
+                 mock.patch.object(native.subprocess, "run") as run:
+                error = native.wake(row)
+            self.assertIn("旧 job 没清掉", error)
+            run.assert_not_called()
+
 
 class WakeCopyTest(unittest.TestCase):
     """续跑时被 CC 复制成副本（别处刚续上它）：副本停掉删掉；原会话在跑就算成功。"""
@@ -510,6 +582,7 @@ class WakeCopyTest(unittest.TestCase):
         with mock.patch.object(native, "_claude", return_value="claude"), \
              mock.patch.object(native, "resume_launch", return_value=([], "")), \
              mock.patch.object(native, "clear_stale_registrations", return_value=[]), \
+             mock.patch.object(lifecycle, "drop_stale_job", return_value=""), \
              mock.patch.object(native, "registry_entry", return_value={"pid": 1}), \
              mock.patch("cca.env.session_env", return_value={}), \
              mock.patch("cca.session.transcript.target_needs_strip", return_value=False), \
@@ -518,3 +591,22 @@ class WakeCopyTest(unittest.TestCase):
              mock.patch.object(native.subprocess, "run", return_value=done):
             self.assertEqual(native.wake(row), "")
         self.assertEqual(ran, [("b008", ["stop", "f18b423f"]), ("b008", ["rm", "f18b423f"])])
+
+    def test_copy_without_original_reports_copy_in_error(self):
+        row = {"session_id": SID, "kind": "background", "account": "b008", "cwd": ""}
+        done = mock.Mock(returncode=0, stdout="session x started a copy as f18b423f-5f41", stderr="")
+        ran = []
+        with mock.patch.object(native, "_claude", return_value="claude"), \
+             mock.patch.object(native, "resume_launch", return_value=([], "")), \
+             mock.patch.object(native, "clear_stale_registrations", return_value=[]), \
+             mock.patch.object(lifecycle, "drop_stale_job", return_value=""), \
+             mock.patch.object(native, "registry_entry", return_value={}), \
+             mock.patch.object(native, "WAKE_TIMEOUT", 0), \
+             mock.patch("cca.env.session_env", return_value={}), \
+             mock.patch("cca.session.transcript.target_needs_strip", return_value=False), \
+             mock.patch("cca.session.push._run_claude", side_effect=lambda argv, acct, **_k: ran.append((acct, argv)) or mock.Mock(returncode=0)), \
+             mock.patch.object(native.time, "sleep"), \
+             mock.patch.object(native.subprocess, "run", return_value=done):
+            error = native.wake(row)
+        self.assertIn("副本 f18b423f", error)
+        self.assertIn(("b008", ["stop", "f18b423f"]), ran)

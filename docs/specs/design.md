@@ -2,7 +2,7 @@
 
 相关：`api-profiles.md` —— API 号（API key + 第三方 Anthropic 兼容端点）。
 
-状态：v0.3.0 已实现（展示层改用 Rich，与 podjob / podgraph 同源）；v0.2.0 起与远端 `platform/claude-acct`（private）同步。按 podjob / podgraph 的惯例不挂 CI：`make test` / `make lint` 在本机跑。
+状态：v0.3.0 已实现（展示层改用 Rich，与 podjob / podgraph 同源）；v0.2.0 起与远端 `qiuham/claude-acct`（private）同步。按 podjob / podgraph 的惯例不挂 CI：`make test` / `make lint` 在本机跑。
 适用范围：单机 / 单个 Coder workspace 内的多 Claude Code 账号配置管理。
 
 ## 1. 目标与非目标
@@ -350,7 +350,7 @@ JSON 模式不构造 Rich Console —— 排障命令要能在没有 Rich 的环
   且混有空闲 `bg-spare`），因此它降级为回退判据。
 * 实测确认登录的自动回调地址可由 `BROWSER` 钩子取出（`redirect_uri=http://localhost:<port>/callback`），
   手动版的 `platform.claude.com` code 页只是同一流程的降级路径。
-* 远端 `platform/claude-acct` 已建立（private，id 293）；全新 clone 后重跑用例通过。
+* 远端 `qiuham/claude-acct` 已建立（private，id 293）；全新 clone 后重跑用例通过。
 * 实测确认 `CLAUDE_CONFIG_DIR=$HOME` 会使 `auth status` 报未登录 —— 驱动了 001 号的处理方式。
 * 实测确认新配置目录首次运行会自建 `.claude.json` / `.claude.json.lock` / `backups/`。
 * 实测确认 headless 登录可用：`claude auth login` 打印授权 URL（回调走 platform.claude.com

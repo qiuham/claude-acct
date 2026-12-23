@@ -65,7 +65,7 @@ from cca.config import (
     SHARED_LINKS,
     USAGE_LIVE_TTL,
 )
-from cca.env import LaunchBlocked, build_env, catalog_window_for_slug, is_openrouter, tui_mode
+from cca.env import LaunchBlocked, build_env, catalog_window_for_slug, check_subscription_egress, is_openrouter, tui_mode
 from cca.errors import die, note, say, warn
 from cca.paths import (
     accounts_root,
@@ -237,6 +237,10 @@ def cmd_login(args: list) -> int:
             f"  建一个 API 号: cca add <name> --provider deepseek --key <key>\n"
             f"  订阅号登录用: cca login {name}"
         )
+    try:
+        check_subscription_egress(name, action="登录")
+    except LaunchBlocked as exc:
+        die(str(exc))
     code = _run_claude(["auth", "login", *args[1:]], name,
                        env_extra=no_browser_env(name)).returncode
     if code == 0:
@@ -484,6 +488,10 @@ def _add_oauth(name: str, passthrough: list) -> int:
     """`cca add <号>`（没有 API 参数）：等价于 new + login。"""
     if not valid_name(name):
         die(f"非法的 profile 名: {name!r}（不得与子命令同名）")
+    try:
+        check_subscription_egress(name, action="登录")
+    except LaunchBlocked as exc:
+        die(str(exc))
     if profile_dir(name).is_dir() and profile_kind(name) == "api":
         # 别把"给已存在的 API 号加东西"误当成 OAuth 登录（会去要 key/跑 auth login）。
         _m = read_marker(name)[0] or {}
@@ -554,13 +562,15 @@ def _install_panel(name: str) -> None:
 
 
 def _install_mcp(name: str) -> None:
-    """建号后顺手注册 sideagents MCP；失败只说一声，不挡建号。"""
+    """建号后顺手注册 sideagents MCP 和本机清单里的 MCP（~/.cca/defaults/mcp.json）；失败只说一声，不挡建号。"""
     if os.environ.get("CCA_AUTO_MCP", "1") == "0":
         return
+    from cca.account import mcp_defaults  # noqa: PLC0415
     from cca.dispatch import api as dispatch  # noqa: PLC0415 - 只有建号要
 
     try:
         ok = dispatch.register_mcp(name) is not None
+        mcp_defaults.apply(name)
     except Exception:  # noqa: BLE001 - 注册失败不该让建号失败
         ok = False
     if not ok:
@@ -628,6 +638,10 @@ def cmd_logout(args: list) -> int:
         else:
             say(f"{name}: 本来就没有 API key")
         return 0
+    try:
+        check_subscription_egress(name, action="退出登录")
+    except LaunchBlocked as exc:
+        die(str(exc))
     return _run_claude(["auth", "logout", *args[1:]], name).returncode
 
 def dir_usage(path: Path) -> tuple:
@@ -662,7 +676,10 @@ def real_shared_entries(name: str) -> list:
 
     正常的号里 `projects`/`skills`/`plugins`/`CLAUDE.md` 都是指向 ~/.claude 的软链；一旦被 CLI
     换成真目录（实测发生过：软链被重写成实体目录），删号就会连共享资产一起删 —— 拒绝执行。
+    隔离号（`.cca-isolated.json`）的这几项本来就是它自己的实体目录，不是共享资产，不算。
     """
+    if (profile_dir(name) / ".cca-isolated.json").is_file():
+        return []
     bad = []
     for item in SHARED_LINKS:
         path = profile_dir(name) / item
@@ -975,6 +992,26 @@ def drop_entry(account: str, job: str, full: str, *, why: str) -> str:
     return f"已清 {account} 面板里的 {job}（{why}）"
 
 
+def drop_stale_job(account: str, full: str, *, why: str) -> str:
+    """清掉这条会话在这个号上仍留着的旧 job 条目（进程不在时）；返回错误，空串表示没有或已清。
+
+    号上留着旧 job（存着当时启动的 --model / --name 等选项）时，`claude --bg --resume` 会认为
+    选项不同，另起一份新编号的副本，而不是续原编号。只清面板条目和 jobs/<短编号>（共享对话记录
+    不动；tmp 先暂存，带 worktree 的不删）。
+    """
+    if not account:
+        return ""
+    job = full[:8]
+    folder = profile_dir(account) / "jobs" / job
+    if not folder.is_dir() or full in live_session_ids(account):
+        return ""
+    result = drop_entry(account, job, full, why=why)
+    if folder.is_dir():
+        return f"{account} 上 {job} 的旧 job 没清掉：{result}"
+    say(f"{job}: {result}")
+    return ""
+
+
 def _resume_carrying_tmp(item: dict, target: str, launch: list) -> str:
     """在目标号续上，同时把源号的 $CLAUDE_JOB_DIR/tmp 带过去的前半步：返回失败原因，成功返回空。
 
@@ -991,10 +1028,10 @@ def _resume_carrying_tmp(item: dict, target: str, launch: list) -> str:
     try:
         problem = _resume_on(item, target, launch)
     except Exception:
-        job_tmp.restore(item["profile"], full)
+        job_tmp.restore(item["profile"], full, background_repair=True)
         raise
     if problem:
-        job_tmp.restore(item["profile"], full)
+        job_tmp.restore(item["profile"], full, background_repair=True)
         return problem
     if cwd_inside:
         job_tmp.stash(item["profile"], full, primary=True)
@@ -1022,12 +1059,11 @@ def _move_one(item: dict, target: str, prompt: str = "") -> str:
                 return f"停了 {HANDOFF_STOP_WAIT_SECONDS} 秒进程还在，没有搬（搬了会复制一份）"
         if copy_trust(item["profile"], target, item["cwd"]):
             say(f"{target}: 已补目录信任 {item['cwd']}")
-        from cca.session.transcript import strip_session, target_needs_strip  # noqa: PLC0415
+        from cca.session.transcript import strip_session  # noqa: PLC0415
 
-        if target_needs_strip(target):
-            stripped = strip_session(full)
-            if stripped:
-                say(f"{item['id']}: 清掉了 {stripped} 处 tool_use.signature（Gemini 历史）")
+        cleaned = strip_session(full, account=target)
+        if cleaned:
+            say(f"{item['id']}: 清掉了 {cleaned.describe()}")
         # prompt：续上后先说的一句话（自己换号时让它接着做，不然它会停在等输入）。
         # 有原名：启动提示是 /rename <原名>（保住名字），prompt 等目标号登记好再以消息送到。
         from cca.session import job_tmp  # noqa: PLC0415
@@ -1037,7 +1073,7 @@ def _move_one(item: dict, target: str, prompt: str = "") -> str:
         problem = _resume_carrying_tmp(item, target, launch)
         if problem:
             return problem
-        carried = job_tmp.restore(target, full)    # 先放好临时文件，再让它接着做
+        carried = job_tmp.restore(target, full, background_repair=True)    # 先放好临时文件，再让它接着做
         if carried:
             say(f"{item['id']}: 把 {carried} 项临时文件（$CLAUDE_JOB_DIR/tmp）带到了 {target}")
         error = deliver_after_resume(target, full, pending)
@@ -1059,12 +1095,12 @@ def _resume_on(item: dict, target: str, launch: list) -> str:
     续之前先清掉目标号上的旧登记（只删面板条目，对话记录不动；带 worktree 的不删）；
     续完要是还复制了，把副本停掉删掉，按失败算（源号已停的由调用方回源号续上）。
     """
-    from cca.session.native import clear_stale_registrations  # noqa: PLC0415
+    from cca.session.native import prepare_resume  # noqa: PLC0415
 
     full = item["full"]
-    if (profile_dir(target) / "jobs" / item["id"]).is_dir() and full not in live_session_ids(target):
-        say(f"{item['id']}: {drop_entry(target, item['id'], full, why='目标号上的旧登记，留着续跑会另起一份副本')}")
-    clear_stale_registrations(target, full)
+    problem = prepare_resume(target, full, why="目标号上的旧登记，留着续跑会另起一份副本")
+    if problem:
+        return problem
     try:
         r = _run_claude(api_launch_args(target, ["--bg", "--resume", full, *launch]),
                         target, capture=True, cwd=item["cwd"], session=True)
@@ -1326,8 +1362,10 @@ def _pick_handoff_pair():
 
 def _refresh_usage_in_background(rows: list) -> None:
     """有号的额度快照超过 USAGE_LIVE_TTL 就起一个脱离本进程的 `cca ls --json` 去刷（它自己按缓存规则决定刷哪些）。"""
+    from cca.account import tier  # noqa: PLC0415
+
     now = time.time()
-    stale = [row for row in rows if row.get("kind") != "api"
+    stale = [row for row in rows if tier.is_plan_row(row)
              and now - float((row.get("usage") or {}).get("fetched_at") or 0) > USAGE_LIVE_TTL]
     if not stale:
         return
@@ -1350,13 +1388,13 @@ def _handoff_pair(rest: list, flags: dict) -> tuple:
     return rest[0], rest[1], None
 
 
-def _request_self_move(source: str, target: str) -> int:
+def _request_self_move(source: str, target: str, *, immediate: bool = False) -> int:
     """在要搬的会话里敲 `cca handoff <目标号> --current`：要停掉的正是自己。
 
     当场 stop 的话，这条命令会跟着会话一起被杀（实测 claude stop 杀掉会话的整棵进程树），
-    所以这里只登记意图，交给常驻的 watchdog：它在这条会话这一轮结束时停源号、在目标号续跑，
-    并让会话接着做。重复敲只是覆盖同一条登记。
-    交互会话不是后台任务，`--bg --resume` 只会复制一份，不搬。
+    所以这里只登记意图，交给常驻的 watchdog：默认在这一轮结束时停源号、在目标号续跑；
+    `/cca handoff` 传 `--now`（immediate）时 watchdog 马上搬，不等这一轮结束。
+    重复敲只是覆盖同一条登记。交互会话不是后台任务，`--bg --resume` 只会复制一份，不搬。
     """
     from cca.session import watchdog  # noqa: PLC0415
     from cca.session.native import registry_entry  # noqa: PLC0415
@@ -1369,14 +1407,21 @@ def _request_self_move(source: str, target: str) -> int:
         require_profile(target, usage=HANDOFF_USAGE)
         if not shares_sessions(target):
             die(f"{target} 是隔离号（对话目录不共用），搬不过去")
+        problem = target_problem(target)
+        if problem:
+            die(f"{target} 现在接不了会话：{problem}。换一个号；不写目标号用 `cca handoff --current`")
     entry = registry_entry(source, full)
     if not entry:
         die(f"在 {source} 的登记表里找不到这条会话（{full[:8]}）：它是不是不在 {source} 上跑？")
     if entry.get("kind") != "bg":
         where = target or "<号>（cca quota-hint 看先用哪个）"
         die(f"这是交互会话，不能自己换号。退出后用 cca {where} --resume {full} 接着聊")
-    watchdog.request_move(source, target, full)
+    watchdog.request_move(source, target, full, immediate=immediate)
     dest = target or "有余量的号（cca 按额度挑）"
+    if immediate:
+        say(f"正在把本会话从 {source} 马上换到 {dest}（同一编号、同一名字）；"
+            "还在跑的后台任务会被停掉，换过去后收到一句「接着做刚才没做完的事」。")
+        return 0
     say(f"已安排：这一轮结束后，cca 把本会话从 {source} 换到 {dest}（同一编号、同一名字），"
         "并收到一句「接着做刚才没做完的事」。还在跑的后台任务会被停掉，换过去后会收到通知，需要就重起。")
     say("现在把进度说清楚，然后结束这一轮，不要再调用工具。")
@@ -1427,6 +1472,7 @@ def move_session(source: str, target: str, full: str, *, prechecked: bool = Fals
             problem = f"在 {source} 的会话清单里找不到它"
         else:
             taken, failures = run_handoff(target, items, {1},
+                                          strip_tool_search=True,
                                           prompt=SELF_MOVE_NUDGE.format(source=source, target=target))
             if taken:
                 return _report_handoff(source, target, taken, failures)
@@ -1456,15 +1502,29 @@ def move_session(source: str, target: str, full: str, *, prechecked: bool = Fals
 
 
 def target_problem(target: str) -> str:
-    """换号前先看目标号起得起来、有没有额度；没问题返回空串。停源号之前就要知道。"""
+    """换号前先看目标号起得起来、有没有额度；没问题返回空串。停源号之前就要知道。
+
+    通用目标：订阅号和 套餐 API 号都查一次额度（现取）；按量 key 号只要配了 key 就行。
+    ACP 号不能接 Claude Code 会话；停用的号也不行。
+    """
+    from cca.account import off  # noqa: PLC0415
+    from cca.account.store import read_api_key  # noqa: PLC0415
     from cca.env import session_env  # noqa: PLC0415
     from cca.session.watchdog import fresh_room  # noqa: PLC0415
 
+    kind = profile_kind(target)
+    if kind == "acp":
+        return "ACP 号不能接 Claude Code 会话"
+    stopped = off.why(target)
+    if stopped:
+        return f"已停用：{stopped}"
     try:
         session_env(target)              # 起会话前的那道闸：地区、代理、时区
     except LaunchBlocked as exc:
         return str(exc)
-    if profile_kind(target) != "api" and not fresh_room(target):
+    if kind == "api" and not read_api_key(target):
+        return "没配 key"
+    if not fresh_room(target):
         return "目标号额度已经用满"
     return ""
 
@@ -1484,19 +1544,41 @@ def _resume_back(account: str, full: str, text: str, *, cwd: str = "") -> None:
         path = session_transcript(profile_dir(account), full[:8])
         cwd = _scan_transcript(path).get("cwd", "") if path is not None else ""
     cwd = launch_dir(cwd) if cwd else ""
-    from cca.session.native import deliver_after_resume, resume_launch  # noqa: PLC0415
+    from cca.session import job_tmp  # noqa: PLC0415
+    from cca.session.native import deliver_after_resume, prepare_resume, resume_launch  # noqa: PLC0415
+    from cca.session.transcript import clean_for_resume  # noqa: PLC0415
 
+    cleaned = clean_for_resume(account, full)
+    if cleaned:
+        say(f"{full[:8]}: 清掉了 {cleaned.describe()}")
     launch, pending = resume_launch(account, full, text)
+    problem = prepare_resume(account, full, why="回源号前清掉旧登记，留着续跑会另起一份副本")
+    if problem:
+        warn(f"{full[:8]}: 也没能在 {account} 续上：{problem}；手动：cca {account} --bg --resume {full}")
+        return
     try:
         r = _run_claude(api_launch_args(account, ["--bg", "--resume", full, *launch]), account,
                         capture=True, cwd=cwd or None, session=True)
     except LaunchBlocked as exc:
         warn(f"{full[:8]}: 也没能在 {account} 续上：{exc}；手动：cca {account} --bg --resume {full}")
         return
+    output = f"{r.stdout or ''}\n{r.stderr or ''}"
     if r.returncode != 0:
-        warn(f"{full[:8]}: 也没能在 {account} 续上：{(r.stderr or r.stdout or '').strip()[:160]}；"
+        warn(f"{full[:8]}: 也没能在 {account} 续上：{output.strip()[:160]}；"
              f"手动：cca {account} --bg --resume {full}")
         return
+    copy = COPY_RE.search(output)
+    if copy:
+        copy_id = copy.group(1)
+        short = copy_id[:8]
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            _run_claude(["stop", short], account, capture=True)
+            _wait_stopped(account, copy_id)
+            say(f"{full[:8]}: {drop_entry(account, short, copy_id, why='续跑被 CC 复制成了副本')}")
+        warn(f"{full[:8]}: 也没能在 {account} 续上：续成了副本 {short}（已停掉删掉）；"
+             f"手动：cca {account} --bg --resume {full}")
+        return
+    job_tmp.restore(account, full, background_repair=True)
     say(f"{full[:8]}: 已回到 {account} 续上")
     error = deliver_after_resume(account, full, pending)
     if error:
@@ -1517,11 +1599,13 @@ def cmd_handoff(args: list) -> int:  # noqa: C901, PLR0911, PLR0912 - 每个出�
             return 0
     rest, flags = parse_flags(
         args,
-        bool_flags=("--all", "--dry-run", "--strip-tool-search", "--attach", "--current", "--stay"),
+        bool_flags=("--all", "--dry-run", "--strip-tool-search", "--attach", "--current", "--stay", "--now"),
         value_flags=("--session",),
         multi_flags=("--only",),
         usage=HANDOFF_USAGE,
     )
+    if flags.get("--now") and not flags.get("--current"):
+        die("--now 只配合 --current 用（马上换本会话）；用法: cca handoff [<目标号>] --current --now")
     if flags.get("--session"):
         # 面板插件的 /cca handoff 从 Claude Code 里调用：会话编号显式传进来（插件的子进程不一定带这个环境变量）
         if not (flags.get("--current") or flags.get("--stay")):
@@ -1533,11 +1617,17 @@ def cmd_handoff(args: list) -> int:  # noqa: C901, PLR0911, PLR0912 - 每个出�
         return _request_stay()
     source, target, only = _handoff_pair(rest, flags)
     if flags.get("--current") and not flags.get("--dry-run"):
-        return _request_self_move(source, target)
+        return _request_self_move(source, target, immediate=bool(flags.get("--now")))
     if source == target:
         die("源号和目标号是同一个；handoff 的用途是换个号接着跑")
     require_profile(source, usage=HANDOFF_USAGE)
     require_profile(target, usage=HANDOFF_USAGE)
+    # 和 watchdog、cca fork 同一道预检：搬进一个额度用满 / 没登录 / 地区不对的号，watchdog 下一轮就会
+    # 再把它们搬走（12-16 b004 → 005 两条会话，005 周额度用满，一分钟后被搬去 b002）
+    problem = target_problem(target)
+    if problem and not flags.get("--dry-run"):
+        die(f"{target} 现在接不了会话：{problem}。换一个号；不写目标号用 "
+            "`cca handoff --current`（会话里）或 /cca handoff 的选择框，按额度自动挑")
 
     dry_run = bool(flags.get("--dry-run"))
     take_all = bool(flags.get("--all"))
@@ -2220,11 +2310,18 @@ def cmd_prompt(argv: list) -> int:
     return 0
 
 
+def _off_target(name: str, *, usage: str) -> str:
+    """停用 / 恢复的号：Claude Code 号和 ACP 号都行（ACP 号只是起不了 claude，派活照样要能停）。"""
+    from cca.account import acp  # noqa: PLC0415
+
+    return name if acp.is_acp(name) else require_profile(name, usage=usage)
+
+
 def _set_off(argv: list) -> int:
     """cca set off <号> [原因…]：暂时停用，cca 不再往这个号派活。"""
     from cca.account import off  # noqa: PLC0415
 
-    name = require_profile(argv[0] if argv else "", usage="cca set off <号> [原因]")
+    name = _off_target(argv[0] if argv else "", usage="cca set off <号> [原因]")
     reason = " ".join(argv[1:]).strip()
     off.turn_off(name, reason)
     say(f"{name} 已停用{f'（{reason}）' if reason else ''}：sideagent 不再派到它、换号和 cca fork 不选它；"
@@ -2235,7 +2332,7 @@ def _set_off(argv: list) -> int:
 def _set_on(argv: list) -> int:
     from cca.account import off  # noqa: PLC0415
 
-    name = require_profile(argv[0] if argv else "", usage="cca set on <号>")
+    name = _off_target(argv[0] if argv else "", usage="cca set on <号>")
     say(f"{name} 已恢复" if off.turn_on(name) else f"{name} 本来就没停用")
     return 0
 

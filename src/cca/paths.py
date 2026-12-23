@@ -124,6 +124,10 @@ def transcript_cache_file() -> Path:
     """会话记录扫描结果的缓存（标题、最后提问、起始目录、最后用的模型），按文件大小和修改时间失效。"""
     return accounts_root() / ".cache" / "transcripts.json"
 
+def continued_cache_file() -> Path:
+    """continued-in 接力查询的跨进程缓存：按对话记录的大小和 mtime 失效。"""
+    return state_dir() / "cache" / "continued-in.json"
+
 def catalog_cache_file() -> Path:
     return accounts_root() / ".cache" / "openrouter-models.json"
 

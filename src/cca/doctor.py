@@ -82,10 +82,14 @@ def _egress():
     curl = shutil.which("curl")
     if not curl:
         return 1, "找不到 curl"
+    env = dict(os.environ)
+    if proxy is not None:
+        for key in PROXY_KEYS:
+            env[key] = proxy
     try:
         r = subprocess.run(  # noqa: S603 - curl 来自 shutil.which("curl")，参数是固定常量
             [curl, "-sS", "-m", "10", "https://ipinfo.io/json"],
-            env=dict(os.environ),
+            env=env,
             capture_output=True,
             text=True,
             check=False,
@@ -353,7 +357,14 @@ def _print_online_section(names: list, console, report: _Report) -> None:
     """--online 的登录状态与出口检查。"""
     console.print(_plain(""))
     console.print(_plain("--online 检查:", style="bold"))
+    from cca.env import LaunchBlocked, check_subscription_egress  # noqa: PLC0415 - 避免顶层循环
     for n in names:
+        try:
+            check_subscription_egress(n, action="检查登录")
+        except LaunchBlocked as exc:
+            console.print(_plain("  ") + _plain(f"{n}: ", style="bold") + _plain(f"跳过（{exc}）"))
+            report.warns.append(f"{n}: {exc}")
+            continue
         r = _run_claude(["auth", "status", "--json"], n, capture=True)
         try:
             ok = json.loads(r.stdout).get("loggedIn")

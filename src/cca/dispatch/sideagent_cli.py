@@ -55,8 +55,7 @@ def _attach_candidates_command(args: list) -> int:
 
 def _latest_command(args: list) -> int:
     # 面板用：这些会话编号各自最新的那一份（/bg 等会把对话复制成新编号接着跑）。JSON：{编号: 最新编号}
-    print(json.dumps({session: core.latest_session(session) for session in args if session.strip()},  # noqa: T201
-                     ensure_ascii=False))
+    print(json.dumps(core.latest_sessions(args), ensure_ascii=False))  # noqa: T201
     return 0
 
 
@@ -155,12 +154,13 @@ def _run_once(name: str, text: str, timeout: float, *, keep: bool, raw: bool) ->
 
 
 def prepare(account: str, *, cwd: str = "", context: str = "", label: str = "",  # noqa: PLR0913
-            description: str = "", model: str = "", caller_agent: str = "") -> tuple[str, bool]:
+            description: str = "", model: str = "", caller_agent: str = "",
+            readonly: bool = False) -> tuple[str, bool]:
     """派新活：一律新开一个实例（<号>#哈希），上下文从零开始，像子代理。返回（名字，是不是新起的）。"""
     name = core._oneshot_name(core._account_of(account))
     started = core._ensure_started(name, cwd or str(Path.cwd()), core.DEFAULT_IDLE_MINUTES * 60, [],
                               context=context, label=label, description=description, model=model,
-                              caller_agent=caller_agent)
+                              caller_agent=caller_agent, readonly=readonly)
     return name, started
 
 

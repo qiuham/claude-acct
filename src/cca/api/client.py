@@ -152,10 +152,11 @@ def parse_catalog(payload) -> list:
         })
     return out
 
-def fetch_model_catalog(url: str) -> list:
+def fetch_model_catalog(url: str, *, proxy: str | None = None) -> list:
     """拉一次目录。网络/超时/坏 JSON 一律返回 []（由调用方决定回退）。"""
     request = urllib.request.Request(url, headers={"accept": "application/json"})  # noqa: S310 - 地址来自配置或环境
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    handlers = {} if proxy is None else {"http": proxy, "https": proxy}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(handlers))
     try:
         with opener.open(request, timeout=8) as response:
             payload = json.loads(response.read().decode("utf-8", "replace"))
@@ -189,7 +190,8 @@ def load_model_catalog(*, refresh: bool = False) -> list:
         return read_catalog_file(cache)
 
     url = os.environ.get("CCA_CATALOG_URL", "").strip() or CATALOG_URL
-    fetched = fetch_model_catalog(url)
+    proxy, _proxy_unset = proxy_settings()
+    fetched = fetch_model_catalog(url, proxy=proxy)
     if fetched:
         try:
             cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -367,8 +369,11 @@ def probe_endpoint(marker: dict, name: str = "", *, with_key: bool = False) -> t
     与 claude 实际走的路径一致。
     """
     url = marker["base_url"].rstrip("/") + "/v1/messages"
+    # `[1m]` 是 Claude Code 的写法（它发请求前去掉、改成带长上下文的头）；原样发给网关会被当成
+    # 不认识的模型：12-09 gpt 号实际能用，探活却一直报 503「Service temporarily unavailable」
+    model = str(marker.get("env", {}).get("ANTHROPIC_MODEL") or "probe").removesuffix("[1m]")
     body = json.dumps({
-        "model": str(marker.get("env", {}).get("ANTHROPIC_MODEL") or "probe"),
+        "model": model,
         "max_tokens": 1,
         "messages": [{"role": "user", "content": "."}],
     }).encode()
@@ -479,9 +484,25 @@ def runnable_hint(name: str) -> str:
         return f"{name} 还没登录，切过去也跑不了：cca login {name}"
     return ""
 
+def _resume_model_args(name: str, args: list) -> list:
+    """续会话时把会话沿用的旧模型换成目标号认的（见 account.model_fit）；显式 --model 不动。"""
+    if any(str(a) == "--model" or str(a).startswith("--model=") for a in args):
+        return args
+    if not any(str(a) in ("--resume", "-r") or str(a).startswith(("--resume=", "-r=")) for a in args):
+        return args
+    from cca.account.model_fit import resume_model_arg  # noqa: PLC0415 - 续会话才需要
+    from cca.session.transcript import resume_id  # noqa: PLC0415
+
+    session = resume_id(args)
+    if not session:
+        return args
+    model = resume_model_arg(name, session)
+    return ["--model", model, *args] if model else args
+
+
 def api_launch_args(name: str, claude_args: list) -> list:
-    """API 号启动前补的参数：把第三方端点不认的第一方工具排除掉。"""
-    args = list(claude_args)
+    """在任何号上启动 claude 前补的参数：续会话的模型兼容 + API 号排除第三方端点不认的工具。"""
+    args = _resume_model_args(name, list(claude_args))
     if profile_kind(name) != "api":
         return args
     if any(a.split("=")[0] in ("--disallowedTools", "--disallowed-tools") for a in args):

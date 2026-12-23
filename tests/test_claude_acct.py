@@ -43,6 +43,13 @@ for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_AUTH_TOKEN", "AN
             "CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET",
             "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_CHILD_NOTES_DIR", "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_EFFORT",
+            "CLAUDE_PID", "CLAUDE_JOB_DIR", "CLAUDE_CODE_ARTIFACT_TOOLSET",
+            "CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS", "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_CLIENT_ID",
+            "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_ORGANIZATION_UUID",
+            "CLAUDE_CODE_SESSION_ACCESS_TOKEN", "CLAUDE_CODE_SESSIONS_OAUTH_TOKEN",
+            "CLAUDE_CODE_SESSION_IDENTITY_TOKEN", "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
             "CLAUDE_CODE_NO_FLICKER"):
     print(f"{key} = {env.get(key)}")
 """
@@ -171,6 +178,7 @@ subprocess.run = lambda *a, **kw: types.SimpleNamespace(
     returncode=0, stdout=payload, stderr="")
 shutil.which = lambda name: "/usr/bin/true"
 session_push.profile_dir = lambda name: pathlib.Path("/tmp/fake-profile")
+session_push.daemon_running = lambda name: True
 pathlib.Path("/tmp/fake-profile/daemon").mkdir(parents=True, exist_ok=True)
 for item in _agents_sessions("ds"):
     print("id=%s job=%s state=%s name=%s" % (item["id"], item["job"], item["state"], item["name"]))
@@ -251,6 +259,9 @@ if sys.argv[1:3] == ["agents", "--json"]:
     payload = os.environ.get("FAKE_CLAUDE_AGENTS")
     if payload is not None:
         sys.stdout.write(payload)
+if sys.argv[1:3] == ["daemon", "run"]:
+    import time
+    time.sleep(600)
 if sys.argv[1:2] == ["logs"]:
     stale = set(filter(None, os.environ.get("FAKE_CLAUDE_STALE_IDS", "").split(",")))
     if sys.argv[2] in stale:
@@ -302,6 +313,13 @@ class CliTest(unittest.TestCase):
             (self.stub / alias).symlink_to(SCRIPT)
 
     def tearDown(self):
+        for proc in getattr(self, "_fake_daemons", {}).values():
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         self._tmp.cleanup()
 
     # -- helpers ---------------------------------------------------------
@@ -357,13 +375,36 @@ class CliTest(unittest.TestCase):
         return self.acct_dir(name)
 
     def seed_daemon_dir(self, name="001"):
-        """daemon 目录存在才会去问 claude agents（不给从未跑过的配置目录制造副作用）。"""
-        (self.profile_base(name) / "daemon").mkdir(parents=True, exist_ok=True)
+        """daemon 目录 + 一个活着的假 daemon 进程：有活 daemon 才去问 claude agents。"""
+        folder = self.profile_base(name) / "daemon"
+        folder.mkdir(parents=True, exist_ok=True)
+        daemons = getattr(self, "_fake_daemons", None)
+        if daemons is None:
+            daemons = self._fake_daemons = {}
+        if name not in daemons or daemons[name].poll() is not None:
+            proc = subprocess.Popen(
+                [str(self.stub / "claude"), "daemon", "run", "--json-path",
+                 str(self.profile_base(name) / "daemon.json")],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                env={**os.environ, "CLAUDE_CONFIG_DIR": str(self.profile_base(name))})
+            daemons[name] = proc
+            for _ in range(100):
+                try:
+                    if b"daemon" in Path(f"/proc/{proc.pid}/cmdline").read_bytes():
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.01)
+        roster = folder / "roster.json"
+        if not roster.exists():
+            roster.write_text(json.dumps({"supervisorPid": daemons[name].pid, "workers": {}}),
+                              encoding="utf-8")
 
     def seed_roster(self, name, pid):
         self.seed_daemon_dir(name)
         (self.profile_base(name) / "daemon" / "roster.json").write_text(
-            json.dumps({"workers": {"w1": {"pid": pid, "sessionId": "s1", "cwd": "/x"}}}),
+            json.dumps({"supervisorPid": self._fake_daemons[name].pid,
+                        "workers": {"w1": {"pid": pid, "sessionId": "s1", "cwd": "/x"}}}),
             encoding="utf-8",
         )
 
@@ -800,14 +841,21 @@ class CliTest(unittest.TestCase):
                 "CLAUDE_CODE_MESSAGING_SOCKET": "/tmp/cc-socks/s.sock",  # noqa: S108 - 只是字符串
                 "CLAUDE_CODE_MESSAGING_TOKEN": "secret",
                 "CLAUDE_CODE_ENTRYPOINT": "cli",
+                "CLAUDE_CODE_CHILD_NOTES_DIR": "/tmp/notes",
+                "CLAUDE_CODE_EFFORT_LEVEL": "xhigh",
+                "CLAUDE_JOB_DIR": "/tmp/job",
+                "CLAUDE_CODE_OAUTH_TOKEN": "oauth-secret",
             },
         )
         for key in ("CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID",
                     "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET",
-                    "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_ENTRYPOINT"):
+                    "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_ENTRYPOINT",
+                    "CLAUDE_CODE_CHILD_NOTES_DIR",
+                    "CLAUDE_JOB_DIR", "CLAUDE_CODE_OAUTH_TOKEN"):
             self.assertIsNone(env[key], f"{key} 不该传给子进程")
         # 号自己的配置照常注入，不受清理影响
         self.assertEqual(env["ANTHROPIC_MODEL"], "deepseek-flash[1m]")
+        self.assertEqual(env["CLAUDE_CODE_EFFORT_LEVEL"], "xhigh")
 
     def test_nested_session_env_kept_outside_claude(self):
         """普通终端里启动：没有 CLAUDECODE，就不去动这些变量。"""
@@ -1163,12 +1211,20 @@ class CliTest(unittest.TestCase):
         fixture = self.write_catalog_fixture()
         before = (self.acct_dir("or") / "settings.json").read_bytes()
         out = self._run_python(LAUNCH_ENV_PROBE, "or", "--model", "qwen/qwen3.8-27b:free",
-                               env_extra={"CCA_MODEL_CATALOG_FILE": str(fixture)})
+                               env_extra={"CCA_MODEL_CATALOG_FILE": str(fixture),
+                                          "_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL": "1"})
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("MODEL_FLAG = qwen/qwen3.8-27b:free", out.stdout)
         self.assertIn("CLAUDE_CODE_AUTO_COMPACT_WINDOW = 235000", out.stdout)
-        self.assertIn("_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL = 1", out.stdout)
+        # API 号不设第一方标记，继承来的也要清掉，否则 `/model` 面板会停在 Haiku
+        self.assertIn("_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL = None", out.stdout)
         self.assertEqual((self.acct_dir("or") / "settings.json").read_bytes(), before)
+
+    def test_subscription_session_keeps_first_party_flag(self):
+        out = self._run_python(LAUNCH_ENV_PROBE, "001",
+                               env_extra={"CCA_PROXY": "http://localhost:7897", "CCA_OFFLINE": "1"})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL = 1", out.stdout)
 
     @staticmethod
     def stamp(*, minutes_ago=0.0):
@@ -3205,6 +3261,15 @@ class CliTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("共享", r.stderr)
         self.assertTrue((shared / "keep.jsonl").exists())
+
+    def test_rm_deletes_isolated_profile_with_real_dirs(self):
+        """隔离号的 projects/plugins 本来就是自己的实体目录（不共享），删号不该被共享项闸门拦下。"""
+        self.run_cli("new", "002", "--isolated")
+        (self.acct_dir("002") / "projects").mkdir(exist_ok=True)
+        (self.acct_dir("002") / "projects" / "own.jsonl").write_text("{}", encoding="utf-8")
+        r = self.run_cli("rm", "002", "--yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(self.acct_dir("002").exists())
 
     def test_rm_keeps_transcripts_in_shared_pool(self):
         self.run_cli("new", "002")

@@ -113,11 +113,11 @@ ds      api:deepseek          -                -                 -        -     
 - 额度默认实时取，5 分钟缓存。cca 直接请求 Claude Code 自己 `/usage` 用的接口（一个号不到 1 秒），请求头和 UA 照本机 claude 的版本写；令牌过期的号先起一次 `claude -p /usage`，让 Claude Code 自己续上令牌（这个号慢几秒；续上的令牌能用约 8 小时，这期间又走快的那条路），再直接请求；续不上的号 1 小时内不再起。续不上、限流、网络失败或返回体读不了时，这个号这次就算没取到：表里显示 claude 自己存的本地快照（旧值照常标 `~`；没有快照显示 `-`），表尾「实时额度没取到」写明哪个号、什么原因（例如 `HTTP 429 限流`、`令牌过期`、`没有配置代理`）。**cca 从不自己刷新令牌**：刷新会换掉刷新令牌，只让 Claude Code 换，免得和这个号上正在跑的会话抢。
 - `~` = 不是刚取的值（用了缓存或 claude 的本地快照），`*` = 重置时刻已过、数字是重置前的旧值。
 - `--cached` 只看本地快照（不联网），`--refresh` 强制刷新，`--wide` 加后台会话数 / 登录 / 快照时刻 / 额外用量，`--json` 给结构化结果。
-- API 号按量计费，没有额度列；用量去供应商控制台看。
+- 套餐号（Claude 订阅 + Coding Plan / Token Plan / 内网网关 API 号，例如 glm / kimi / minimax / qwen / gpt）：有套餐用量接口的走供应商接口显示 5 小时 / 周已用和重置时刻（5 分钟缓存；qwen 和网关号没有可查的用量接口，额度列留空但仍按套餐号优先选）；按量计费（key）的 API 号（例如 ds）没有额度列，用量去供应商控制台看。
 
-**挑订阅号的默认顺序：周额度最早重置的先用。** 快重置的那个号，剩下的周额度到点就作废；晚重置的号留着，额度不会跑。
-`sideagent_accounts`（标 `priority`）、`cca handoff` 的目标号选择框、`cca quota-hint` 和 `cca watchdog` 挑目标号时，都按这个排；
-同一时刻再挑更空的，周额度已经重置过的排最后。
+**挑号的默认顺序：套餐号优先，按量 key 号最后；ACP 号（agy）只能派 sideagent，不参与换号。** 套餐号里周额度最早重置的先用（快重置的那部分额度不用就作废），有重置卡的更先；
+`sideagent_accounts`（标 `priority` 的能用的套餐号从 1 开始；`priority` 是给派活模型挑号用的先后，`api 按量` 和 `acp 订阅` 没有）、`cca handoff` 的目标号选择框 / 自动换号、`cca quota-hint`、`cca watchdog` 和 `cca fork` 不写目标号时，都按这个排；
+同一时刻再挑更空的，周额度已经重置过的排最后。按量 key 号按 token 花真钱，只在没有可用套餐号时兜底。
 
 **重置卡**（额度重置卡）能把某个额度窗口清零。`cca ls` 的「重置卡」列是这个号现在能用的卡，写法是 `张数 · 最早一张到期还剩多久`：
 
@@ -186,6 +186,7 @@ cca handoff ds 003 --only=sam --only=daily   # 非交互：按编号前缀或完
 cca handoff ds 003 --all                # 连正在跑的一起搬（会继续跑，烧 003 的额度）
 cca handoff ds 003 --dry-run            # 只看计划
 cca handoff 003 --current               # 在会话里敲：这一轮结束就把现在这一条搬到 003（交给常驻的 watchdog）
+cca handoff 003 --current --now         # 在会话里敲：马上搬，不等这一轮结束（/cca handoff 走这条）
 cca handoff --stay                      # 在会话里敲：这条会话留在本号（见下面「额度」一节）
 cca handoff                             # 不带参数：先选源号、再选目标号（目标号带额度百分比）
 ```
@@ -193,7 +194,10 @@ cca handoff                             # 不带参数：先选源号、再选�
 - 选择框按最后活动倒序，**默认一条都不勾**；第一行一键全选「等输入 / 挂起的」（`blocked`），`a` 全选或全不选；确认前还会再问一次。非 tty 必须给 `--only` 或 `--all`。
 - 正在跑的标「不动（在跑）」，交互终端正开着的标「搬不了」。`stopped` 的会话默认不列，要搬就 `--only=<编号前缀>` 点名。
 - 续上的会话保留原名：cca 用 `/rename <原名>` 当启动提示（不用 `--name`，带它续会话会分叉出新编号；不改名则 Claude Code 会按提示词自动起名覆盖原名），原来要说的那句在续上后以消息形式送到；换号、回源号续、watchdog、wake、挂上唤醒都是这样（watchdog 的搬迁直接走 handoff 的同一套）。
+- 换号续跑时自动对齐模型：会话最后用的模型目标号不认（例如 minimax 的 `MiniMax-M4` 换到 Claude 订阅号）时，cca 显式传目标号的默认模型；目标号认这个模型、或同号续跑时保持会话当前的模型选择。所有带 `--resume` 的路径（handoff、watchdog、wake、fork、sideagent 续跑）都走同一条规则。
+- 跨号续跑前先清历史里目标号不认的内容：Gemini 历史里的 `tool_use.signature`（非 Gemini 号清）、GLM 内建工具留下的 `mcp_tool_use` / `mcp_tool_result` 块（只留给 GLM/Z.ai 号；换到其它端点前删掉，整条消息只剩这些块时换成说明性 text 块）。清之前在同目录留备份，不丢原记录；会话还活着时不改写。
 - 搬成功后源号面板里的条目会被清掉（只删面板条目，对话记录不动；带 worktree 的不删），换号记在 `~/.cca/moves.jsonl`；只有旧版本或清理失败才会残留 `stopped` 的旧条目。
+- 换号时把会话的 `$CLAUDE_JOB_DIR/tmp` 一起带过去；里面挪过的 git worktree 修复（`git worktree repair`）放到独立后台进程跑，不占用 handoff、不耽误会话收到「接着跑」和换号通知。
 - 家目录里开的会话会改到 `~/llm` 里接着跑（家目录一次只能信任一个会话，后台起不来），所以会话尽量在项目目录里开。
 - 搬到 API 号前，如果 transcript 里有 tool search 记录会提醒（第三方端点会 422）：加 `--strip-tool-search` 先备份再剥掉。
 - 目标号「等输入」的登记不会让后台进程常驻：退出 claude 后登记会被收掉，对话不受影响；要它重新出现就再 `cca <号> --bg --resume <完整id>`（只登记，不跑模型）。
@@ -201,11 +205,11 @@ cca handoff                             # 不带参数：先选源号、再选�
 ### 额度：`watchdog`（常驻，自动换号 + 叫醒）、`wake`（手动排叫醒）、额度提醒
 
 后台会话撞到额度（`429` / `usage limit`）会停在半路，官方不会自动继续。cca 用**一个常驻进程**处理——`cca watchdog`，
-全机只有一个，**不用手动起**：面板插件定时调的 `cca quota-hint`、`cca <订阅号>` 启动会话、`cca wake` 排期、
-`cca handoff --current / --stay` 都会顺手把它拉起来（崩了下次调用再拉）；订阅号上没有活着的后台会话、
+全机只有一个，**不用手动起**：面板插件定时调的 `cca quota-hint`、`cca <套餐号>` 启动会话、`cca wake` 排期、
+`cca handoff --current / --stay` 都会顺手把它拉起来（崩了下次调用再拉）；套餐号上没有活着的后台会话、
 也没有待叫醒的条目时，它自己退出（连续约 5 分钟没事才退，刚起 5 分钟内不退）。
 
-**什么时候搬**（只对订阅号的**后台会话**；API 号按量计费不算；交互会话搬不了，只提醒请人处理）：
+**什么时候搬**（只对套餐号——Claude 订阅 + 套餐 API 号——的**后台会话**；按量 key 号不算；交互会话搬不了，只提醒请人处理）：
 
 | 情况 | 怎么办 |
 |---|---|
@@ -216,7 +220,7 @@ cca handoff                             # 不带参数：先选源号、再选�
 | 会话里运行了 `cca handoff --stay` | 这个号、这一段（同一个重置时刻）内不搬它；撞墙了照样搬；别的窗口后来也到了提醒点而没有对应记录的，照搬 |
 | 全都满、没有可去的号 | 撞墙的会话排进 wake（`wake.json`），等最早的重置后叫醒（只叫真是撞墙停下的） |
 
-搬去哪：订阅号里两个窗口离各自提醒点都还差 15 个点以上的优先，同档里周额度先重置的先用（周额度已经重置过的排最后）；
+搬去哪：套餐号里两个窗口离各自提醒点都还差 15 个点以上的优先，同档里周额度先重置的先用（周额度已经重置过的排最后）；按量 key 号固定排在最后兜底；
 同一个号上的一批会话按编号分散到排前面的 3 个号，免得一起挤到一个号上把它的 5 小时窗口打满。目标号搬前现查一次额度、过地区检查，
 过不了就换下一个。搬迁串行且慢（要等源号退出、等套接字登记），一轮最多搬 3 条，其余下一轮；搬失败的会话冷却 5 分钟。
 续上的会话编号、名字不变（`/rename` 保名，见上），搬成功后写日志，并在面板上弹一条通知（例如「dagset：b005 → b004」）。
@@ -228,8 +232,10 @@ cca handoff                             # 不带参数：先选源号、再选�
   （人看不到、不另起一轮）：「这一轮结束后 cca 会把会话换到 X（编号、名字不变，后台任务会停掉，续上后会收到通知）。
   如果这一轮就收尾、之后没活了，运行 `cca handoff --stay` 留在本号。」没有可换的号时只说接着做，撞墙后 cca 会在重置后叫醒。
   交互会话的提醒不变：请人退出后 `cca <目标号> --resume <编号>`。
-- `cca handoff <目标号> --current`：模型想指定目标时用——登记给常驻进程，这一轮结束就搬（仍要求源号还在提醒点上）。
-  重复敲只是覆盖同一条登记。先 `--current` 再 `--stay` 会取消搬迁，反过来则取消 stay。
+- `cca handoff <目标号> --current`：模型想指定目标时用——登记给常驻进程，默认这一轮结束就搬；加 `--now` 马上搬，
+  不等这一轮结束（面板里的 `/cca handoff [<号>]` 就是马上换）。重复敲只是覆盖同一条登记。先 `--current` 再 `--stay`
+  会取消搬迁，反过来则取消 stay。手动换号不限于套餐号：按量 key 号（如 `ds`）里的 `/cca handoff` 也会被观察到并执行
+  （只观察带意图的按量号，不会自动搬它们）。指定了目标号但该号已停用/不可用时直接报错，不会自动改去别的号。
 - `cca handoff --stay`：这一轮就收尾、之后没活了，留在本号。只免「到提醒点」的搬迁。
 
 **看它在干什么**：
@@ -374,6 +380,7 @@ cca relay --model opus          # 这次用 opus 档映射的模型
 
 - `ANTHROPIC_MODEL` 优先于 `settings.json` 的 `model` 字段，env 配好就够了。
 - 推理档 `effortLevel` 写在 `settings.json` 的 `modelSettings.<模型名>.effortLevel`；`cca model <号> --effort high` 会替你写。
+- 自动压缩窗口 `modelSettings.<模型名>.autoCompactWindow`（`1000000` = 到约 967k 才压缩；`"auto"` 是模型自适应档，约 367k 就压缩）由 cca 按 `~/.cca/defaults/settings.json` 管：会话里 `/autocompact` 改的是整个号的默认，起会话前 cca 会把默认里写过的模型对回设定值（不动各号自己的 `effortLevel`）。
 - API 号之间没有互斥：`cca ds --bg …` 和 `cca relay --bg …` 可以同时跑。
 
 ### 第三方端点排障
@@ -384,6 +391,9 @@ cca relay --model opus          # 这次用 opus 档映射的模型
 | `400` 提到 `context_management` / `Extra inputs are not permitted` | `--env CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1` |
 | `400` 提到 `thinking` / `adaptive` | `--env CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING=1` |
 | `400 … tool_use.signature` | Gemini 号跑过的历史；用 cca 续（`-r` / `handoff` / 挂上）会自动清掉 |
+| `400 messages.N.content.M.type: Input should be 'tool_use'` / `400 Invalid request Error` | 历史里有 GLM 内建工具块（`mcp_tool_use` / `mcp_tool_result`）；用 cca 续（`-r` / `handoff` / 挂上 / watchdog）搬到非 GLM 号时自动清掉 |
+| `There's an issue with the selected model (…)` | 会话沿用了旧号的模型名；用 cca 续（`-r` / `handoff` / 挂上 / watchdog）会在目标号不认时自动换成目标号默认模型 |
+| handoff 到某号后长会话立刻 compact | 这个号的 `modelSettings.*.autoCompactWindow` 被会话里的 `/autocompact` 改小了（`"auto"` 约 367k 就压缩，默认 `1000000` 约 967k）；cca 起会话前会按默认 settings 对回，已经跑着的旧会话重启或 `/autocompact 1000000` |
 | `400` 上下文 / 输出超限 | 先看模型名有没有 `[1m]`、有没有压缩点；已经超过端点上限时只能裁：`cca trim <会话> --dry-run` |
 | 老是压缩、`/context` 显示 200k | 模型名没加 `[1m]`，见上文「上下文窗口」 |
 | 日志里 `[claude-code:unrecognized_model]` | 正常：模型名不在 Claude Code 的目录里 |
@@ -425,7 +435,7 @@ sideagent_send {session: "<编号前缀|完整编号|标题>", message: "..."}
 
 不管它在哪个号、在跑还是已经 `done` / `stopped`，都能送到：cca 跨号找到这条会话现在挂的号
 （在跑的优先；否则最近一次登记的；handoff 留下的 `stopped` 旧登记排最后），没在跑就在那个号上
-`--bg --resume` 唤醒再投；那个号额度用满就换一个能用的号接着跑同一段对话。投的是原生跨会话消息，
+`--bg --resume` 唤醒再投（启动前清掉该号上这条会话的旧 job 条目，免得 Claude Code 另起副本）；那个号额度用满就换一个能用的号接着跑同一段对话。投的是原生跨会话消息，
 对方回话会回到你这里。**不挂上、不进面板**，它的进度不会灌进你的上下文。
 
 原生 `SendMessage` 只认本号正在跑的会话，发不到时（not reachable、`ListAgents` 里没有）就用这个——
@@ -444,7 +454,7 @@ TASK
 
 - 默认带上本会话到此为止的完整对话（`--resume <本会话> --fork-session`）；交办已经写全、本会话又很长时加
   `--fresh` 只带交办，省掉新号上重读整段上下文的额度。
-- 不写 `--to` 按额度挑订阅号（和自动换号同一套排序）；API 号要显式写。
+- 不写 `--to` 按自动换号同一套排序挑：套餐号优先，按量 key 号最后。
 - 主要给会话里的模型用。人在终端里用要写 `--from <会话名字或编号>`（终端里没有「当前会话」）。
 - 新会话是**正常的后台会话**：有名字、出现在 `cca agents`、额度到点由 watchdog 换号，别人用
   `sideagent_send {session: "planner-export"}` 找它。交办前自动加一段身份说明：它是谁分出来的、做完向谁回报。
@@ -497,6 +507,7 @@ cca set proxy 002                         # 看当前值
 - 传给 claude 的 `TZ` 跟出口 IP 走（探测失败用 `Asia/Singapore`）；`CCA_TZ=auto` 跟本机，`CCA_TZ=<IANA 名>` 写死。
   已有会话的时区和出口对不上时会拦住新启动，`cca doctor` 会列出这些会话并问要不要强杀。`cca ls` 等终端显示固定上海时间。
 - `LANG` 固定 `en_US`；默认关遥测和错误上报，不影响自动更新。
+- `UV_THREADPOOL_SIZE` 默认 8（镜像或 shell 已设的值不覆盖）：claude 的 Bun 运行时按 CPU 数开线程池，大规格 Workspace 上几十个会话会同时查共享 Home 上的状态文件，把 CPU 全耗在内核态。
 
 ### 抹掉系统提示里那段"两用工具要授权"：`cca prompt`
 
@@ -553,6 +564,17 @@ python3 scripts/migrate-001.py             # 先备份到 ~/.claude-accounts/_ba
 离线检查软链、登录态、后台会话（含陈旧登记）、代理、会话时区、API 号的清单 / 密钥权限 / 端点 DNS / settings 漂移；
 `--online` 加出口 IP 和端点探活，`--probe-key` 带密钥验证 key。
 
+### 清理遗留临时文件：`cca clean`
+
+各号配置根目录会留下 Claude Code 原子写中断后的 `policy-limits.json.stamp.json.tmp.*` / `.oauth_refresh.lock.owner.tmp.*`
+等临时文件，`~/.claude-accounts` 下也会留下 cca 缓存写盘的 `<cache>.json.<pid>.tmp`；文件越多，所有会话的目录扫描越慢，
+严重时会拖满 CPU。`cca clean --dry-run` 先看会清哪些，`cca clean` 清一次（每轮最多 500 个，剩下的再运行一次）。
+只清白名单内、超过年龄阈值且是普通文件的残留（各号根目录的 Claude 临时文件超过 24 小时、cca 缓存临时文件超过 1 小时）；
+锁文件、符号链接、目录、最近还在写的临时文件都不碰。
+
+只读查询（`cca agents`、`cca sessions`、`cca ls`、`cca status` 等）只在对应号的 Claude daemon **真的在运行**时才调用
+`claude agents --json`：没有活 daemon 时该命令会顺手拉起 daemon 并预热 spare worker，只为看一眼状态不该唤醒一整套后台进程。
+
 ## 合规边界（硬性）
 
 - 一个号对应一份**你本人拥有、仅你本人使用**的订阅；不得借给他人。
@@ -578,10 +600,10 @@ python3 scripts/migrate-001.py             # 先备份到 ~/.claude-accounts/_ba
 | `cca stop-bg` 报 `No job matching` | 那条是交互会话（没有 job id），cca 会跳过并说明 |
 | `doctor` 报会话「已退出但仍在后台清单里」 | `cca <号> rm <id>` 清登记（对话记录不受影响） |
 | 切号时提示其它号有挂起的后台会话 | 不用处理：`done` / `blocked` 不耗额度，只是别去回应那些 `blocked` 会话 |
-| 切号时警告其它号仍有会话在跑 | 两个订阅号同时跑会同时耗额度；看 `cca status <号>`，等它跑完或 `cca <号> stop <id>`。API 号不参与这条约定 |
+| 切号时警告其它号仍有会话在跑 | 两个订阅号同时跑会同时耗额度；看 `cca status <号>`，等它跑完或 `cca <号> stop <id>`。按量 key 号不参与这条约定 |
 | flag 拼错 | 直接报错并猜你想用哪个；未知参数和多余的位置参数都不会被静默忽略 |
 | 第三方端点 400 / 401 | 见「第三方端点排障」 |
-| sideagent 报 `卡住了：N 秒没有任何输出` | 一轮里 900 秒（`CCA_SIDEAGENT_STALL` 可改）一行输出都没有。门槛比 Claude Code 自己重试 API 的最长静默还长，它在重试时面板和 `sideagent_status` 会显示「API 没回应：504 网关超时，第 2/10 次重试」；卡住的文案会带最后一次 API 错误。内网网关号（`.example.com` 上的 gemini、gpt、cc）推理模型首字常要几分钟，cca 默认给它们 `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS=330000`（比网关 300 秒的掐断略长）；要改用 `cca add <号> --env CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS=<毫秒>` |
+| sideagent 报 `卡住了：N 秒没有任何输出` | 一轮里 900 秒（`CCA_SIDEAGENT_STALL` 可改）一行输出都没有。门槛比 Claude Code 自己重试 API 的最长静默还长，它在重试时面板和 `sideagent_status` 会显示「API 没回应：504 网关超时，第 2/10 次重试」；卡住的文案会带最后一次 API 错误。内网网关号（`.example.com`）推理模型首字常要几分钟，cca 默认给它们 `CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS=330000`（比网关 300 秒的掐断略长）；要改用 `cca add <号> --env CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS=<毫秒>` |
 
 ## 开发
 

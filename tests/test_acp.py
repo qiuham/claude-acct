@@ -117,6 +117,26 @@ class ProxyLoginTest(unittest.TestCase):
             self.assertEqual(env[key], self.PROXY)
         self.assertIn(".example.com", env["NO_PROXY"])
 
+    def test_launch_env_scrubs_inherited_claude_vars(self):
+        name = new_account()
+        dirty = {
+            "CCA_PROXY": self.PROXY,
+            "CLAUDECODE": "1",
+            "CLAUDE_CODE_SESSION_ID": "sess-123",
+            "CLAUDE_CONFIG_DIR": "/tmp/other-profile",
+            "ANTHROPIC_API_KEY": "sk-leak",
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "100000",
+            "LANG": "zh_CN.UTF-8",
+            "LANGUAGE": "zh_CN.UTF-8",
+        }
+        with mock.patch.dict(os.environ, dirty):
+            env = acp.launch(name)["env"]
+        self.assertEqual(env["HOME"], acp.read(name)["home"])
+        for key in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR",
+                    "ANTHROPIC_API_KEY", "CLAUDE_CODE_AUTO_COMPACT_WINDOW", "LANGUAGE"):
+            self.assertNotIn(key, env)
+        self.assertNotEqual(env["LANG"], "zh_CN.UTF-8")
+
     def test_proxy_none_leaves_inherited_settings(self):
         name = new_account()
         with mock.patch.dict(os.environ, {"CCA_PROXY": "none", "HTTPS_PROXY": "http://mine:1"}):
@@ -398,6 +418,10 @@ class OneTurnTest(ServerCase):
         patch = mock.patch.dict(os.environ, {"CCA_OWNER_ACCOUNT": owner, "CLAUDE_CONFIG_DIR": str(folder)})
         patch.start()
         self.addCleanup(patch.stop)
+        env_patch = mock.patch.object(accounts_api, "summary_env",
+                                      return_value=({"CLAUDE_CONFIG_DIR": str(folder)}, ""))
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         interval = mock.patch.object(sideagent, "SUMMARY_INTERVAL", 0.1)
         interval.start()
         self.addCleanup(interval.stop)
@@ -411,6 +435,54 @@ class OneTurnTest(ServerCase):
         self.assertEqual((model, env["CLAUDE_CONFIG_DIR"]), ("haiku-of-owner", str(folder)))
         self.assertIn("write_file - File a.txt", prompt)                 # 记录里用的是 ACP 的 title
         self.assertEqual(sideagent._read_state(name)["summary"], "Writing a.txt")  # noqa: SLF001
+
+    def test_readonly_instance_rejects_edits_and_starts_without_bypass(self):
+        """只读实例（sideagent_send readonly）：agy 不带 bypass 参数起，编辑类的权限请求回 reject_once。"""
+        account = new_account()
+        name = self.start(account, sideagent.readonly_args())
+        result = sideagent.ask(name, "TOOL", WAIT)
+        log = fake_log(account)
+        reply = next(entry["permission_reply"] for entry in log if "permission_reply" in entry)
+        self.assertEqual(reply["result"], {"outcome": {"outcome": "selected", "optionId": "deny"}})
+        start = next(entry for entry in log if "argv" in entry)
+        self.assertNotIn("--dangerously-skip-permissions", start["argv"])
+        self.assertTrue(sideagent._read_state(name).get("readonly"))  # noqa: SLF001
+        self.assertEqual(result["text"], "DENIED")        # 代理被拒后说了话：原样交回
+
+    def test_readonly_allows_reads_and_single_readonly_commands(self):
+        allows = acp_server._AcpServer._readonly_allows  # noqa: SLF001
+        self.assertTrue(allows({"kind": "read"}))
+        self.assertTrue(allows({"kind": "execute", "rawInput": {"CommandLine": "git log --oneline -1"}}))
+        self.assertFalse(allows({"kind": "execute", "rawInput": {"CommandLine": "touch x"}}))
+        self.assertFalse(allows({"kind": "execute", "rawInput": {"CommandLine": "git log | tee x"}}))
+        self.assertFalse(allows({"kind": "edit", "rawInput": {"Path": "a.txt"}}))
+
+    def test_service_ban_message_turns_the_account_off(self):
+        """agy 封号：服务方直接回一句 disabled（这一轮没花词元）→ 结果标错误、号自动停用；模型自己的回答提到这些字样不算。"""
+        from cca.account import off  # noqa: PLC0415
+
+        account = new_account()
+        self.addCleanup(off.turn_on, account)
+        server = acp_server._AcpServer(f"{account}#ban001", str(Path.home()), 600, [])  # noqa: SLF001
+        server.last_say = "This service has been disabled in this account for violation of Terms of Service."
+        server.turn_usage = {"inputTokens": 1200, "outputTokens": 30}
+        self.assertFalse(server._result_event("end_turn", time.time())["is_error"])  # noqa: SLF001
+        self.assertEqual(off.why(account), "")
+        server.turn_usage = {}
+        event = server._result_event("end_turn", time.time())  # noqa: SLF001
+        self.assertTrue(event["is_error"])
+        self.assertIn("已把这个号停用", event["result"])
+        self.assertIn("服务商停用", off.why(account))
+
+    def test_silent_turn_after_readonly_rejection_explains_itself(self):
+        """agy 实测：被拒后直接结束这一轮、一个字不说。结果里写明拒了什么，派活的人不会拿到空回报。"""
+        server = acp_server._AcpServer(f"{new_account()}#ro0001", str(Path.home()), 600,  # noqa: SLF001
+                                       sideagent.readonly_args())
+        server.last_say = ""
+        server.turn_rejected = ["edit File ../a.txt"]
+        event = server._result_event("end_turn", time.time())  # noqa: SLF001
+        self.assertIn("只读实例", event["result"])
+        self.assertIn("edit File ../a.txt", event["result"])
 
     def test_unknown_agent_request_gets_error_and_turn_finishes(self):
         account = new_account()
