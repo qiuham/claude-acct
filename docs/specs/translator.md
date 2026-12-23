@@ -15,7 +15,7 @@
 明确不做（第一版）：
 
 - 不翻译 thinking（不挂 `turn.step`，不碰 signed thinking）；
-- 不翻译工具调用/工具结果、`CLAUDE.md`、Skills、附件、已有会话历史；
+- 不翻译工具调用/工具结果、`CLAUDE.md`、Skills、附件；默认也不自动翻译历史/恢复的回复（`translate_history=true` 可开）；
 - 不做完整“模型上下文绝无中文”的承诺——代码注释、工具输出、文件内容仍可能含中文；
 - 不修改模型历史来塞中文译文。
 
@@ -96,14 +96,14 @@
 
 - 输入翻译失败、超时、非 2xx、非法 JSON、空译文、占位符数量不符、去掉占位符后仍有 CJK：全部 `{ drop }`，中文不提交给 Claude。
 - 只有 `composer`、`bridge`、以及以用户身份提交的插件输入会翻译；`/`、`!` 开头、slash command、`isMeta`、后台/peer/通知不翻译，避免影响 `claude -p`、sideagent、cca 探活。
-- 回复翻译只改 `ui.render` 返回的文本，不调用 `session.append`，不写 transcript；失败保留英文并提示一次。
+- 回复翻译只改 `ui.render` 返回的文本，不调用 `session.append`，不写 transcript；默认只在当前轮次（`turn.start` 到 `turn.complete` 后短暂窗口）翻译新回复，恢复历史不自动外发；失败保留英文并提示一次。
 - 代码块、行内代码、URL、路径用随机占位符保护；插件不把受保护内容发给翻译服务。
 - 翻译服务不记录正文，只记录请求行/状态；key 在服务侧。
 
 ## 已知限制
 
 - thinking 仍按原样显示，不翻译；如果以后要做，另开一个基于 `turn.step` 的独立模块，保留原始 signed block，仅实时显示翻译。
-- 用户消息行原始中文只在当前进程内存映射；重启/恢复后用户行显示英文。回复正文可以靠 `ui.render` 重新翻译显示中文。
+- 用户消息行原始中文只在当前进程内存映射；重启/恢复后用户行显示英文。历史回复默认不回译；`translate_history=true` 时会在渲染时重新请求翻译。
 - 代码块里的中文注释不会翻译，因为它属于受保护片段；这仍可能成为模型上下文中的中文来源。
 - 模型本身生成的中文、工具输出、Skills/CLAUDE.md 等不受该插件控制。
 - 需要 Claude Code 支持 Mods API（当前验证版本 `2.1.354`）；`ui.render` 组件名和 hook 细节随版本变化时需要跟着升级。

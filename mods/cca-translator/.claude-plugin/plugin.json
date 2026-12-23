@@ -47,6 +47,23 @@
       "title": "翻译超时（毫秒）",
       "description": "单次翻译请求超时，1000 到 60000 毫秒",
       "default": "20000"
+    },
+    "protected_cjk": {
+      "type": "string",
+      "title": "受保护内容里的中文处理",
+      "description": "代码块、行内代码、路径、URL 里的中文不会被翻译：warn=放行并提示一次，allow=静默放行，block=阻止发送",
+      "options": [
+        "warn",
+        "allow",
+        "block"
+      ],
+      "default": "warn"
+    },
+    "translate_history": {
+      "type": "boolean",
+      "title": "也翻译历史/恢复的回复",
+      "description": "默认 false：只翻译当前对话实时产生的回复，打开旧会话或恢复历史时不把旧回复再次发给翻译服务；设为 true 可显示旧回复中文",
+      "default": false
     }
   }
 }

@@ -124,7 +124,7 @@ test('用户消息行按英文译文映射回中文原文显示', async ($, on) 
   expect(await ui.find({ type: 'Text', text: '请检查文件' })).toBeDefined()
 })
 
-test('助手回复只改显示为中文，不写回会话历史', async ($, on) => {
+test('助手回复只改显示为中文，不写回会话历史', { options: { translate_history: true } }, async ($, on) => {
   const clock = mock.clock(on)
   const session = mock.session(on)
   const calls: Body[] = []
@@ -143,7 +143,7 @@ test('助手回复只改显示为中文，不写回会话历史', async ($, on) 
   expect(session.appended()).toEqual([])
 })
 
-test('助手回复翻译失败时保留英文原文显示', async ($, on) => {
+test('助手回复翻译失败时保留英文原文显示', { options: { translate_history: true } }, async ($, on) => {
   const clock = mock.clock(on)
   const calls: Body[] = []
   mockHttp(on, calls, () => ({ status: 500, text: '{"error":"down"}' }))
@@ -169,6 +169,79 @@ test('配置 socket_path 时请求走 Unix socket', { options: { socket_path: '/
   expect(result.text).toBe('Translated')
   expect(seen.length).toBe(1)
   expect(seen[0].init.socketPath).toBe('/tmp/cca-translator-test.sock')
+})
+
+test('受保护代码里的 $ 和 $& 不会被 replace 展开', async () => {
+  const parts = splitProtected('代码 `echo $$ $&` 结束')
+  expect(parts.map((p: any) => p.text).join('')).toBe('代码 `echo $$ $&` 结束')
+  const built = buildTemplate('看 `echo $$ $&` 中文', 'DOLLAR')
+  expect(restoreTemplate('See [[DOLLAR_0]] English', built, { requireEnglish: true })).toBe('See `echo $$ $&` English')
+})
+
+test('译文残留全角中文标点时按 CJK 拦住', async () => {
+  const built = buildTemplate('请检查', 'PUNCT')
+  expect(() => restoreTemplate('Please check，done', built, { requireEnglish: true })).toThrow(/CJK/)
+})
+
+test('受保护内容有中文时默认只提示放行，可配 block 阻止发送', async ($, on) => {
+  const calls: Body[] = []
+  const submitted: string[] = []
+  mockHttp(on, calls, () => 'Please check')
+  capturePrompt(on, submitted)
+  await $.prompt.submit({ text: 'check\n```py\n# 中文注释\nprint(1)\n```', asUser: true })
+  expect(submitted.length).toBe(1)
+  expect(calls.length).toBe(0)
+})
+
+test('protected_cjk=block 时受保护内容里有中文就阻止发送', { options: { protected_cjk: 'block' } }, async ($, on) => {
+  const calls: Body[] = []
+  const submitted: string[] = []
+  mockHttp(on, calls, () => 'x')
+  capturePrompt(on, submitted)
+  const result: any = await $.prompt.submit({ text: '看 `/tmp/中文路径`', asUser: true })
+  expect(result.drop).toBeTruthy()
+  expect(submitted.length).toBe(0)
+  expect(calls.length).toBe(0)
+})
+
+test('占位符顺序被调换时按校验失败拦住', async () => {
+  const built = buildTemplate('先 `a` 再 `b` 中文', 'ORDER')
+  expect(() => restoreTemplate('First [[ORDER_1]] then [[ORDER_0]] English', built)).toThrow(/reordered/)
+})
+
+test('当前轮次进行中的回复会翻译显示', async ($, on) => {
+  const clock = mock.clock(on)
+  const calls: Body[] = []
+  mockHttp(on, calls, () => '当前译文')
+  drawText(on)
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
+  await $.turn.start({ text: 'hello', turnId: 'turn-1' })
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator',
+    surface: 'terminal',
+    component: 'AssistantMessage',
+    props: { text: 'Live answer', isFirstOfReply: true },
+  })
+  await clock.advance(700)
+  expect(calls.length).toBe(1)
+  expect(await ui.find({ type: 'Text', text: '当前译文' })).toBeDefined()
+})
+
+test('默认不把历史/恢复的回复再次发给翻译服务', async ($, on) => {
+  const clock = mock.clock(on)
+  const calls: Body[] = []
+  mockHttp(on, calls, () => '历史译文')
+  drawText(on)
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator',
+    surface: 'terminal',
+    component: 'AssistantMessage',
+    props: { text: 'Old answer', isFirstOfReply: true },
+  })
+  await clock.advance(700)
+  expect(calls.length).toBe(0)
+  expect(await ui.find({ type: 'Text', text: 'Old answer' })).toBeDefined()
 })
 
 test('受保护片段拆分和模板校验的边界', async () => {

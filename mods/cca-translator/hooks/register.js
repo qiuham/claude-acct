@@ -6,6 +6,8 @@ import { buildTemplate, restoreTemplate } from './text.js'
 
 const INPUT_FAILED = '翻译服务不可用，已阻止发送（输入没有发给 Claude）'
 const INPUT_INVALID = '英文译文校验失败，已阻止发送'
+const PROTECTED_CJK_BLOCKED = '受保护内容（代码/路径/URL）里有中文，已阻止发送'
+const PROTECTED_CJK_WARN = '代码/路径/URL 里的中文不会翻译，仍会发给 Claude'
 const OUTPUT_FAILED = '回复翻译失败，显示英文原文'
 const DEBOUNCE_MS = 700
 const MAX_CACHE = 256
@@ -26,14 +28,21 @@ function isCommandLike(text) {
 
 function dropInputMap(ctx, key) {
   const old = ctx.inputOriginals.get(key)
-  if (old) ctx.inputChars -= key.length + old.length
+  if (typeof old === 'string') ctx.inputChars -= key.length + old.length
+  else if (old === null) ctx.inputChars -= key.length
   ctx.inputOriginals.delete(key)
 }
 
 function rememberInput(ctx, original, translated) {
-  if (ctx.inputOriginals.has(translated)) dropInputMap(ctx, translated)
-  ctx.inputOriginals.set(translated, original)
-  ctx.inputChars += original.length + translated.length
+  const previous = ctx.inputOriginals.get(translated)
+  if (previous !== undefined) dropInputMap(ctx, translated)
+  if (previous !== undefined && previous !== original) {
+    ctx.inputOriginals.set(translated, null)
+    ctx.inputChars += translated.length
+  } else {
+    ctx.inputOriginals.set(translated, original)
+    ctx.inputChars += original.length + translated.length
+  }
   while (ctx.inputOriginals.size > MAX_CACHE || ctx.inputChars > MAX_CACHE_CHARS) {
     const oldest = ctx.inputOriginals.keys().next().value
     if (oldest === undefined) break
@@ -125,6 +134,20 @@ function scheduleOutput(ctx, $, text, built) {
   ctx.outputTimers.set(text, timer)
 }
 
+function checkProtectedCjk(ctx, $, built) {
+  if (!built.protectedCjk || ctx.cfg.protectedCjk === 'allow') return null
+  if (ctx.cfg.protectedCjk === 'block') return { drop: PROTECTED_CJK_BLOCKED }
+  if (!ctx.protectedWarned) {
+    ctx.protectedWarned = true
+    try {
+      $.ui.toast(PROTECTED_CJK_WARN)
+    } catch {
+      // 没有界面时忽略
+    }
+  }
+  return null
+}
+
 export function register(on, options = {}) {
   const cfg = normalizeConfig(options)
   const ctx = {
@@ -135,7 +158,32 @@ export function register(on, options = {}) {
     inputChars: 0,
     outputChars: 0,
     outputWarned: false,
+    protectedWarned: false,
+    activeTurns: new Set(),
+    turnGrace: false,
+    turnGraceTimer: null,
   }
+
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) ctx.activeTurns.add(e.turnId)
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      ctx.activeTurns.delete(e.turnId)
+      if (e.answer) {
+        ctx.turnGrace = true
+        if (ctx.turnGraceTimer) ctx.turnGraceTimer.cancel()
+        ctx.turnGraceTimer = $.clock.after(5000, () => {
+          ctx.turnGrace = false
+          ctx.turnGraceTimer = null
+        })
+      }
+    }
+    return next(e)
+  })
 
   // 用户输入：成功译成英文并通过校验才进入会话；失败或残留中文一律阻止发送
   on('prompt.submit', async ($, e, next) => {
@@ -145,6 +193,8 @@ export function register(on, options = {}) {
     const text = typeof e.text === 'string' ? e.text : ''
     if (!text.trim() || isCommandLike(text)) return next(e)
     const built = buildTemplate(text)
+    const blocked = checkProtectedCjk(ctx, $, built)
+    if (blocked) return blocked
     if (!built.hasCjkProse) return next(e)
 
     let raw
@@ -167,7 +217,7 @@ export function register(on, options = {}) {
   on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
     if (!cfg.enabled || !cfg.translateInput) return next(e)
     const origin = e.props?.origin
-    if (!origin || origin.kind !== 'composer') return next(e)
+    if (!isUserPrompt(origin)) return next(e)
     const text = typeof e.props?.text === 'string' ? e.props.text : ''
     const original = ctx.inputOriginals.get(text)
     if (typeof original !== 'string') return next(e)
@@ -181,6 +231,7 @@ export function register(on, options = {}) {
     if (!text.trim()) return next(e)
     const built = buildTemplate(text)
     if (!built.hasProse || !built.hasLatinProse) return next(e)
+    if (!cfg.translateHistory && ctx.activeTurns.size === 0 && !ctx.turnGrace) return next(e)
 
     if (!ctx.outputCache.has(text)) scheduleOutput(ctx, $, text, built)
     const entry = ctx.outputCache.get(text)
@@ -190,6 +241,11 @@ export function register(on, options = {}) {
 
   on('session.end', async ($, e, next) => {
     cancelOutputTimers(ctx)
+    if (ctx.turnGraceTimer) {
+      ctx.turnGraceTimer.cancel()
+      ctx.turnGraceTimer = null
+    }
+    ctx.activeTurns.clear()
     return next(e)
   })
 }

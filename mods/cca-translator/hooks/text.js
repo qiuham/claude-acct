@@ -1,6 +1,6 @@
 // 文本保护与校验：代码/路径/URL 不送去翻译，翻译后用占位符完整性校验兜底。
 
-const CJK_RE = /[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/
+const CJK_RE = /[\u3000-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF]/
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/
 const URL_RE = /^(?:https?|ftp):\/\/[^\s<>"'`，。；：、！？（）【】《》「」\u3000-\u303F\u4E00-\u9FFF]+/
 const PATH_RE = /^(?:(?:~|\.{1,2})?\/[A-Za-z0-9._@%+-]+(?:\/[A-Za-z0-9._@%+-]+)*|[A-Za-z]:\\[^\s<>"'`]+)/
@@ -129,8 +129,10 @@ export function buildTemplate(text, tag = '') {
   const slots = []
   let template = ''
   let prose = ''
+  let protectedCjk = false
   for (const part of segments) {
     if (part.protected) {
+      if (hasCjk(part.text)) protectedCjk = true
       const token = `[[${base}_${slots.length}]]`
       slots.push({ token, text: part.text })
       template += token
@@ -143,6 +145,7 @@ export function buildTemplate(text, tag = '') {
     template,
     slots,
     prose,
+    protectedCjk,
     hasProse: prose.trim().length > 0,
     hasLatinProse: /[A-Za-z]/.test(prose),
     hasCjkProse: hasCjk(prose),
@@ -158,9 +161,13 @@ export function restoreTemplate(translated, built, { requireEnglish = false } = 
     throw new Error('empty translation')
   }
   let stripped = translated
+  let lastIndex = -1
   for (const slot of built.slots) {
     const count = translated.split(slot.token).length - 1
     if (count !== 1) throw new Error(`placeholder ${slot.token} count ${count}`)
+    const index = translated.indexOf(slot.token)
+    if (index <= lastIndex) throw new Error(`placeholder ${slot.token} reordered`)
+    lastIndex = index
     stripped = stripped.replace(slot.token, '')
   }
   if (built.hasProse && !stripped.trim()) {
@@ -171,7 +178,7 @@ export function restoreTemplate(translated, built, { requireEnglish = false } = 
   }
   let out = translated
   for (const slot of built.slots) {
-    out = out.replace(slot.token, slot.text)
+    out = out.replace(slot.token, () => slot.text)
   }
   if (!out.trim()) throw new Error('empty restored text')
   return out

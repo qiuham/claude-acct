@@ -26,9 +26,12 @@ export function normalizeConfig(options = {}) {
     enabled: asBool(options.enabled, true),
     translateInput: asBool(options.translate_input, true),
     translateOutput: asBool(options.translate_output, true),
+    translateHistory: asBool(options.translate_history, false),
     endpoint: asString(options.endpoint, DEFAULT_ENDPOINT),
     socketPath: asString(options.socket_path, ''),
     displayLanguage: asString(options.display_language, 'zh-Hans'),
+    protectedCjk: ['allow', 'warn', 'block'].includes(asString(options.protected_cjk, 'warn'))
+      ? asString(options.protected_cjk, 'warn') : 'warn',
     timeoutMs,
   }
 }
