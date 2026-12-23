@@ -1442,7 +1442,7 @@ def _request_stay() -> int:
         die("认不出当前会话：--stay 要在 Claude Code 会话里用（缺 CLAUDE_CODE_SESSION_ID）")
     entry = registry_entry(source, full)
     if entry and entry.get("kind") != "bg":
-        say("这是交互会话，cca 本来就不会自动搬它，不用 --stay")
+        say("This is an interactive session; cca never moves it automatically, so --stay is not needed")
         return 0
     windows = watchdog.request_stay(source, full)
     if not windows:
@@ -2129,9 +2129,7 @@ PROXY_BLOCK_END = "# <<< claude-acct proxy <<<"
 def _proxy_label(value: str) -> str:
     """把代理取值翻成人话。"""
     low = str(value or "").strip().lower()
-    if low in ("none", "off", "-"):
-        return "直连"
-    if low == "inherit":
+    if low in ("none", "off", "-", "inherit"):
         return "不注入（继承 shell 原值）"
     if low in ("", "builtin"):
         return "未配置"

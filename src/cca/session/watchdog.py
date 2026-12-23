@@ -1330,7 +1330,8 @@ def ensure_running(*, only_if_work: bool = False) -> bool:
         pass
     stamp.touch()
     src = str(Path(__file__).resolve().parents[2])
-    env = dict(os.environ)
+    from cca.accounts_api import child_env  # noqa: PLC0415 - 避免和号模块循环导入
+    env = child_env()
     env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     with (root / "watchdog.log").open("a", encoding="utf-8") as out:
         subprocess.Popen(

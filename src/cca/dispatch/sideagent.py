@@ -90,11 +90,12 @@ READONLY_ALLOW = ("Read", "Grep", "Glob", "LS", "WebFetch", "WebSearch", "TodoWr
                   *(f"Bash({cmd}:*)" for cmd in READONLY_COMMANDS))
 READONLY_DENY = ("Edit", "MultiEdit", "Write", "NotebookEdit", *(f"Bash({rule})" for rule in READONLY_DENIED))
 # 只读实例的交办前面加这一句：它不知道哪些命令放行，按前缀匹配（`git -C 目录 log` 不算 `git log`）
-READONLY_NOTE = ("（只读实例：能用 Read、Grep、Glob、WebFetch，和只读的 shell 命令（git show/log/diff/status/blame/grep、"
-                 "grep、rg、ls、cat、head、tail、wc 等，单条命令，不要管道、分号、重定向）；"
-                 "写文件和别的命令会被拒绝，被拒绝就在回报里说明，不要绕。"
-                 "命令按开头匹配：git 只能在当前工作目录里直接跑（`git log …`，不要 `cd 别处 &&`、不要 `git -C`）；"
-                 "别的目录的文件用 Read / Grep / Glob 看。）\n\n")
+READONLY_NOTE = ("(Read-only instance: you may use Read, Grep, Glob, WebFetch, and read-only shell commands "
+                 "(git show/log/diff/status/blame/grep, grep, rg, ls, cat, head, tail, wc, etc., as a single command "
+                 "without pipes, semicolons, or redirection); writes and other commands are rejected, report rejections "
+                 "instead of working around them. Commands match by prefix: git must run directly in the current working "
+                 "directory (`git log ...`, not `cd elsewhere &&`, not `git -C`); read files in other directories with "
+                 "Read / Grep / Glob.)\n\n")
 # 代码版本：这份文件内容的哈希。serve 起来时写进状态，查状态时比对，
 # 对不上就说明是改代码前起的老进程，要重启才用上新功能。
 # 代码版本：常驻进程拆成了几个文件（sideagent_*.py），哪个改了都算新版本
@@ -123,7 +124,7 @@ def _ensure_inbound_setting() -> None:
     except FileNotFoundError:
         data = {}
     except (OSError, ValueError):
-        note(f"{path} 读不了，没补 crossSessionInbound：sideagent汇报会要求手动确认。")
+        note(f"{path} is unreadable; did not set crossSessionInbound: sideagent reports will require manual confirmation.")
         return
     if not isinstance(data, dict):
         return
@@ -131,7 +132,7 @@ def _ensure_inbound_setting() -> None:
     if current == "accept":
         return
     if current is not None:
-        note(f"主会话的 crossSessionInbound 是 {current!r}：sideagent汇报会要求手动确认。")
+        note(f"Main session crossSessionInbound is {current!r}: sideagent reports will require manual confirmation.")
         return
     data["crossSessionInbound"] = "accept"
     try:
@@ -139,9 +140,9 @@ def _ensure_inbound_setting() -> None:
         path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
                         encoding="utf-8")
     except OSError:
-        note(f"写不进 {path}：sideagent汇报会要求手动确认。")
+        note(f"Cannot write {path}: sideagent reports will require manual confirmation.")
         return
-    note(f'已把 "crossSessionInbound": "accept" 写进 {path}（重启会话后生效）。')
+    note(f'Wrote "crossSessionInbound": "accept" to {path} (takes effect after restarting the session).')
 
 
 def _context_session(context: str) -> str:
@@ -152,7 +153,7 @@ def _context_session(context: str) -> str:
         # 当前会话的编号到登记表现查（会话被继续、恢复后环境变量里的是旧值）
         sid = str(caller_now().get("sessionId") or "") or os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
         if not sid:
-            die("不在 Claude 会话里，--context auto 拿不到编号；请写完整会话编号")
+            die("Not in a Claude session: --context auto cannot get the id; pass a full session id")
         return sid
     return context
 
@@ -166,7 +167,7 @@ def _expose_transcript(name: str, sid: str) -> str:
         return ""
     source = accounts_api.transcript_in(sid) or accounts_api.transcript(sid)
     if source is None:
-        die(f"找不到会话 {sid} 的记录（查过主会话的号和共用对话目录）")
+        die(f"Cannot find session {sid} (checked the main account and shared session pool)")
     link = accounts_api.link_transcript(source, _account_of(name))
     if link is not None:
         state = _read_state(name)
@@ -195,7 +196,7 @@ def _caller_sessions() -> Path:
     """调用方（主会话）的登记表目录。sideagent 只能在 Claude 会话里用。"""
     folder = accounts_api.registry_dir()
     if folder is None:
-        msg = "sideagent 只能在 cca 起的会话里用：当前没有 CLAUDE_CONFIG_DIR"
+        msg = "sideagent can only be used in a cca-started session: CLAUDE_CONFIG_DIR is not set"
         raise SystemExit(msg)
     return folder
 
@@ -475,7 +476,7 @@ def _account_from_config() -> str:
     """当前会话属于哪个号。"""
     name = accounts_api.current_account()
     if not name:
-        msg = "认不出当前号：这个会话不是 cca 起的（没有 CLAUDE_CONFIG_DIR）"
+        msg = "Cannot identify the current account: this session was not started by cca (no CLAUDE_CONFIG_DIR)"
         raise SystemExit(msg)
     return name
 
@@ -990,8 +991,8 @@ def _ensure_started(name: str, cwd: str, idle_seconds: int, claude_args: list,  
 
     acp = accounts_api.kind(_account_of(name)) == "acp"
     if acp and context:
-        msg = (f"{_account_of(name)} 是 ACP 号（agy 等），不能用主会话的记录分叉（context）："
-               "那是 Claude Code 的会话记录。要带背景就用 include_context，把摘要写进提示")
+        msg = (f"{_account_of(name)} is an ACP account (agy, etc.) and cannot fork the main session record (context): "
+               "that is a Claude Code session record. For background use include_context instead.")
         raise SideagentError(msg)
     _ensure_inbound_setting()
     roster.cleanup()
@@ -1004,9 +1005,9 @@ def _ensure_started(name: str, cwd: str, idle_seconds: int, claude_args: list,  
     inbox.settle_one(name, "")
     account = _account_of(name)
     folder = accounts_api.config_dir(account)
-    (folder is not None and folder.exists()) or die(f"{account} 不是配置好的号")
+    (folder is not None and folder.exists()) or die(f"{account} is not a configured account")
     agent_dir(name).mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
+    env = accounts_api.child_env()
     # 归属只记“主会话是哪个 claude 进程”；会话编号、socket 每次投递前到登记表现查
     caller = caller_now()
     owner = owner_of(caller)
@@ -1034,7 +1035,7 @@ def _ensure_started(name: str, cwd: str, idle_seconds: int, claude_args: list,  
         # 会话要是还活着就别动它的记录。
         cleaned = None if acp else accounts_api.clean_for_resume(account, resume)
         if cleaned:
-            say(f"{name}: 清掉了 {cleaned.describe()}")
+            say(f"{name}: cleaned {cleaned.describe()}")
         claude_args = ["--resume", resume, *claude_args]
     elif context:
         sid = _context_session(context)
@@ -1056,15 +1057,15 @@ def _ensure_started(name: str, cwd: str, idle_seconds: int, claude_args: list,  
     deadline = time.time() + START_TIMEOUT
     while time.time() < deadline:
         if process.poll() is not None:
-            die(f"{name}: sideagent启动失败，看日志 {_log_path(name)}")
+            die(f"{name}: sideagent failed to start; see log {_log_path(name)}")
         if running(name):
             _clear_agent_names_cache()
-            say(f"{name}: sideagent已起（会话 {_read_state(name).get('session_id') or '启动中'}）")
+            say(f"{name}: sideagent started (session {_read_state(name).get('session_id') or 'starting'})")
             return True
         time.sleep(0.2)
     with suppress(OSError):
         process.kill()
-    die(f"{name}: sideagent {START_TIMEOUT} 秒内没起来，看日志 {_log_path(name)}")
+    die(f"{name}: sideagent did not start within {START_TIMEOUT}s; see log {_log_path(name)}")
     return False
 
 
@@ -1078,13 +1079,13 @@ def _send(name: str, text: str, timeout: float, *, raw: bool) -> int:
     try:
         sock.connect(str(_socket_path(name)))
     except OSError as exc:
-        die(f"{name}: 连不上sideagent（{exc}）")
+        die(f"{name}: cannot connect to sideagent ({exc})")
     request = json.dumps({"text": text}, ensure_ascii=False) + "\n"
     sock.sendall(request.encode("utf-8"))
     try:
         return 0 if _pump(sock, raw=raw) else 1
     except TimeoutError:
-        die(f"{name}: 等了 {int(timeout)} 秒还没干完")
+        die(f"{name}: still not finished after {int(timeout)}s")
     finally:
         sock.close()
 
@@ -1122,7 +1123,7 @@ class _Printer:
             return False
         kind = event.get("type")
         if kind == "error":
-            die(str(event.get("message") or "sideagent报错"))
+            die(str(event.get("message") or "sideagent error"))
         if self.raw:
             say(line.decode("utf-8", "replace"))
         elif kind == "stream_event":
@@ -1131,8 +1132,8 @@ class _Printer:
             if not self.raw:
                 if self.streamed:
                     sys.stdout.write("\n")
-                say(f"— 完成（{event.get('num_turns') or '?'} 轮，"
-                    f"{event.get('duration_ms') or 0} 毫秒）")
+                say(f"— completed ({event.get('num_turns') or '?'} turns, "
+                    f"{event.get('duration_ms') or 0} ms)")
             return True
         return False
 
@@ -1141,7 +1142,7 @@ class _Printer:
             block = inner.get("content_block") or {}
             if block.get("type") == "tool_use":
                 self._newline()
-                say(f"→ 工具 {block.get('name') or '?'}")
+                say(f"-> tool {block.get('name') or '?'}")
         elif inner.get("type") == "content_block_delta":
             delta = inner.get("delta") or {}
             text = delta.get("text") if delta.get("type") == "text_delta" else ""
@@ -1170,7 +1171,7 @@ class _Collector:
         if event is None:
             return False
         if event.get("type") == "error":
-            self.error = str(event.get("message") or "sideagent报错")
+            self.error = str(event.get("message") or "sideagent error")
             return False
         if event.get("type") == "cca_held":
             # 前一轮的结果被压下了（后台还有任务）：那一轮说的话不算最终回复，重新收
@@ -1217,7 +1218,7 @@ def ask(name: str, text: str, timeout: float | None = SEND_TIMEOUT, *,  # noqa: 
     try:
         sock.connect(str(_socket_path(name)))
     except OSError as exc:
-        msg = f"{name}: 连不上sideagent（{exc}）"
+        msg = f"{name}: cannot connect to sideagent ({exc})"
         raise SideagentError(msg) from exc
     try:
         request = json.dumps({"text": text, "notify": notify, "job": job,
@@ -1243,10 +1244,10 @@ def ask(name: str, text: str, timeout: float | None = SEND_TIMEOUT, *,  # noqa: 
                     return _summary(collector)
         if collector.error:
             raise SideagentError(collector.error)
-        msg = f"{name}: 连接断了，没拿到结果（sideagent 被停掉或退出了）"
+        msg = f"{name}: connection closed without a result (sideagent was stopped or exited)"
         raise SideagentError(msg)
     except TimeoutError as exc:
-        msg = f"{name}: 等了 {int(timeout)} 秒还没干完"
+        msg = f"{name}: still not finished after {int(timeout)}s"
         raise SideagentError(msg) from exc
     finally:
         sock.close()
@@ -1259,7 +1260,7 @@ def _request_ack(name: str, request: dict) -> dict:
     try:
         sock.connect(str(_socket_path(name)))
     except OSError as exc:
-        msg = f"{name}: 连不上sideagent（{exc}）"
+        msg = f"{name}: cannot connect to sideagent ({exc})"
         raise SideagentError(msg) from exc
     try:
         sock.sendall((json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -1269,7 +1270,7 @@ def _request_ack(name: str, request: dict) -> dict:
     finally:
         sock.close()
     if reply.get("type") == "error":
-        msg = f"{name}: {reply.get('message') or '被拒绝'}"
+        msg = f"{name}: {reply.get('message') or 'rejected'}"
         raise SideagentError(msg)
     return reply
 
@@ -1347,7 +1348,7 @@ def status(name: str) -> dict:
             info["api_retry"] = str(state["api_retry"])
     if alive and info["code_version"] != CODE_VERSION:
         info["stale"] = True
-        info["stale_note"] = "旧版本：这个进程是改代码前起的，最近改的修复它用不上；插话照常能用"
+        info["stale_note"] = "Old version: this process was started before a code change and does not include recent fixes; interjection still works"
     return info
 
 
@@ -1408,7 +1409,7 @@ _DOING = {
     "tool": _tool_doing,
     "think": lambda _event: "Thinking…",
     "say": lambda event: _one_line(event.get("text"), 80),
-    "task": lambda event: "开始：" + _one_line(event.get("text"), 60),
+    "task": lambda event: "Start:" + _one_line(event.get("text"), 60),
     "result": lambda _event: "",
 }
 

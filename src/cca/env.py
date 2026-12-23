@@ -266,12 +266,20 @@ def check_subscription_egress(name: str, *, action: str = "启动") -> dict | No
     if proxy is None and proxy_unset:
         msg = ("没有配置代理：出口不明。先给这个号配代理："
                f"cca set proxy {name} http://host:port；或设全局：cca set proxy --global http://host:port。"
-               "确认要走本机直连：cca set proxy <号> none。")
+               "明确不注入代理（沿用 shell 代理环境）：cca set proxy <号> none。")
         raise LaunchBlocked(msg)
     info = egress.probe_cached(proxy)
     if info and info.get("country") and not regions.supported(info["country"]):
         msg = f"出口在 {info['country']}（{info.get('ip') or '?'}），Claude 不支持这个地区，已阻止{action}。"
         raise LaunchBlocked(msg)
+    if info is None:
+        # 探测失败/超时不能当成“出口在支持地区”：除非显式放行（离线测试用 CCA_OFFLINE）
+        relaxed = (os.environ.get("CCA_OFFLINE") == "1"
+                   or (os.environ.get("CCA_EGRESS_UNKNOWN") or "").strip().lower() in ("allow", "1", "true", "off"))
+        if not relaxed:
+            msg = ("出口探测失败：无法确认出口国家/地区，已阻止" + action
+                   + "。确认网络/代理可用后重试；离线或明确接受未知出口可设 CCA_EGRESS_UNKNOWN=allow。")
+            raise LaunchBlocked(msg)
     return info
 
 
@@ -329,13 +337,13 @@ def _apply_first_party(env: dict, name: str) -> None:
     env["_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL"] = "1"
 
 
-def _apply_locale(env: dict) -> None:
+def _apply_locale(env: dict, *, detect: bool = True) -> None:
     """语言固定美式英语（不依赖出口探测是否成功），不把中文 locale 带进 claude 和它起的子进程。
 
     容器默认环境常带 LANGUAGE=zh_CN.UTF-8 和 LC_CTYPE 等中文设置；只改 LANG 不够（gettext 优先认
     LANGUAGE），所以删掉 LANGUAGE、统一已有的 LC_*，LC_ALL 直接删掉免得再盖过 LANG。
     """
-    loc = egress.default_locale()
+    loc = egress.default_locale() if detect else "en_US.UTF-8"
     env["LANG"] = loc
     env.pop("LC_ALL", None)
     env.pop("LANGUAGE", None)
@@ -397,7 +405,7 @@ def _scrub_nested(env: dict) -> None:
 def scrub_child_env(env: dict) -> dict:
     """给非 Claude 的子进程（如 ACP 号）清理从 Claude 会话继承的标记、中文 locale 和配置目录。"""
     _scrub_nested(env)
-    _apply_locale(env)
+    _apply_locale(env, detect=False)
     env.pop("CLAUDE_CONFIG_DIR", None)
     for key in [name for name in env if name.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_"))]:
         env.pop(key, None)

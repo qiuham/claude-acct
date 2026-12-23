@@ -260,6 +260,23 @@ def kind(name: str) -> str:
     return profile_kind(name)
 
 
+def child_env() -> dict:
+    """给 cca 自己起的常驻 Python 子进程用的干净基础环境。
+
+    不带父会话的代理、嵌套 Claude 标记、中文 locale 和 ANTHROPIC_*；真正启动目标号的
+    Claude/ACP 子进程时仍会按目标号重新走 launch_env/session_env。
+    """
+    import os  # noqa: PLC0415
+
+    from cca.config import PROXY_KEYS  # noqa: PLC0415
+    from cca.env import scrub_child_env  # noqa: PLC0415
+
+    env = scrub_child_env(dict(os.environ))
+    for key in (*PROXY_KEYS, "NO_PROXY", "no_proxy"):
+        env.pop(key, None)
+    return env
+
+
 def helper_env(name: str) -> dict:
     """在号 name 上跑 claude 辅助命令（plugin 等）要的环境：走 build_env(strict=False)。
 
@@ -326,9 +343,9 @@ def _account_entry(row: dict) -> dict:
         return _acp_entry(row)
     model = str(row.get("model") or "")
     if kind_ == "api":
-        kind_label = "api 套餐" if tier.is_api_plan_row(row) else "api 按量"
+        kind_label = "api plan" if tier.is_api_plan_row(row) else "api pay-as-you-go"
     else:
-        kind_label = "claude 订阅"
+        kind_label = "claude subscription"
     entry = {"name": name, "kind": kind_label, "family": row["family"]}
     if model:
         entry["model"] = model
@@ -338,30 +355,30 @@ def _account_entry(row: dict) -> dict:
         full = _windows_fields(entry, windows)
         entry["usable"] = bool(read_api_key(name)) and not full
         if not read_api_key(name):
-            entry["why"] = "没配 key"
+            entry["why"] = "missing key"
         elif full:
-            entry["why"] = "套餐额度用满，等重置"
+            entry["why"] = "plan quota full, wait for reset"
     else:
         full = _windows_fields(entry, (row.get("usage") or {}).get("windows") or {})
         entry["usable"] = bool(row.get("logged_in")) and not full
         if not row.get("logged_in"):
-            entry["why"] = "没登录"
+            entry["why"] = "not logged in"
         elif full:
-            entry["why"] = "额度用满，等重置"
+            entry["why"] = "quota full, wait for reset"
     background = row.get("background") or {}
     entry["running"] = int(background.get("running") or 0)
     return _mark_stopped(entry)
 
 
 def _acp_entry(row: dict) -> dict:
-    entry = {"name": row["profile"], "kind": "acp 订阅（" + str(row.get("agent") or "acp") + "）",
+    entry = {"name": row["profile"], "kind": "acp subscription (" + str(row.get("agent") or "acp") + ")",
              "family": str(row.get("family") or "")}
     full = _windows_fields(entry, (row.get("usage") or {}).get("windows") or {})
     entry["usable"] = not row.get("error") and not full
     if row.get("error"):
         entry["why"] = str(row["error"])
     elif full:
-        entry["why"] = "额度用满，等重置"
+        entry["why"] = "quota full, wait for reset"
     entry["running"] = int((row.get("background") or {}).get("running") or 0)
     return _mark_stopped(entry)
 
@@ -371,7 +388,7 @@ def _mark_stopped(entry: dict) -> dict:
     stopped = stopped_reason(entry["name"])
     if stopped:
         entry["usable"] = False
-        entry["why"] = f"已停用：{stopped}"
+        entry["why"] = f"Disabled: {stopped}"
     return entry
 
 
@@ -405,9 +422,9 @@ def unusable_reason(name: str) -> str:
     """这个号现在能不能起会话：能用返回空串，不能用返回原因（额度用满、没登录、没配 key）。"""
     rows = _rows([name], with_background=False, cached_only=True)
     if not rows:
-        return "读不到这个号"
+        return "cannot read this account"
     entry = _account_entry(rows[0])
-    return "" if entry.get("usable") else str(entry.get("why") or "用不了")
+    return "" if entry.get("usable") else str(entry.get("why") or "unusable")
 
 
 def accounts() -> list:

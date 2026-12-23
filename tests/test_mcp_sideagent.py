@@ -87,7 +87,7 @@ class HandleTest(unittest.TestCase):
     def test_send_requires_message(self):
         out = mcp_sideagent.handle({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
                                "params": {"name": "sideagent_send", "arguments": {"account": "x"}}})
-        self.assertIn("要给 account 和 message", out["result"]["content"][0]["text"])
+        self.assertIn("account and message are required", out["result"]["content"][0]["text"])
 
 
 class ProgressAndContextTest(unittest.TestCase):
@@ -238,7 +238,7 @@ class ResolveTest(unittest.TestCase):
             "owner_session": "会话-1", "jobs": []}), encoding="utf-8")
         with mock.patch.object(sideagent, "running", return_value=False), \
                 mock.patch.object(sideagent, "transcript_exists", return_value=True), \
-                mock.patch.object(accounts_api, "unusable_reason", return_value="额度用满"), \
+                mock.patch.object(accounts_api, "unusable_reason", return_value="quota full"), \
                 mock.patch.object(accounts_api, "move_target", return_value="b005") as move, \
                 mock.patch.object(sideagent, "_oneshot_name", return_value="b005#abc123"), \
                 mock.patch.object(sideagent, "ensure", return_value=True) as ensure:
@@ -254,12 +254,12 @@ class ResolveTest(unittest.TestCase):
             "jobs": []}), encoding="utf-8")
         with mock.patch.object(sideagent, "running", return_value=False), \
                 mock.patch.object(sideagent, "transcript_exists", return_value=True), \
-                mock.patch.object(accounts_api, "unusable_reason", return_value="额度用满") as why, \
+                mock.patch.object(accounts_api, "unusable_reason", return_value="quota full") as why, \
                 mock.patch.object(accounts_api, "move_target", return_value=""), \
                 mock.patch.object(sideagent, "ensure", return_value=True) as ensure:
             name, started, note = mcp_sideagent._route("b007#9f7501")  # noqa: SLF001
         self.assertEqual((name, started), ("b007#9f7501", True))
-        self.assertIn("b007 看着用不了（额度用满）", note)
+        self.assertIn("b007 looks unusable (quota full)", note)
         self.assertEqual(ensure.call_args.args[0], "b007#9f7501")
         why.assert_called_once_with("b007")
 
@@ -273,14 +273,14 @@ class ResolveTest(unittest.TestCase):
                 mock.patch.object(sideagent, "ensure") as ensure, \
                 self.assertRaises(sideagent.SideagentError) as caught:
             mcp_sideagent._route("b007#9f7501")  # noqa: SLF001
-        self.assertIn("已停用（网关不可用）", str(caught.exception))
+        self.assertIn("is disabled (网关不可用)", str(caught.exception))
         ensure.assert_not_called()
 
     def test_exited_instance_without_record_is_an_error(self):
         with mock.patch.object(sideagent, "running", return_value=False), \
                 self.assertRaises(sideagent.SideagentError) as caught:
             mcp_sideagent._route("ds#gone00")  # noqa: SLF001
-        self.assertIn("找不到它的会话记录", str(caught.exception))
+        self.assertIn("cannot find its session record", str(caught.exception))
         _rec(self.root, "ds#gone00").write_text(json.dumps({"session_id": "s-9", "jobs": []}),
                                                        encoding="utf-8")
         with mock.patch.object(sideagent, "running", return_value=False), \
@@ -362,8 +362,8 @@ class ResolveTest(unittest.TestCase):
     def test_queue_note_says_queued_not_interrupt(self):
         self.assertEqual(mcp_sideagent._queue_note({"busy": False}), "")  # noqa: SLF001
         note = mcp_sideagent._queue_note({"busy": True, "queued": 2})  # noqa: SLF001
-        self.assertIn("正忙", note)
-        self.assertIn("前面还有 3 条", note)
+        self.assertIn("busy", note)
+        self.assertIn("3 message(s) ahead", note)
 
 
 class JobLifecycleTest(unittest.TestCase):
@@ -398,7 +398,7 @@ class JobLifecycleTest(unittest.TestCase):
                 mock.patch.object(sideagent, "status", return_value={"busy": busy, "queued": 0}), \
                 mock.patch.object(sideagent, "ask", return_value=ask_result) as ask:
             text = mcp_sideagent._tool_send({"account": account, "message": "干活", **arguments})  # noqa: SLF001
-            job_id = re.search(r"任务编号 (\w+)", text).group(1)
+            job_id = re.search(r"job id (\w+)", text).group(1)
             job = self._wait_state("ds#a", job_id, ("finished", "merged", "interrupted"))
         return text, job, ask
 
@@ -413,24 +413,24 @@ class JobLifecycleTest(unittest.TestCase):
         self.assertEqual(missing["state"], "none")
 
     def test_full_name_defaults_to_interject_like_send_message(self):
-        # 给实例全名发消息，不传 mode：照 SendMessage，在它下一个工具调用结束时送到
+        # 给实例全名发消息，不传 mode：照 SendMessage，delivered after its next tool call
         text, job, ask = self._send({"merged": True, "merged_into": "j0"}, account="ds#a")
-        self.assertIn("在它下一个工具调用结束时送到", text)
-        self.assertIn("它要是先做完，会用这条消息接着开、做完再回报一次；等那条回报，别重发", text)
+        self.assertIn("delivered after its next tool call", text)
+        self.assertIn("If it finishes first it will resume with this message and report again; wait for that report, do not resend", text)
         self.assertEqual(job["state"], "merged")
         self.assertEqual(job["merged_into"], "j0")
         self.assertTrue(ask.call_args.kwargs["interject"])
 
     def test_reply_texts(self):
         text, _job, _ask = self._send({"text": "好"}, account="ds#a", started=True, running=False)
-        self.assertIn("正在用它的会话记录接着开（上下文还在）", text)
+        self.assertIn("resuming its session record (context intact)", text)
         text, _job, _ask = self._send({"text": "好"}, account="ds#a", busy=False)
-        self.assertIn("它闲着，马上开始处理", text)
+        self.assertIn("it is idle and will start shortly", text)
         text, _job, ask = self._send({"text": "好"}, account="ds#a", mode="queue")
-        self.assertIn("这一轮干完再单独开一轮", text)
+        self.assertIn("start a separate turn after the current one finishes", text)
         self.assertFalse(ask.call_args.kwargs["interject"])
         text, _job, _ask = self._send({"text": "好"})
-        self.assertIn("已在后台开始", text)
+        self.assertIn("started in the background", text)
 
     def test_bad_mode_is_refused(self):
         self.assertIn("mode", mcp_sideagent._tool_send({"account": "ds", "message": "x", "mode": "别的"}))  # noqa: SLF001
@@ -457,11 +457,11 @@ class JobLifecycleTest(unittest.TestCase):
     def test_interrupt_idle_says_nothing_to_do(self):
         with mock.patch.object(mcp_sideagent, "_running_instances", return_value=["ds#a"]), \
                 mock.patch.object(sideagent, "interrupt", return_value={"type": "cca_ack", "busy": False}):
-            self.assertIn("闲着", mcp_sideagent._tool_interrupt({"account": "ds"}))  # noqa: SLF001
+            self.assertIn("idle", mcp_sideagent._tool_interrupt({"account": "ds"}))  # noqa: SLF001
 
     def test_interrupt_without_instance(self):
         with mock.patch.object(mcp_sideagent, "_running_instances", return_value=[]):
-            self.assertIn("没有在跑", mcp_sideagent._tool_interrupt({"account": "ds"}))  # noqa: SLF001
+            self.assertIn("no running sideagent", mcp_sideagent._tool_interrupt({"account": "ds"}))  # noqa: SLF001
 
     def test_stop_marks_stopped_and_keeps_it(self):
         write = mcp_sideagent._write_job  # noqa: SLF001
@@ -474,7 +474,7 @@ class JobLifecycleTest(unittest.TestCase):
         jobs = {job["id"]: job for job in self._jobs()}
         self.assertEqual(jobs["j1"]["state"], "stopped")
         self.assertEqual(jobs["j0"]["state"], "finished")
-        write("ds#a", {"id": "j1", "state": "failed", "error": "连接断了"})
+        write("ds#a", {"id": "j1", "state": "failed", "error": "connection closed"})
         self.assertEqual({job["id"]: job for job in self._jobs()}["j1"]["state"], "stopped")
 
     def test_pick_order_within_and_across_instances(self):
@@ -510,18 +510,18 @@ class JobLifecycleTest(unittest.TestCase):
         self.assertEqual(out["token_count"], 9000)
 
     def test_busy_old_version_still_says_interjected(self):
-        """“旧版”只说明代码改过：插话照样送进正在跑的这一轮，回话不能说成排到这一轮之后。"""
+        """“旧版”只说明代码改过：插话照样送进delivered into its current turn，回话不能说成排到这一轮之后。"""
         reply = mcp_sideagent._send_reply("ds#a", "j1", {"busy": True, "stale": True},  # noqa: SLF001
                                           interject=True, new=False, resumed=False)
-        self.assertIn("下一个工具调用结束时送到", reply)
+        self.assertIn("delivered after its next tool call", reply)
         self.assertNotIn("排在后面", reply)
 
     def test_interject_note(self):
         note = mcp_sideagent._interject_note  # noqa: SLF001
-        # 旧版本进程也认插话：照样送进正在跑的这一轮
-        self.assertIn("正在跑的这一轮", note({"stale": True, "busy": True}))
-        self.assertIn("正在跑的这一轮", note({"busy": True}))
-        self.assertIn("闲着", note({"busy": False}))
+        # 旧版本进程也认插话：照样送进delivered into its current turn
+        self.assertIn("delivered into its current turn", note({"stale": True, "busy": True}))
+        self.assertIn("delivered into its current turn", note({"busy": True}))
+        self.assertIn("idle", note({"busy": False}))
 
 
 class MySessionTest(unittest.TestCase):
@@ -587,10 +587,10 @@ class LostJobNotifyTest(unittest.TestCase):
 
     def test_connection_dropped_notifies_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
-            texts = self.run_job(tmp, sideagent.SideagentError("ds#a: 连接断了，没拿到结果"))
+            texts = self.run_job(tmp, sideagent.SideagentError("ds#a: connection closed，没拿到结果"))
         self.assertEqual(len(texts), 1)
         self.assertIn("failed", texts[0])
-        self.assertIn("连接断了", texts[0])
+        self.assertIn("connection closed", texts[0])
 
 
 class ExitedRecordTest(unittest.TestCase):
@@ -672,12 +672,12 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(got["003"]["five_hour_used"], "45%")
         self.assertTrue(got["003"]["usable"])
         self.assertFalse(got["002"]["usable"])
-        self.assertIn("额度用满", got["002"]["why"])
+        self.assertIn("quota full", got["002"]["why"])
         self.assertEqual((got["ds"]["family"], got["ds"]["running"]), ("DeepSeek", 1))
         self.assertEqual((got["openai"]["family"], got["openai"]["model"]), ("GPT", "gpt-6-astra"))
         self.assertEqual(got["openai"]["endpoint"], "api:gateway.example.com")
         self.assertFalse(got["nokey"]["usable"])
-        self.assertEqual(got["nokey"]["why"], "没配 key")
+        self.assertEqual(got["nokey"]["why"], "missing key")
 
     def test_family_from_model_name_then_provider(self):
         """GPT 号名字因人而异：按模型名认出家族，再看供应商，不靠号名；订阅号一律 Claude。"""
@@ -693,7 +693,7 @@ class AccountsTest(unittest.TestCase):
     def test_no_accounts(self):
         with mock.patch("cca.accounts_api.discover_profiles", return_value=[]), \
              mock.patch("cca.account.acp.discover", return_value=[]):
-            self.assertIn("没有号", mcp_sideagent._tool_accounts({}))  # noqa: SLF001
+            self.assertIn("No accounts", mcp_sideagent._tool_accounts({}))  # noqa: SLF001
 
 
 class AccountPriorityTest(unittest.TestCase):

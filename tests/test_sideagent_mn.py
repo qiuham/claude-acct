@@ -107,9 +107,9 @@ class AttachMNTest(unittest.TestCase):
         me = {"pid": 11, "procStart": "p11", "sessionId": "主会话-A"}
         with mock.patch.object(sideagent, "caller_now", return_value=me):
             text = mcp_sideagent._tool_detach({"name": NAME})  # noqa: SLF001
-        self.assertIn("还有 1 个会话挂上着它", text)
+        self.assertIn("1 other session(s) also attached", text)
         with mock.patch.object(sideagent, "caller_now", return_value=me):
-            self.assertIn("不是本会话挂上的", mcp_sideagent._tool_detach({"name": NAME}))  # noqa: SLF001
+            self.assertIn("is not a session attached to this session", mcp_sideagent._tool_detach({"name": NAME}))  # noqa: SLF001
 
     def test_cannot_take_over_someone_elses_spawned_sideagent(self):
         # 目标会话其实是 主会话-A 派出的 sideagent（它自己的 claude 会话）：只有一个主人，不能挂上
@@ -117,7 +117,7 @@ class AttachMNTest(unittest.TestCase):
         write_roster("主会话-A", {"ds#a1b2c3": "spawned"})
         with mock.patch.object(attach.accounts, "session_name", return_value=""):
             result = attach.attach(SESSION, _owner("主会话-B", 22))
-        self.assertEqual(result["error"], "这是 主会话-A 派出的 sideagent，不能挂上")
+        self.assertEqual(result["error"], "This is a sideagent started by 主会话-A; it cannot be attached")
         self.assertFalse(sideagent._state_path(NAME).exists())  # noqa: SLF001
         self.assertEqual(roster.read("主会话-B"), {})
 

@@ -32,9 +32,15 @@ class CheckSubscriptionEgressTest(unittest.TestCase):
     def test_supported_country_passes(self):
         self.assertEqual(self.call(info=US), US)
 
-    def test_probe_failure_does_not_block(self):
-        """探测失败（断网）不拦：和起会话同一条规则。"""
-        self.assertIsNone(self.call(info=None))
+    def test_probe_failure_blocks_by_default(self):
+        """探测失败不能说明出口在支持地区：默认阻止；显式放行才允许。"""
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CCA_EGRESS_UNKNOWN", None)
+            with self.assertRaises(LaunchBlocked) as cm:
+                self.call(info=None)
+            self.assertIn("出口探测失败", str(cm.exception))
+        with mock.patch.dict(os.environ, {"CCA_EGRESS_UNKNOWN": "allow"}):
+            self.assertIsNone(self.call(info=None))
 
     def test_unsupported_country_blocked(self):
         with self.assertRaises(LaunchBlocked) as cm:

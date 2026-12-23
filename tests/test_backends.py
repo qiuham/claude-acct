@@ -36,7 +36,7 @@ class BackendForTest(unittest.TestCase):
         self.assertTrue(backend.outlives_owner)
         self.assertFalse(backend.takes_jobs)
         self.assertIn("claude stop", backend.stop("003#bg-1234abcd"))
-        self.assertIn("打断不了", backend.interrupt("003#bg-1234abcd"))
+        self.assertIn("cannot be interrupted", backend.interrupt("003#bg-1234abcd"))
 
     def test_process_backend_is_default_for_unknown_kind(self):
         sideagent._write_state("ds#a2", {"kind": "以后的新种类"})  # noqa: SLF001

@@ -55,9 +55,10 @@ REJECT_KIND = "reject_once"
 READONLY_KINDS = frozenset({"read", "search", "fetch", "think"})
 # 第一轮提示前面加的说明：怎么中途给主会话发消息（MCP 工具在 agy 里叫 mcp_<服务名>_<工具名>）
 MCP_SERVER_NAME = "sideagents"
-REPORT_NOTE = ("（你是主会话派出来干活的 sideagent。这一轮干完，最后的回答会自动交回主会话，不用另外发。"
-               "要中途汇报或提问（卡住了要它拿主意、发现会影响它计划的问题、长任务的阶段进展），"
-               f"就调 MCP 工具 {MCP_SERVER_NAME} 的 sideagent_send，只写 message。少发，别刷屏。）\n\n")
+REPORT_NOTE = ("(You are a sideagent delegated work by the main session. Your final answer this turn is returned automatically; "
+               "you do not need to send it separately. To report progress or ask a question mid-task (blocked and need a decision, "
+               "found something that changes the plan, long-task milestones), call the MCP tool "
+               f"{MCP_SERVER_NAME} sideagent_send with only message. Keep messages short and infrequent.)\n\n")
 # ACP 的 usage 字段 → claude 的 usage 字段（父类按 claude 的口径算词元）
 USAGE_KEYS = {"inputTokens": "input_tokens", "outputTokens": "output_tokens",
               "cachedReadTokens": "cache_read_input_tokens", "cachedWriteTokens": "cache_creation_input_tokens"}
@@ -105,7 +106,7 @@ class AcpConnection:
         if not self.send({"id": request_id, "method": method, "params": params}):
             with self.lock:
                 self.pending.pop(request_id, None)
-            on_reply({"error": {"code": -1, "message": "写不进 ACP 代理的输入"}})
+            on_reply({"error": {"code": -1, "message": "Failed to write to ACP agent input"}})
         return request_id
 
     def call(self, method: str, params: dict, timeout: float = HANDSHAKE_TIMEOUT) -> dict:
@@ -121,7 +122,7 @@ class AcpConnection:
         deadline = time.time() + timeout
         while not done.wait(0.1):
             if self.closed.is_set() or time.time() > deadline:
-                why = "ACP 代理退出了" if self.closed.is_set() else f"{timeout:g} 秒没回"
+                why = "ACP agent exited" if self.closed.is_set() else f"{timeout:g}s timeout"
                 msg = f"{method}：{why}"
                 raise AcpError(msg)
         if "error" in box:
@@ -148,7 +149,7 @@ class AcpConnection:
             waiting = list(self.pending.values())
             self.pending.clear()
         for on_reply in waiting:
-            on_reply({"error": {"code": -1, "message": "ACP 代理退出了"}})
+            on_reply({"error": {"code": -1, "message": "ACP agent exited"}})
 
     def _handle(self, message: dict) -> None:
         method = message.get("method")
@@ -174,7 +175,7 @@ def _flag(args: list, flag: str) -> str:
     return ""
 
 
-def mcp_servers(name: str) -> list:
+def mcp_servers(name: str, config_dir: str = "") -> list:
     """交给 ACP 代理的 MCP 服务：cca 自己的 MCP 服务，实例模式（只能给派它的主会话发消息）。
 
     代理用自己的 HOME（号隔离），这里把真的 HOME、源码路径、主会话的配置目录明着传过去：
@@ -183,7 +184,7 @@ def mcp_servers(name: str) -> list:
     """
     src = str(Path(__file__).resolve().parents[2])
     env = {"HOME": str(Path.home()), "PYTHONPATH": src, "CCA_INSTANCE": name,
-           "CLAUDE_CONFIG_DIR": os.environ.get("CLAUDE_CONFIG_DIR") or ""}
+           "CLAUDE_CONFIG_DIR": config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or ""}
     return [{"name": MCP_SERVER_NAME, "command": shutil.which("env") or "/usr/bin/env",
              "args": [*(f"{key}={value}" for key, value in env.items()), sys.executable, "-m", "cca", "mcp", "serve"],
              "env": []}]
@@ -247,7 +248,7 @@ class _AcpServer(_SideagentServer):
                 launch["command"], env=launch["env"], cwd=self.cwd, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
         except OSError as exc:
-            say(f"{self.name}: ACP 代理起不来：{exc}")
+            say(f"{self.name}: ACP agent failed to start: {exc}")
             return False
         self.conn = AcpConnection(self.process, on_request=self._on_agent_request, on_notify=self._on_notify)
         threading.Thread(target=self._read_agent, daemon=True).start()
@@ -258,7 +259,7 @@ class _AcpServer(_SideagentServer):
                 "clientInfo": CLIENT_INFO})
             self._open_session()
         except AcpError as exc:
-            say(f"{self.name}: ACP 握手失败：{exc}")
+            say(f"{self.name}: ACP handshake failed: {exc}")
             with suppress(OSError):
                 self.process.terminate()
             return False
@@ -266,7 +267,9 @@ class _AcpServer(_SideagentServer):
 
     def _open_session(self) -> None:
         """新活 session/new；续会话先 session/resume（不重放历史），不行再 session/load。"""
-        params = {"cwd": self.cwd, "mcpServers": mcp_servers(self.name)}
+        from cca import accounts_api  # noqa: PLC0415 - 只有会话握手要
+        folder = accounts_api.config_dir(self.owner_account) if self.owner_account else None
+        params = {"cwd": self.cwd, "mcpServers": mcp_servers(self.name, str(folder) if folder else "")}
         if self.resume_id:
             try:
                 self.conn.call("session/resume", {**params, "sessionId": self.resume_id})
@@ -276,7 +279,7 @@ class _AcpServer(_SideagentServer):
                     self.conn.call("session/load", {**params, "sessionId": self.resume_id})
                     how = "load"
                 except AcpError as second:
-                    msg = f"续不上会话 {self.resume_id}：{first}；{second}"
+                    msg = f"Cannot resume session {self.resume_id}: {first}; {second}"
                     raise AcpError(msg) from second
             self.session_id = self.resume_id
             self._note_text(f"ACP session/{how} {self.session_id}")
@@ -284,7 +287,7 @@ class _AcpServer(_SideagentServer):
             reply = self.conn.call("session/new", params)
             self.session_id = str(reply.get("sessionId") or "")
             if not self.session_id:
-                msg = "session/new 没回 sessionId"
+                msg = "session/new returned no sessionId"
                 raise AcpError(msg)
             if not self.model:
                 self.model = str((reply.get("models") or {}).get("currentModelId") or "")
@@ -292,7 +295,7 @@ class _AcpServer(_SideagentServer):
             try:
                 self.conn.call("session/set_model", {"sessionId": self.session_id, "modelId": self.model})
             except AcpError as exc:
-                self._note_text(f"ACP set_model 没成功：{exc}")
+                self._note_text(f"ACP set_model failed: {exc}")
         self._remember_acp_session()
 
     def _remember_acp_session(self) -> None:
@@ -338,18 +341,18 @@ class _AcpServer(_SideagentServer):
             what = str(tool.get("title") or tool.get("name") or "?")
             if self.readonly and not self._readonly_allows(tool):
                 reject = next((one for one in options if one.get("kind") == REJECT_KIND), None)
-                self._note_text(f"PERMISSION 只读实例，拒绝（{tool.get('kind') or '?'}）{what}")
+                self._note_text(f"PERMISSION read-only rejected ({tool.get('kind') or '?'}) {what}")
                 self.turn_rejected.append(f"{tool.get('kind') or '?'} {what}")
                 if reject is None:
                     return {"result": {"outcome": {"outcome": "cancelled"}}}
                 return {"result": {"outcome": {"outcome": "selected", "optionId": reject.get("optionId")}}}
             chosen = next((one for one in options if one.get("kind") == AUTO_ALLOW_KIND), None)
             if chosen is None:
-                self._note_event({"kind": "error", "text": f"权限请求没有 {AUTO_ALLOW_KIND} 选项，回了取消：{what}"})
+                self._note_event({"kind": "error", "text": f"Permission request has no {AUTO_ALLOW_KIND} option; replied cancel: {what}"})
                 return {"result": {"outcome": {"outcome": "cancelled"}}}
-            self._note_text(f"PERMISSION 自动放行（{AUTO_ALLOW_KIND}）{what}")
+            self._note_text(f"PERMISSION auto-allowed ({AUTO_ALLOW_KIND}) {what}")
             return {"result": {"outcome": {"outcome": "selected", "optionId": chosen.get("optionId")}}}
-        self._note_event({"kind": "error", "text": f"ACP 代理调了不支持的方法 {method}，回了错误"})
+        self._note_event({"kind": "error", "text": f"ACP agent called unsupported method {method}; returned error"})
         return {"error": {"code": METHOD_NOT_FOUND, "message": f"client does not support {method}"}}
 
     def _on_notify(self, method: str, params: dict) -> None:
@@ -465,7 +468,7 @@ class _AcpServer(_SideagentServer):
             last = not self.prompts
             stop = str(result.get("stopReason") or "")
         if not last:
-            self._note_text(f"ACP 前一条 prompt 回了 {stop or 'error'}，后面还有一条（插话）在跑，接着等")
+            self._note_text(f"ACP previous prompt returned {stop or 'error'}; another message (interjection) is pending; waiting")
             return
         self._flush_thought()
         self._flush_text()
@@ -477,19 +480,19 @@ class _AcpServer(_SideagentServer):
         event = {"type": "result", "subtype": stop or "error", "num_turns": 1,
                  "duration_ms": int((time.time() - min(started, self.turn_started)) * 1000),
                  "usage": usage, "is_error": failed, "stop_reason": stop,
-                 "result": self.turn_error or ("模型拒绝回答（refusal）" if stop == "refusal" else self.last_say)}
+                 "result": self.turn_error or ("Model refused (refusal)" if stop == "refusal" else self.last_say)}
         if not failed:
             event["result"] = self.last_say
             if not str(self.last_say or "").strip() and self.turn_rejected:
-                event["result"] = (f"（只读实例：这一轮拒绝了 {len(self.turn_rejected)} 个写入或执行类操作"
-                                   f"（{'；'.join(self.turn_rejected[:3])}），代理随即结束了这一轮，没有给出回复。"
-                                   "要继续就追问它，交办里说明只读、不要写。）")
+                event["result"] = (f"(Read-only instance: this turn rejected {len(self.turn_rejected)} write or execute operation(s) "
+                                   f"({'; '.join(self.turn_rejected[:3])}), and the agent ended the turn without a reply. "
+                                   "To continue, follow up and state that it is read-only and must not write.)")
         # 只认服务方直接回的话（这一轮一个词元都没花）：模型自己的回答里提到这些字样（比如评审一份条款）不算
         banned = "" if any(usage.values()) else self._note_banned(str(event.get("result") or ""))
         if banned:
             event["is_error"] = True
-            event["result"] = (f"（{self.account} {banned}。cca 已把这个号停用，不再往它派活；"
-                               f"换一个号重派。是否申诉由用户决定，恢复用 cca set on {self.account}）")
+            event["result"] = (f"({self.account} {banned}. cca disabled this account and will not use it; "
+                               f"choose another account. Re-enable with cca set on {self.account})")
         return event
 
     def _note_banned(self, text: str) -> str:
@@ -510,7 +513,7 @@ class _AcpServer(_SideagentServer):
                 self.current_job = self.current_job or job
         short = " ".join(text.split())[:120]
         self._note_event({"kind": "task", "text": short, "interject": True})
-        self._note_text(f"TASK （插话）{short}")
+        self._note_text(f"TASK (interjection) {short}")
         self._prompt(text)
         _reply(conn, {"type": "cca_ack", "mode": "interject", "merged_into": merged_into, "uuid": str(uuid.uuid4())})
         with suppress(OSError):
@@ -526,7 +529,7 @@ class _AcpServer(_SideagentServer):
             if busy:
                 self.turn_interrupted = True
         if busy:
-            self._note_text("INTERRUPT 主会话打断了这一轮")
+            self._note_text("INTERRUPT main session interrupted this turn")
             self.conn.notify("session/cancel", {"sessionId": self.session_id})
         return busy
 

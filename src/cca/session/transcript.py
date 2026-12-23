@@ -52,9 +52,9 @@ class Cleaned:
     def describe(self) -> str:
         parts = []
         if self.signatures:
-            parts.append(f"{self.signatures} 处 tool_use.signature（Gemini 历史）")
+            parts.append(f"{self.signatures} tool_use.signature entries (Gemini history)")
         if self.blocks:
-            parts.append(f"{self.blocks} 块 mcp_tool_use/mcp_tool_result（GLM 内建工具）")
+            parts.append(f"{self.blocks} mcp_tool_use/mcp_tool_result blocks (GLM built-in tools)")
         return "、".join(parts)
 
 
@@ -123,7 +123,7 @@ def _clean_record(record: object, *, drop_signature: bool, drop_blocks: bool) ->
             blocks = len(removed)
             if not kept:
                 labels = "、".join(_block_label(block) for block in removed)
-                kept = [{"type": "text", "text": f"（历史里的内建工具调用已省略：{labels}）"}]
+                kept = [{"type": "text", "text": f"(Built-in tool calls omitted from history: {labels})"}]
             content = kept
     if not (signatures or blocks):
         return record, 0, 0

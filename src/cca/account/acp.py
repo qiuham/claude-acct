@@ -181,7 +181,13 @@ def launch_env(info: dict) -> dict:
     from cca.env import scrub_child_env  # noqa: PLC0415
 
     env = scrub_child_env({**os.environ, "HOME": info["home"]})
-    proxy, _unset = proxy_settings(None, read_account_proxy(str(info.get("name") or "")))
+    env.setdefault("DISABLE_TELEMETRY", "1")
+    env.setdefault("DISABLE_ERROR_REPORTING", "1")
+    name = str(info.get("name") or "")
+    if name:
+        from cca.env import probe_tz  # noqa: PLC0415
+        env["TZ"] = probe_tz(name)
+    proxy, _unset = proxy_settings(None, read_account_proxy(name))
     if proxy is not None:
         env.update(dict.fromkeys(PROXY_KEYS, proxy))
         env["NO_PROXY"] = env["no_proxy"] = NO_PROXY_VALUE

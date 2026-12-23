@@ -1,7 +1,7 @@
 """出口探测：每次启动查一次出口 IP、国家、时区。
 
 用这个号的代理去问 ipinfo.io（HTTPS），返回的是代理出口看到的信息。
-查不到不拦启动，只记一条提示 —— 断网时不能把所有人挡在门外。
+探测失败由调用方（check_subscription_egress）按严格模式处理，避免未知出口放行。
 
 """
 
@@ -74,8 +74,9 @@ def probe(proxy: str | None, *, timeout_s: float = 3.0) -> dict | None:
     """经代理查一次出口信息；失败返回 None。CCA_OFFLINE=1 时不查（测试用）。"""
     if os.environ.get("CCA_OFFLINE") == "1":
         return None
+    # proxy=None 表示不注入代理、沿用环境代理（与 build_env/oauth/reset 一致）
     opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({} if proxy is None else {"http": proxy, "https": proxy})
+        urllib.request.ProxyHandler() if proxy is None else urllib.request.ProxyHandler({"http": proxy, "https": proxy})
     )
     try:
         with opener.open(API, timeout=timeout_s) as response:

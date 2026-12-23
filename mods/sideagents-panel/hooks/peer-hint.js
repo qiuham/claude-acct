@@ -6,9 +6,9 @@ const UNREACHABLE = [/is reachable/i, /socket path is stale/i, /not reachable/i]
 
 export function peerHintText(to) {
   const who = String(to || '').trim()
-  const target = who && !who.startsWith('uds:') ? who : '<对方的名字或会话编号>'
-  return `【cca】${who || '对方'} 不在本号的会话列表里，不代表它下线了：ListAgents 只列本号的会话，它多半在别的号上，或者正停着。`
-    + `改用 sideagent_send {session: "${target}", message: ...} 发，cca 会找到它现在挂的号，没在跑就先唤醒再送到。`
+  const target = who && !who.startsWith('uds:') ? who : '<name or session id>'
+  return `[cca] ${who || 'That session'} is not in this account's session list; it is not necessarily offline: ListAgents only lists sessions on this account, so it is likely on another account or stopped. `
+    + `Use sideagent_send {session: "${target}", message: ...}; cca will find its current account and wake it if needed.`
 }
 
 export function withPeerHint(result, e) {

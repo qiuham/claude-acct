@@ -432,7 +432,7 @@ cca set summary <号> [模型|off|default]  sideagent 横条进度短语用这�
 cca set off <号> [原因]                暂时停用这个号：sideagent 不派、换号和 cca fork 不选（配置、对话不动）
 cca set on <号>                        恢复
 
-  单号设置优先于全局。none 表示明确直连，inherit 表示不注入、继承 shell 原值。
+  单号设置优先于全局。none / inherit 表示不注入内建代理、继承 shell 原值；<url> 指定代理。
   全局会改写 shell 启动文件里的一段（bash: ~/.bashrc，zsh: ~/.zshrc，fish: config.fish）。
 """
 

@@ -21,7 +21,7 @@ class FullIdTest(unittest.TestCase):
         row = {"session_id": "e20732a0", "kind": "background", "account": "003", "cwd": ""}
         with mock.patch.object(native.subprocess, "run") as run:
             error = native.wake(row)
-        self.assertIn("不完整", error)
+        self.assertIn("Incomplete", error)
         run.assert_not_called()
 
 

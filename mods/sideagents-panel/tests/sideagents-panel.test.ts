@@ -1653,7 +1653,7 @@ test('子代理派的 sideagent 发回来的消息转给那个子代理，不进
   // 派活的子代理已经不在：退回主对话，并说清原本是给谁的
   const lost = await $.session.receive({ origin: { kind: 'peer' }, text: wrap(' cca-instance="ds#g1"', '迟到的回报') })
   expect(lost?.consumed).toBeUndefined()
-  expect(String(lost?.text)).toContain('原本是给子代理 gone 的')
+  expect(String(lost?.text)).toContain('Originally for subagent gone')
   expect(String(lost?.text)).toContain('迟到的回报')
 })
 

@@ -52,10 +52,10 @@ class CardTest(unittest.TestCase):
             (projects / "abc12345-full.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
             with mock.patch.object(native, "PROJECTS_DIR", Path(tmp) / "projects"):
                 text = attach.card("abc12345-full", account="002", title="ham-b3", state="idle")
-        self.assertIn("挂上了 002/abc12345「ham-b3」（idle）", text)
-        self.assertIn("回顾：在加节点，卡在 Cilium 镜像", text)
-        self.assertIn("  问：把 152.152 加进集群", text)
-        self.assertIn("  答：镜像拉不下来", text)
+        self.assertIn('Attached 002/abc12345 "ham-b3" (idle)', text)
+        self.assertIn("Recap: 在加节点，卡在 Cilium 镜像", text)
+        self.assertIn("  Q: 把 152.152 加进集群", text)
+        self.assertIn("  A: 镜像拉不下来", text)
 
 
 class StoppedHiddenTest(unittest.TestCase):

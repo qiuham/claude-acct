@@ -528,7 +528,7 @@ def narrow_by_name(hits: list) -> tuple[list, str]:
         newest = max(by_session.values(), key=lambda rows: _last_activity(rows[0]["session_id"]))
         return newest, ""
     names = "、".join(f"{rows[0]['account']}/{rows[0]['id']}({rows[0]['name']})" for rows in live[:5])
-    return [], f"对上了好几段都在跑的会话：{names}；写完整编号"
+    return [], f"Matched several running sessions: {names}; pass a full session id"
 
 
 def _last_activity(session_id: str) -> float:
@@ -600,7 +600,7 @@ def deliver_after_resume(account: str, session: str, text: str, *, sender: dict 
             if not error:
                 return ""
         else:
-            error = f"等了 {wait:g} 秒，{account} 上还没出现它的消息套接字"
+            error = f"waited {wait:g}s; message socket did not appear on {account}"
         if time.time() >= deadline:
             return error
         time.sleep(REGISTER_POLL)
@@ -655,10 +655,10 @@ def wake(row: dict) -> str:  # noqa: PLR0911 - 每种启动前失败都给一句
     # 必须用完整会话编号：只给前 8 位，claude 会复制出一个新编号的会话（实测）
     account, session_id = str(row["account"]), str(row["session_id"])
     if len(session_id) < FULL_SESSION_ID_LEN:
-        return f"会话编号不完整：{session_id}，要完整编号才能原样接着跑"
+        return f"Incomplete session id: {session_id}; pass a full id to resume unchanged"
     # 有名字时启动提示换成 /rename 保住原名；用户的话唤醒后由外层 deliver，这里不用管 pending
     launch, _pending = resume_launch(account, session_id)
-    problem = prepare_resume(account, session_id, why="唤醒前清掉旧登记，留着续跑会另起一份副本")
+    problem = prepare_resume(account, session_id, why="clear stale registrations before wake to avoid a copied session")
     if problem:
         return problem
     args = ["--bg", "--resume", session_id, *launch]
@@ -673,21 +673,21 @@ def wake(row: dict) -> str:  # noqa: PLR0911 - 每种启动前失败都给一句
 
     cleaned = clean_for_resume(account, session_id)
     if cleaned:
-        say(f"清掉了 {cleaned.describe()}，再接着跑")
+        say(f"Cleaned {cleaned.describe()}; resuming")
     # 起会话统一走 session_env：代理注入、地区检查、出口时区、语言。
     try:
         env = session_env(account)
     except LaunchBlocked as exc:
-        return f"起不来：{exc}"
+        return f"Failed to start: {exc}"
     cwd = row["cwd"] if row["cwd"] and Path(row["cwd"]).is_dir() else None
     try:
         out = subprocess.run(  # noqa: S603 - 参数由本模块拼好
             cmd, env=env, cwd=cwd, capture_output=True, text=True, timeout=60, check=False,
             stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:
-        return f"起不来：{exc}"
+        return f"Failed to start: {exc}"
     if out.returncode != 0:
-        return ((out.stderr or out.stdout or "").strip().splitlines() or ["起不来"])[-1]
+        return ((out.stderr or out.stdout or "").strip().splitlines() or ["failed to start"])[-1]
     # 别处（面板点开、守护进程自己拉起）刚把它续上，我们这一下被 CC 复制成了副本：副本删掉，
     # 原会话在跑就算成功（11-30 换 workspace 后 resume-bg 和面板前后脚，复制出 train-improve-parsed-pnueli）
     copy = drop_copy(account, f"{out.stdout or ''}\n{out.stderr or ''}")
@@ -699,8 +699,8 @@ def wake(row: dict) -> str:  # noqa: PLR0911 - 每种启动前失败都给一句
             job_tmp.restore(account, session_id, background_repair=True)   # 之前换号 / 清条目时暂存的临时文件
             return ""
         time.sleep(0.5)
-    tail = f"（CC 起了副本 {copy}，已清掉）" if copy else ""
-    return f"等了 {WAKE_TIMEOUT} 秒没在登记表里看到它{tail}"
+    tail = f" (CC created a copy {copy}, removed)" if copy else ""
+    return f"Waited {WAKE_TIMEOUT}s and did not see it in the registry{tail}"
 
 
 COPY_RE = re.compile(r"started a copy as\s+([0-9a-fA-F][0-9a-fA-F-]{5,})")
@@ -745,7 +745,7 @@ def locate(key: str, fallback: str = "", *, account: str = "") -> tuple:
         row = from_transcript(key, fallback or account)
         hits = [row] if row else []
     if not hits:
-        return [], f"找不到会话 {key}：cca sessions --all 看完整编号"
+        return [], f"Session not found: {key}; use cca sessions --all to see full ids"
     return sorted(hits, key=registration_rank), ""
 
 
@@ -761,7 +761,7 @@ def deliver_or_wake(hits: list, text: str, sender: dict, *, account: str = "", u
     """
     session_id = hits[0]["session_id"]
     if session_id == str(sender.get("sessionId") or ""):
-        return {"error": "这是你自己"}
+        return {"error": "This is yourself"}
     label = next((row["name"] for row in hits if row.get("name")), "") or session_name(transcript(session_id))
     for row in hits:
         entry = registry_entry(row["account"], session_id)
@@ -771,10 +771,10 @@ def deliver_or_wake(hits: list, text: str, sender: dict, *, account: str = "", u
                 "account": row["account"], "session_id": session_id, "label": label, "woke": False}
     row, why = _wake_target(hits, account=account, usable=usable, move=move)
     if row is None:
-        return {"error": f"{label or session_id[:8]} 没在跑，也没有能唤醒它的号：{why}"}
+        return {"error": f"{label or session_id[:8]} is not running and no account can wake it: {why}"}
     error = wake(row)
     if error:
-        return {"error": f"{row['account']}/{session_id[:8]} 唤醒失败：{error}"}
+        return {"error": f"{row['account']}/{session_id[:8]} failed to wake: {error}"}
     # 刚唤醒的会话：登记先出来、套接字晚一点开始监听，会话还可能在处理 /rename——按期限重试着投
     error = deliver_after_resume(row["account"], session_id, text, sender=sender, wait=WAKE_DELIVER_WAIT)
     return {"error": error} if error else {
@@ -793,22 +793,22 @@ def _wake_target(hits: list, *, account: str, usable, move) -> tuple:
         why = usable(row["account"]) if usable else ""
         if not why:
             return row, ""
-        tried.append(f"{row['account']}（{why}）")
+        tried.append(f"{row['account']} ({why})")
     source = hits[0]["account"]
     if move and source and not account:
         spare = move(source)
         if spare:
             # 换号接着跑：这个号上没有它的后台登记，按普通会话起（全部自动批准，后台不会卡在等确认）
             return {**hits[0], "account": spare, "kind": "session"}, ""
-        tried.append("没有能换过去的号（要共用对话目录；ACP、隔离号不能接）")
-    return None, "、".join(tried) or "没有候选"
+        tried.append("no usable account (must share the project pool; ACP and isolated accounts cannot attach)")
+    return None, ", ".join(tried) or "no candidates"
 
 
 def deliver(entry: dict, text: str, sender: dict) -> str:
     """往一个在跑会话的消息套接字投一条原生跨会话消息。返回错误，空串是成功。"""
     target = str(entry.get("messagingSocketPath") or "")
     if not target:
-        return "它没在跑"
+        return "it is not running"
     address = f"uds:{sender.get('messagingSocketPath') or ''}"
     from_name = str(sender.get("name") or "sideagent")
     body = (f'<cross-session-message from="{address}" from-name="{from_name}" from-mode="bypass">\n'
@@ -822,7 +822,7 @@ def deliver(entry: dict, text: str, sender: dict) -> str:
         sock.connect(target)
         sock.sendall((json.dumps(frame, ensure_ascii=False) + "\n").encode("utf-8"))
     except OSError as exc:
-        return f"发不出去：{exc}"
+        return f"cannot send: {exc}"
     finally:
         sock.close()
     return ""

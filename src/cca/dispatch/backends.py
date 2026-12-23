@@ -106,17 +106,17 @@ class ProcessBackend(Backend):
         # 先把在跑的任务记成 stopped，再停进程：后台线程随后拿到“连接断了”也不会盖掉
         jobs.mark_stopped(name)
         sideagent._stop([name])  # noqa: SLF001
-        return f"{name}: 已停"
+        return f"{name}: stopped"
 
     def interrupt(self, name: str) -> str:
         reply = sideagent.interrupt(name)
         if reply and not reply.get("busy"):
-            return f"{name}: 它这会儿闲着，没有要打断的"
+            return f"{name}: it is idle; nothing to interrupt"
         # 先记 interrupted：后台线程随后拿到这一轮的结果，也不会改回 finished
         jobs.mark_running(name, "interrupted")
         if not reply:
-            return f"{name}: 已发打断（旧版本进程，不回确认）；这条任务记成 interrupted"
-        return f"{name}: 已打断这一轮，进程还在，可以接着发；这条任务记成 interrupted"
+            return f"{name}: interrupt sent (old version did not acknowledge); job marked interrupted"
+        return f"{name}: interrupted this turn; process is still alive and can continue; job marked interrupted"
 
 
 class AttachedBackend(Backend):
@@ -143,11 +143,11 @@ class AttachedBackend(Backend):
         return self.status(name)
 
     def stop(self, name: str) -> str:
-        return (f"{name} 是挂上的原生后台会话，不归 sideagent 停；"
-                "要停用 claude stop <编号>，只从本会话的面板拿掉用 sideagent_detach")
+        return (f"{name} is an attached native background session, not owned by sideagent; "
+                "stop it with claude stop <id>; remove it from this session's panel with sideagent_detach")
 
     def interrupt(self, name: str) -> str:
-        return f"{name} 是挂上的原生后台会话，打断不了；要停用 claude stop，要拿掉用 sideagent_detach"
+        return f"{name} is an attached native background session and cannot be interrupted; stop it with claude stop or remove it with sideagent_detach"
 
     def sync(self, name: str, *, summarize: bool = False) -> dict:
         state = attach.sync_one(name)

@@ -80,7 +80,7 @@ class AdviseTest(unittest.TestCase):
         result = self.advise([plan_row("glm", 97, 20), row("b001", 0, 0)], account="glm")
         self.assertTrue(result["warn"])
         self.assertEqual(result["target"], "b001")
-        self.assertIn("5 小时额度已用 97%", result["text"])
+        self.assertIn("5-hour usage is 97%", result["text"])
 
     def test_account_with_reset_cards_goes_first(self):
         """谁的额度最先作废先用谁：快到期的卡（要撞到额度才能用）和快重置的周额度一起比早晚；
@@ -97,10 +97,10 @@ class AdviseTest(unittest.TestCase):
         ranked = quota_hint.ranked_targets(rows, "b004", limits=quota_hint.thresholds(),
                                            shares=everyone_shares, now=time.time())
         self.assertEqual([r["profile"] for r in ranked], ["b003", "b002", "b005", "b001"])
-        self.assertIn("重置卡快到期", quota_hint.target_why(ranked[0], quota_hint.thresholds(), time.time()))
-        self.assertIn("周额度较早重置", quota_hint.target_why(rows[4], quota_hint.thresholds(), time.time()))
+        self.assertIn("reset card expires soon", quota_hint.target_why(ranked[0], quota_hint.thresholds(), time.time()))
+        self.assertIn("weekly quota resets earlier", quota_hint.target_why(rows[4], quota_hint.thresholds(), time.time()))
 
-        # 余量优先于卡：快满的有卡号排在余量充足的没卡号后面
+        # 余量优先于卡：快满的有卡号排在plenty of capacity的没卡号后面
         tight = cards(row("b006", 90, 30, seven_in=100), days=7)
         ranked = quota_hint.ranked_targets([row("b004", 97, 20), tight, row("b007", 5, 10, seven_in=100)], "b004",
                                            limits=quota_hint.thresholds(), shares=everyone_shares, now=time.time())
@@ -119,8 +119,8 @@ class AdviseTest(unittest.TestCase):
         result = self.advise(rows)
         self.assertTrue(result["warn"])
         self.assertIn(result["target"], {"b002", "b001"})     # 后台会话会在前几个里分散
-        self.assertIn(f"cca 会把会话换到 {result['target']}", result["text"])
-        self.assertIn("5 小时额度已用 97%", result["text"])
+        self.assertIn(f"After this turn cca will switch the session to {result['target']}", result["text"])
+        self.assertIn("5-hour usage is 97%", result["text"])
         self.assertIn("`cca handoff --stay`", result["text"])
         self.assertTrue(result["key"].startswith("b004:five_hour:"))
 
@@ -163,7 +163,7 @@ class AdviseTest(unittest.TestCase):
 
     def test_weekly_window_also_counts(self):
         result = self.advise([row("b004", 10, 98), row("b001", 0, 0)])
-        self.assertIn("7 天额度已用 98%", result["text"])
+        self.assertIn("7-day usage is 98%", result["text"])
         self.assertIn(":seven_day:", result["key"])
 
     def test_weekly_window_waits_until_98(self):
@@ -172,12 +172,12 @@ class AdviseTest(unittest.TestCase):
         self.assertTrue(self.advise([row("b004", 95, 10), row("b001", 0, 0)])["warn"])
 
     def test_roomy_target_beats_earlier_weekly_reset(self):
-        """b003 周额度最早重置但已用 89%（离 98% 只差 9 个点）：一批会话搬过去很快又要搬，排到余量充足的后面。"""
+        """b003 周额度最早重置但已用 89%（离 98% 只差 9 个点）：一批会话搬过去很快又要搬，排到plenty of capacity的后面。"""
         rows = [row("b005", 46, 98), row("b003", 16, 89, seven_in=60), row("005", 9, 34, seven_in=80),
                 row("b004", 6, 38, seven_in=120)]
         result = self.advise(rows, account="b005")
         self.assertIn(result["target"], {"005", "b004"})
-        self.assertIn("余量充足", result["text"])
+        self.assertIn("plenty of capacity", result["text"])
 
     def test_batch_is_packed_by_load_not_piled_on_one_account(self):
         """一批会话依次换号：周额度先重置的号先接，接到每条分不到 MIN_SHARE 个点就轮到下一个（不再 9 条挤一个号）。"""
@@ -232,7 +232,7 @@ class AdviseTest(unittest.TestCase):
         rows = [row("b005", 46, 98), row("b003", 16, 89, seven_in=60), row("b004", 85, 20, seven_in=120)]
         result = self.advise(rows, account="b005")
         self.assertEqual(result["target"], "b003")
-        self.assertIn("余量都不多", result["text"])
+        self.assertIn("all accounts have low capacity", result["text"])
 
     def test_target_judged_by_each_windows_own_threshold(self):
         """目标号的周额度 96% 还没到 98%，能当目标；5 小时 96% 已过 95%，不能。"""
@@ -242,9 +242,9 @@ class AdviseTest(unittest.TestCase):
     def test_no_target_keeps_working_and_asks_user_for_wake(self):
         result = self.advise([row("b004", 97, 20), row("b001", 99, 10)])
         self.assertEqual(result["target"], "")
-        self.assertIn("没有可换的号：接着做就行", result["text"])
+        self.assertIn("no account to switch to: keep working", result["text"])
         # 撞墙后叫醒由常驻的 watchdog 排（wake），不用模型去转告用户
-        self.assertIn("撞墙停下后 cca 会在额度重置后叫醒它", result["text"])
+        self.assertIn("if it hits the limit, cca will wake it after the quota resets", result["text"])
         self.assertNotIn("--stay", result["text"])
 
     def test_account_without_usage_data_is_not_recommended(self):
@@ -264,20 +264,20 @@ class AdviseTest(unittest.TestCase):
         renewed["usage"]["windows"]["five_hour"]["reset_passed"] = True
         result = self.advise([row("b004", 97, 20), renewed])
         self.assertEqual(result["target"], "b001")
-        self.assertIn("5 小时已用 0%", result["text"])
+        self.assertIn("5-hour used 0%", result["text"])
 
     def test_interactive_session_tells_user_instead(self):
         result = self.advise([row("b004", 97, 20), row("b001", 0, 0)], kind="interactive")
-        self.assertIn("交互会话", result["text"])
+        self.assertIn("interactive session", result["text"])
         self.assertIn("cca b001 --resume s-full-id", result["text"])
         self.assertNotIn("--current", result["text"])
         self.assertNotIn("--stay", result["text"])
 
     def test_background_text_is_a_notice_with_the_stay_escape(self):
         result = self.advise([row("b004", 97, 20), row("b001", 0, 0)])
-        self.assertIn("这一轮结束后 cca 会把会话换到 b001", result["text"])
-        self.assertIn("编号、名字不变，后台任务会停掉，续上后会收到通知", result["text"])
-        self.assertIn("如果这一轮就收尾、之后没活了，运行 `cca handoff --stay` 留在本号", result["text"])
+        self.assertIn("After this turn cca will switch the session to b001", result["text"])
+        self.assertIn("same session id and name; background tasks stop and you will be notified after resume", result["text"])
+        self.assertIn("If this turn finishes the work and nothing remains, run `cca handoff --stay` to stay on this account.", result["text"])
         self.assertNotIn("cca handoff b001 --current", result["text"])
 
     def test_threshold_is_configurable(self):
@@ -600,7 +600,7 @@ class RequestStayTest(unittest.TestCase):
         code, request, said = self.stay(["--stay"], entry={"kind": "interactive"})
         self.assertEqual(code, 0)
         request.assert_not_called()
-        self.assertIn("交互会话", said[0])
+        self.assertIn("interactive session", said[0])
 
     def test_stay_without_quota_data_says_it_will_not_take_effect(self):
         _code, _request, said = self.stay(["--stay"], windows={})

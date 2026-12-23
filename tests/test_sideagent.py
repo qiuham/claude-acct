@@ -128,7 +128,7 @@ class EventTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             printer.feed(b'{"type":"stream_event","event":{"type":"content_block_start",'
                          b'"content_block":{"type":"tool_use","name":"Bash"}}}')
-        self.assertIn("→ 工具 Bash", out.getvalue())
+        self.assertIn("-> tool Bash", out.getvalue())
 
 
 class CallerDirTest(unittest.TestCase):
@@ -756,7 +756,7 @@ class ShutdownNotifyTest(_ServerCase):
         self.server._finish_open()  # noqa: SLF001
         [text] = self.notices()
         self.assertIn("failed", text)
-        self.assertIn("claude 进程退出了", text)
+        self.assertIn("claude process exited", text)
 
     def test_queued_jobs_are_notified_too(self):
         self.server.queue.extend([(None, "第二件", True, "j2", True), (None, "不用回报", False, "j3", True)])
@@ -872,7 +872,7 @@ class SettleDeadTest(_ServerCase):
         roster.add({"session": "会话-1", "pid": 0, "proc_start": ""}, "ds#dead", "spawned")
         taken = inbox.take(["会话-1"], 1)
         self.assertEqual(len(taken), 1)
-        self.assertIn("进程没了", taken[0]["notice"]["text"])
+        self.assertIn("process disappeared", taken[0]["notice"]["text"])
         self.assertTrue(sideagent._read_state("ds#dead").get("finished_at"))  # noqa: SLF001
         self.assertEqual(inbox.take(["会话-1"], 1), [])
 
@@ -968,7 +968,7 @@ class InjectServerTest(_ServerCase):
         self.server._note_control(json.dumps(  # noqa: SLF001
             {"type": "command_lifecycle", "command_uuid": "u1", "state": "started"}))
         self.assertTrue(self.server.injected["u1"]["started"])
-        self.assertIn("TASK （插话）插一句", self.server.progress.read_text(encoding="utf-8"))
+        self.assertIn("TASK (interjection) 插一句", self.server.progress.read_text(encoding="utf-8"))
         # 并进了这一轮：这一轮结束不再另开一轮
         self.server._forward(None, json.dumps({"type": "result", "result": "好"}) + "\n")  # noqa: SLF001
         self.assertFalse(self.server.busy)
@@ -1168,7 +1168,7 @@ class AskTest(unittest.TestCase):
         with self.assertRaises(sideagent.SideagentError) as caught:
             sideagent.ask("ds#t1", "干活", 5)
         thread.join(2)
-        self.assertIn("连接断了", str(caught.exception))
+        self.assertIn("connection closed", str(caught.exception))
 
     def test_interrupted_result(self):
         thread = self.serve([{"type": "result", "result": "停在这", "cca_interrupted": True}])
@@ -1268,7 +1268,7 @@ class CallerByPidTest(_ServerCase):
         sock, server = self.listen("c.sock")
         self.entry(5000, "会话-1", sock, start="s2")
         self.server._notify_main("")  # noqa: SLF001
-        self.assertIn("没有写任何文字结论", self.received(server)["message"]["content"])
+        self.assertIn("without any final text", self.received(server)["message"]["content"])
 
     def test_pid_reused_by_another_program_is_not_the_owner(self):
         self.server.owner = {"pid": 4242, "proc_start": "s1", "session": "会话-1"}
@@ -1408,7 +1408,7 @@ class NotificationTest(_ServerCase):
         self.assertIn("<result>一共 25 个 &lt;py&gt;</result>", text)
         self.assertIn("<usage><subagent_tokens>12345</subagent_tokens><tool_uses>3</tool_uses>"
                       "<duration_ms>4200</duration_ms></usage>", text)
-        self.assertIn("sideagent_send 发给 ds#t1", text)
+        self.assertIn("send with sideagent_send to ds#t1", text)
 
     def test_failed_notification(self):
         with mock.patch.dict("os.environ", {"CCA_DESCRIPTION": "", "CCA_LABEL": "查日志"}):
@@ -1531,7 +1531,7 @@ class CallerLostTest(CallerByPidTest):
 
     def test_lost_caller_still_records_notifies_and_exits(self):
         ours, main = self.start_turn(keep=False)
-        ours.close()   # MCP 服务重启：等结果的连接断了
+        ours.close()   # MCP 服务重启：等结果的connection closed
         self.finish()
         # 1. 任务记成完成，带正文
         job = self.job()

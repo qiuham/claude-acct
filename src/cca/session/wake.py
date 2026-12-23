@@ -31,7 +31,7 @@ from pathlib import Path
 from cca.errors import die, note, say
 from cca.paths import accounts_root
 
-NUDGE = "额度已重置，继续刚才没做完的事。"
+NUDGE = "Usage limit has reset; continue the unfinished work."
 # 一轮里所有「重开后等套接字登记再投话」共用的等待预算（每条的上限是 attach.REGISTER_WAIT）；
 # 常驻进程（watchdog）每轮都要调，不能让几条起不来的会话把一轮拖几分钟。用完的各试一次，
 # 没送到的留在 state 里，下一轮见它闲着就直接发话。

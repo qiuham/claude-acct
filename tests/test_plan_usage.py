@@ -180,7 +180,7 @@ class DisplayTest(unittest.TestCase):
             entry = accounts_api._account_entry(row)  # noqa: SLF001
         self.assertEqual((entry["five_hour_used"], entry["seven_day_used"]), ("100%", "20%"))
         self.assertFalse(entry["usable"])
-        self.assertIn("套餐额度用满", entry["why"])
+        self.assertIn("plan quota full", entry["why"])
 
     def test_coding_plan_api_entry_kind(self):
         base = {"profile": "glm", "kind": "api", "family": "GLM", "model": "glm-5.4",
@@ -193,7 +193,7 @@ class DisplayTest(unittest.TestCase):
             gateway = accounts_api._account_entry({**base, "profile": "gpt", "family": "GPT",  # noqa: SLF001
                                                    "base_url": "https://gateway.example.com:8080"})
         self.assertEqual((plan["kind"], key["kind"], gateway["kind"]),
-                         ("api 套餐", "api 按量", "api 套餐"))
+                         ("api plan", "api pay-as-you-go", "api plan"))
         self.assertTrue(plan["usable"])
         self.assertTrue(key["usable"])
 

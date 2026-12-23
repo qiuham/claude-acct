@@ -153,7 +153,7 @@ def settle_one(name: str, session: str) -> bool:
     for job in core.jobs_of(record):
         if job.get("state") != "running" or job.get("noticed"):
             continue
-        error = "sideagent 的进程没了（被强杀或机器重启），这件活没做完"
+        error = "sideagent process disappeared (killed or machine restarted); the job did not finish"
         finalize(name, str(job.get("id") or ""), session=session, status="failed", settle=True,
                  notice={"text": notification_text(name, title, status="failed", error=error),
                          "instance_name": name, "caller_agent": str(state.get("caller_agent") or "")})
@@ -238,8 +238,8 @@ def notification_text(name: str, title: str, *, status: str, text: str = "",  # 
                       usage: dict | None = None, error: str = "") -> str:
     """照 Claude Code 子代理的完成通知（task-notification）写：编号、状态、一句摘要、结果、用量。"""
     word = f"failed: {error or 'Unknown error'}" if status == "failed" else _WORDS.get(status, status)
-    note = (f"每次它停下来都会回报一次。要接着问它，用 sideagent_send 发给 {name}"
-            "（它退出了也能接着，上下文还在）。")
+    note = (f"It reports each time it stops. To follow up, send with sideagent_send to {name}"
+            " (it can resume with context even after exiting).")
     parts = ["<task-notification>", f"<task-id>{name}</task-id>", f"<status>{status}</status>",
              f"<summary>{_escape(f'Agent {chr(34)}{title or name}{chr(34)} {word}')}</summary>",
              f"<note>{_escape(note)}</note>"]

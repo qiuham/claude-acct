@@ -269,7 +269,7 @@ class TellTest(unittest.TestCase):
     def test_not_running_says_so(self):
         with mock.patch.object(sideagent, "_read_state", return_value={"account": "003", "session_id": "s"}), \
              mock.patch.object(native, "registry_entry", return_value={}):
-            self.assertIn("没在跑", attach.tell("003#bg-x", "hi", {}))
+            self.assertIn("is not running", attach.tell("003#bg-x", "hi", {}))
 
 
 ROWS = (
@@ -297,7 +297,7 @@ if __name__ == "__main__":
 
 
 class PickerTest(unittest.TestCase):
-    """挂上挑选框的数据：默认只列没在跑的、不列自己、带上最后一句和是否已挂上。"""
+    """挂上挑选框的数据：默认只列is not running的、不列自己、带上最后一句和是否已挂上。"""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -395,17 +395,17 @@ class CardTest(unittest.TestCase):
     def test_card_has_rounds_and_path_without_recap(self):
         self.write([self.ask("做 A"), self.say("A 做完了")])
         text = attach.card("s1", account="003", title="任务")
-        self.assertIn("挂上了 003/s1「任务」", text)
-        self.assertNotIn("回顾：", text)
-        self.assertIn("  问：做 A", text)
-        self.assertIn("  答：A 做完了", text)
-        self.assertTrue(text.endswith(f"对话记录：{self.path}"))
+        self.assertIn('Attached 003/s1 "任务"', text)
+        self.assertNotIn("Recap:", text)
+        self.assertIn("  Q: 做 A", text)
+        self.assertIn("  A: A 做完了", text)
+        self.assertTrue(text.endswith(f"\nTranscript: {self.path}"))
 
     def test_card_is_capped(self):
         self.write([r for i in range(5) for r in (self.ask("问" * 500), self.say("答" * 500))])
         with mock.patch.object(attach, "ATTACH_CARD_TOTAL_CHARS", 400):
             text = attach.card("s1", account="003")
-        self.assertLessEqual(len(text.split("\n对话记录：")[0]), 401)
+        self.assertLessEqual(len(text.split("\nTranscript:")[0]), 401)
 
 
 class AskTextTest(unittest.TestCase):
@@ -425,7 +425,7 @@ def _row(account: str, state: str, started: float, *, running: bool = False, kin
 
 
 class MessageTest(unittest.TestCase):
-    """sideagent_send {session}：不挂上，自动找它现在挂的号；没在跑就唤醒再送。"""
+    """sideagent_send {session}：不挂上，自动找它现在挂的号；is not running就唤醒再送。"""
 
     SENDER = {"sessionId": "me-0000", "messagingSocketPath": "/me.sock",  # noqa: RUF012 - 只读夹具
               "name": "train", "account": "b004"}
@@ -498,29 +498,29 @@ class MessageTest(unittest.TestCase):
 
     def test_nowhere_to_wake_explains_why(self):
         result, woke, sent = self.send([_row("001", "done", 9)], usable=lambda name: "额度用满，等重置")
-        self.assertIn("001（额度用满，等重置）", result["error"])
-        self.assertIn("没有能换过去的号", result["error"])
+        self.assertIn("001 (额度用满，等重置)", result["error"])
+        self.assertIn("no usable account", result["error"])
         self.assertEqual((woke, sent), ([], []))
 
     def test_explicit_account_does_not_fall_back(self):
         result, woke, _ = self.send([_row("001", "done", 9)], account="001",
                                     usable=lambda name: "额度用满，等重置")
-        self.assertIn("001（额度用满，等重置）", result["error"])
+        self.assertIn("001 (额度用满，等重置)", result["error"])
         self.assertNotIn("b004", result["error"])
         self.assertEqual(woke, [])
 
     def test_wake_failure_is_reported(self):
         result, _, sent = self.send([_row("001", "done", 9)], wake_error="起不来")
-        self.assertIn("唤醒失败：起不来", result["error"])
+        self.assertIn("failed to wake", result["error"])
         self.assertEqual(sent, [])
 
     def test_refuses_myself_and_spawned_sideagents(self):
         mine = [{**_row("b004", "working", 1, running=True), "session_id": "me-0000"}]
         with mock.patch.object(native, "candidates", return_value=mine):
-            self.assertEqual(attach.message("me-0000", "hi", self.SENDER)["error"], "这是你自己")
+            self.assertEqual(attach.message("me-0000", "hi", self.SENDER)["error"], "This is yourself")
         with mock.patch.object(native, "candidates", return_value=[_row("ds", "done", 1)]), \
              mock.patch.object(attach, "_spawned_owner", return_value="cca-skill"):
-            self.assertIn("派出的 sideagent", attach.message("enhance-pure", "hi", self.SENDER)["error"])
+            self.assertIn("started by", attach.message("enhance-pure", "hi", self.SENDER)["error"])
 
     def test_mcp_send_with_session_does_not_attach(self):
         entry = {"sessionId": "me-0000", "messagingSocketPath": "/me.sock", "name": "train", "pid": 1}
@@ -530,7 +530,7 @@ class MessageTest(unittest.TestCase):
                  "account": "b002", "session_id": SID, "label": "enhance-pure", "woke": True}) as sent, \
              mock.patch.object(attach, "attach") as attached:
             reply = mcp_sideagent._tool_send({"session": "enhance-pure", "message": "hi"})  # noqa: SLF001
-        self.assertIn("b002/3339d1d0（enhance-pure）没在跑，已唤醒并送到", reply)
+        self.assertIn("b002/3339d1d0 (enhance-pure): was not running; woke and delivered", reply)
         self.assertEqual(sent.call_args.args[2]["account"], "b004")
         attached.assert_not_called()
 
@@ -574,7 +574,7 @@ class NarrowByNameTest(unittest.TestCase):
     def test_several_live_is_still_ambiguous(self):
         rows, why = native.narrow_by_name([self.row("a-1", "002", running=True), self.row("b-2", "004", running=True)])
         self.assertEqual(rows, [])
-        self.assertIn("都在跑", why)
+        self.assertIn("running", why)
 
 
 class LabelNameTest(unittest.TestCase):

@@ -85,7 +85,7 @@ class WakeTargetTest(unittest.TestCase):
         row, why = native._wake_target([{"account": "", "session_id": "s"}], account="",  # noqa: SLF001
                                        usable=lambda n: asked.append(n) or "", move=lambda n: asked.append(n) or "")
         self.assertEqual((row, asked), (None, []))
-        self.assertEqual(why, "没有候选")
+        self.assertEqual(why, "no candidates")
 
 
 if __name__ == "__main__":

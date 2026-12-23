@@ -336,7 +336,8 @@ def _cli_version() -> str:
     exe = shutil.which("claude")
     if not exe:
         return ""
-    env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL", "TZ") if key in os.environ}
+    env = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
+    env.update({"LANG": "en_US.UTF-8", "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1"})
     try:
         r = subprocess.run(  # noqa: S603 - exe 来自 shutil.which("claude")，不是外部输入
             [exe, "--version"], capture_output=True, text=True, timeout=AGENTS_TIMEOUT, stdin=subprocess.DEVNULL,

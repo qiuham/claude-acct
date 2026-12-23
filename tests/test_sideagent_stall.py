@@ -67,7 +67,7 @@ class ApiRetryTest(unittest.TestCase):
 
     def test_status_code_is_recorded_and_shown(self):
         self.server._note_progress(_retry(attempt=2, status=504))  # noqa: SLF001
-        text = "API 没回应：504 网关超时，第 2/10 次重试"
+        text = "API not responding: 504 gateway timeout, retry 2/10"
         self.assertEqual(self.state()["api_retry"], text)
         self.assertIn("RETRY " + text, self.server.progress.read_text(encoding="utf-8"))
         sideagent._write_state("gem#t1", {**self.state(), "busy": True})  # noqa: SLF001
@@ -78,13 +78,13 @@ class ApiRetryTest(unittest.TestCase):
         sideagent._write_state("gem#t1", {**self.state(), "busy": True})  # noqa: SLF001
         with mock.patch.object(sideagent, "running", return_value=True):
             info = sideagent.status("gem#t1")
-        self.assertIn("504 网关超时", info["doing"])
-        self.assertIn("第 2/10 次重试", info["api_retry"])
+        self.assertIn("504 gateway timeout", info["doing"])
+        self.assertIn("retry 2/10", info["api_retry"])
 
     def test_first_byte_timeout_summary(self):
         line = _retry(attempt=1, status=None, no_response={"waited_ms": 184000, "retry_wait_ms": 599000})
         self.server._note_progress(line)  # noqa: SLF001
-        self.assertIn("首字节超时（等了 184 秒没有响应）", self.state()["api_retry"])
+        self.assertIn("first-byte timeout (no response after 184s)", self.state()["api_retry"])
 
     def test_cleared_by_normal_output(self):
         for line in (_line(type="assistant", message={"content": [{"type": "text", "text": "hi"}]}),
@@ -94,17 +94,17 @@ class ApiRetryTest(unittest.TestCase):
             self.server._note_progress(line)  # noqa: SLF001
             self.assertEqual(self.state()["api_retry"], "")
             sideagent._write_state("gem#t1", {**self.state(), "busy": True})  # noqa: SLF001
-            self.assertNotIn("API 没回应", sideagent.doing("gem#t1"))
+            self.assertNotIn("API not responding", sideagent.doing("gem#t1"))
 
     def test_subagent_stream_does_not_clear(self):
         self.server._note_progress(_retry())  # noqa: SLF001
         self.server._note_progress(_line(type="stream_event", parent_tool_use_id="t1",  # noqa: SLF001
                                          event={"type": "message_start", "message": {}}))
-        self.assertIn("API 没回应", self.state()["api_retry"])
+        self.assertIn("API not responding", self.state()["api_retry"])
 
     def test_malformed_numbers_do_not_kill_reader(self):
-        for attempt, limit, want in (("3/10", None, "第 0 次重试"), (float("inf"), "x", "第 0 次重试"),
-                                     (2, None, "第 2 次重试"), (2, 10, "第 2/10 次重试")):
+        for attempt, limit, want in (("3/10", None, "retry 0"), (float("inf"), "x", "retry 0"),
+                                     (2, None, "retry 2"), (2, 10, "retry 2/10")):
             line = _line(type="system", subtype="api_retry", attempt=attempt, max_retries=limit,
                          error_status=504, error="x")
             self.server._note_progress(line)  # noqa: SLF001
@@ -118,7 +118,7 @@ class ApiRetryTest(unittest.TestCase):
     def test_stale_retry_is_hidden_when_not_busy(self):
         self.server._note_progress(_retry())  # noqa: SLF001
         sideagent._write_state("gem#t1", {**self.state(), "busy": False})  # noqa: SLF001
-        self.assertNotIn("API 没回应", sideagent.doing("gem#t1"))
+        self.assertNotIn("API not responding", sideagent.doing("gem#t1"))
         with mock.patch.object(sideagent, "running", return_value=True):
             self.assertNotIn("api_retry", sideagent.status("gem#t1"))
 
@@ -137,15 +137,15 @@ class StallTextTest(unittest.TestCase):
 
     def test_without_retry_states_the_fact_only(self):
         text = self.server._stall_text(950)  # noqa: SLF001
-        self.assertEqual(text, "卡住了：950 秒没有任何输出，claude 进程没有动静")
+        self.assertEqual(text, "Stalled: no output for 950s; claude process is silent")
         self.assertNotIn("多半", text)
 
     def test_with_retry_reports_last_error(self):
         self.server._note_progress(_retry(attempt=3, status=504))  # noqa: SLF001
         text = self.server._stall_text(950)  # noqa: SLF001
-        self.assertIn("950 秒没有任何输出", text)
-        self.assertIn("504 网关超时", text)
-        self.assertIn("第 3/10 次重试", text)
+        self.assertIn("no output for 950s", text)
+        self.assertIn("504 gateway timeout", text)
+        self.assertIn("retry 3/10", text)
 
     def test_give_up_writes_it_and_clears_retry_state(self):
         self.server._note_progress(_retry())  # noqa: SLF001
@@ -153,9 +153,9 @@ class StallTextTest(unittest.TestCase):
         self.assertTrue(self.server._stalled())  # noqa: SLF001
         self.server._give_up()  # noqa: SLF001
         state = sideagent._read_state("gem#t2")  # noqa: SLF001
-        self.assertIn("504 网关超时", state["stalled"])
+        self.assertIn("504 gateway timeout", state["stalled"])
         self.assertEqual(state["api_retry"], "")
-        self.assertIn("STUCK 卡住了", self.server.progress.read_text(encoding="utf-8"))
+        self.assertIn("STUCK Stalled", self.server.progress.read_text(encoding="utf-8"))
 
     def test_not_stalled_under_threshold(self):
         self.server.last_output = time.time() - 400
@@ -173,7 +173,7 @@ class StallTextTest(unittest.TestCase):
         kwargs = notify.call_args.kwargs
         self.assertEqual(kwargs["status"], "failed")
         self.assertIn("API Error: 504", kwargs["error"])
-        self.assertIn("第 10/10 次重试", kwargs["error"])
+        self.assertIn("retry 10/10", kwargs["error"])
 
 
 class InterruptedTurnTest(unittest.TestCase):

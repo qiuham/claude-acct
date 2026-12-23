@@ -42,7 +42,7 @@ class AccountOffTest(unittest.TestCase):
         off.turn_off("gemini", "网关不可用")
         with self.assertRaises(sideagent.SideagentError) as caught:
             mcp_server._route("gemini")  # noqa: SLF001
-        self.assertIn("已停用", str(caught.exception))
+        self.assertIn("is disabled", str(caught.exception))
 
     def test_off_account_is_never_a_move_target(self):
         off.turn_off("b003", "")
@@ -55,7 +55,7 @@ class AccountOffTest(unittest.TestCase):
         with mock.patch("cca.account.store.read_api_key", return_value="k"):
             entry = accounts_api._account_entry(  # noqa: SLF001
                 {"profile": "gemini", "kind": "api", "provider": "generic", "family": "其他"})
-        self.assertEqual((entry["usable"], entry["why"]), (False, "已停用：网关不可用"))
+        self.assertEqual((entry["usable"], entry["why"]), (False, "Disabled: 网关不可用"))
 
 
 class MoveTargetTest(unittest.TestCase):
@@ -103,12 +103,12 @@ class BannedTest(unittest.TestCase):
         name = "banned1"
         self.addCleanup(off.turn_on, name)
         reason = accounts_api.note_banned(name, self.BAN)
-        self.assertIn("服务商停用", reason)
+        self.assertIn("Provider disabled", reason)
         self.assertIn("violation of Terms of Service", off.why(name))
         self.assertEqual(accounts_api.note_banned(name, "普通回答"), "")
         org = ("Your organization has disabled Claude subscription access for Claude Code · "
                "Use an Anthropic API key instead, or ask your admin to enable access")
-        self.assertIn("服务商停用", accounts_api.note_banned("banned2", org))
+        self.assertIn("Provider disabled", accounts_api.note_banned("banned2", org))
         off.turn_on("banned2")
 
     def test_off_switch_accepts_acp_accounts(self):

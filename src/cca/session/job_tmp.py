@@ -150,7 +150,8 @@ def _repair_worktrees_async(paths: list) -> None:
     if not paths:
         return
     src = Path(__file__).resolve().parents[2]
-    env = dict(os.environ)
+    from cca.accounts_api import child_env  # noqa: PLC0415 - 内部 helper 也不需要父会话代理/标记
+    env = child_env()
     env["PYTHONPATH"] = str(src) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     code = ("import sys\nfrom pathlib import Path\n"
             "from cca.session.job_tmp import _repair_worktrees\n"

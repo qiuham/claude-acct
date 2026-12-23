@@ -39,7 +39,7 @@ NEAR_FRESH_SECONDS = 120
 POLL_NEAR_SECONDS = 120
 POLL_FAR_SECONDS = 300
 POLL_API_SECONDS = 3600      # 按量 key 号不提醒；偶尔看一眼号有没有换就行
-WINDOW_LABELS = {"five_hour": "5 小时", "seven_day": "7 天"}
+WINDOW_LABELS = {"five_hour": "5-hour", "seven_day": "7-day"}
 FULL_PERCENT = 100
 SECONDS_PER_MINUTE = 60
 MINUTES_SHOWN = 90           # 超过这么多分钟改用小时说
@@ -284,33 +284,33 @@ def target_why(target: dict, limits: dict, now: float) -> str:
     from cca.api.usage import card_expiry, weekly_reset_key  # noqa: PLC0415
 
     if tier.is_key_row(target):
-        return "按量 key 号（套餐号不够用时才用）"
+        return "pay-as-you-go API key account (used only when plan accounts are insufficient)"
     windows = (target.get("usage") or {}).get("windows") or {}
     if not windows:
-        return "套餐号（额度查不到）"
+        return "plan account (usage unavailable)"
     weekly = weekly_reset_key(windows, now)
     cards = card_expiry(target, now)
     if cards < weekly:
-        reason = "重置卡快到期"
+        reason = "reset card expires soon"
     elif weekly < float("inf"):
-        reason = "周额度较早重置"
+        reason = "weekly quota resets earlier"
     else:
-        reason = "没有周额度重置时间"
+        reason = "no weekly reset time"
     if roomy(target, limits, now):
-        return f"余量充足、{reason}"
-    return f"各号余量都不多，这个号{reason}"
+        return f"plenty of capacity; {reason}"
+    return f"all accounts have low capacity; this account {reason}"
 
 
 def _until(seconds: float) -> str:
     minutes = int(max(0, seconds) // SECONDS_PER_MINUTE)
-    return f"约 {minutes} 分钟后" if minutes < MINUTES_SHOWN else f"约 {round(minutes / 60)} 小时后"
+    return f"in about {minutes} minutes" if minutes < MINUTES_SHOWN else f"in about {round(minutes / 60)} hours"
 
 
 def _percent(row: dict, key: str, now: float) -> str:
     """窗口已用多少：没有数据写「未知」，重置时刻已过的算 0%（已经重置了）。"""
     window = ((row.get("usage") or {}).get("windows") or {}).get(key)
     if not window:
-        return "未知"
+        return "unknown"
     live = live_window(window, now)
     return f"{int(live.get('percent') or 0)}%" if live else "0%"
 
@@ -336,18 +336,18 @@ def advise(account: str, session: str, *, rows: list, shares, kind: str) -> dict
         return {"account": account, "warn": False, "next_check_seconds": poll}
     resets = window.get("resets_at")
     percent = int(window.get("percent") or 0)
-    when = f"{format_clock(resets)} 重置（{_until((resets or now) - now)}）"
+    when = f"resets at {format_clock(resets)} ({_until((resets or now) - now)})"
     target = pick_target(rows, account, limits=limits, shares=shares, now=now)
     facts = ""
     if target is not None:
         why = target_why(target, limits, now)
         target_windows = (target.get("usage") or {}).get("windows") or {}
         if target_windows:
-            facts = (f"{target['profile']}（{why}，5 小时已用 {_percent(target, 'five_hour', now)}、"
-                     f"7 天已用 {_percent(target, 'seven_day', now)}）")
+            facts = (f"{target['profile']} ({why}; 5-hour used {_percent(target, 'five_hour', now)}, "
+                     f"7-day used {_percent(target, 'seven_day', now)})")
         else:
-            facts = f"{target['profile']}（{why}）"
-    used = f"{account} 的 {WINDOW_LABELS[name]}额度已用 {percent}%，{when}。"
+            facts = f"{target['profile']} ({why})"
+    used = f"{account} {WINDOW_LABELS[name]} usage is {percent}%, {when}."
     # 撞墙后要等到哪个点：到阈值的窗口里最晚重置的那个（两个都快满时，只等短窗口会再撞一次）
     wake_at = max(float(w.get("resets_at") or 0) for _key, w in at_limit(windows, limits, now))
     if kind == "cli":
@@ -362,35 +362,35 @@ def advise(account: str, session: str, *, rows: list, shares, kind: str) -> dict
 
 
 def _text_for_background(used: str, target, facts: str) -> str:
-    """给后台会话里的模型：告知式。到点由常驻的 cca watchdog 在这一轮结束时搬，模型只在不想搬时说一声。"""
-    head = f"【cca 额度提醒】本号 {used}"
+    """Message for the model in a background session: informational; watchdog switches after this turn."""
+    head = f"[cca quota hint] This account: {used}"
     if target is None:
-        return (f"{head}其它套餐号也没有余量，没有可换的号：接着做就行；"
-                "撞墙停下后 cca 会在额度重置后叫醒它。")
-    return (f"{head}这一轮结束后 cca 会把会话换到 {facts}"
-            "（编号、名字不变，后台任务会停掉，续上后会收到通知）。"
-            "如果这一轮就收尾、之后没活了，运行 `cca handoff --stay` 留在本号。")
+        return (f"{head} No other plan account has capacity, so there is no account to switch to: keep working; "
+                "if it hits the limit, cca will wake it after the quota resets.")
+    return (f"{head} After this turn cca will switch the session to {facts} "
+            "(same session id and name; background tasks stop and you will be notified after resume). "
+            "If this turn finishes the work and nothing remains, run `cca handoff --stay` to stay on this account.")
 
 
 def _text_for_interactive(account: str, session: str, used: str, target, facts: str) -> str:
-    """给交互会话里的模型：它换不了自己，转告人。"""
-    head = f"【cca 额度提醒】本号 {used}这是交互会话，cca 不能替它换号。"
+    """Message for the model in an interactive session: it cannot switch itself; tell the user."""
+    head = f"[cca quota hint] This account: {used} This is an interactive session; cca cannot switch it automatically."
     if target is None:
-        return f"{head}其它套餐号也没有余量，没有可换的号：接着做，撞墙后等 {account} 的额度重置。"
-    return (f"{head}剩下的活还多的话，告诉用户：可以退出后用 "
-            f"`cca {target['profile']} --resume {session or '<完整会话编号>'}` 在 {facts}接着聊。")
+        return f"{head} No other plan account has capacity, so there is no account to switch to: keep working and wait for {account} quota to reset if it hits the limit."
+    return (f"{head} If much work remains, tell the user: they can exit and resume with "
+            f"`cca {target['profile']} --resume {session or '<full session id>'}` on {facts}.")
 
 
 def _text_for_person(account: str, used: str, target, facts: str, *, full: bool) -> str:
-    """给终端里的人看：不在会话里，没有「本号」，命令写成显式的源号 → 目标号。"""
-    state = "这个号上的会话已经停下了。" if full else ""
-    wait = f"不换号也可以等重置后叫醒：`cca wake {account} --only=<编号>`。"
+    """Message for a person at the terminal (not inside a session)."""
+    state = " The session on this account has stopped." if full else ""
+    wait = f"You can also wait for reset and wake it: `cca wake {account} --only=<id>`."
     if target is None:
-        return f"{used}{state}其它套餐号也没有余量，只能等重置：`cca wake {account} --only=<编号>`。"
+        return f"{used}{state} No other plan account has capacity; wait for reset: `cca wake {account} --only=<id>`."
     dest = target["profile"]
     return (f"{used}{state}\n"
-            f"- 换号接着跑：首选 {facts}——`cca handoff {account} {dest} --only=<编号>`"
-            f"（在会话里也可以让它自己运行 `cca handoff {dest} --current`）。\n"
+            f"- Switch and continue: preferred {facts} -- `cca handoff {account} {dest} --only=<id>`"
+            f" (inside a session it can also run `cca handoff {dest} --current`).\n"
             f"- {wait}")
 
 
@@ -399,13 +399,13 @@ def overview(rows: list, *, shares) -> dict:
     now = time.time()
     ranked = ranked_targets(rows, "", limits=thresholds(), shares=shares, now=now)[:3]
     if not ranked:
-        text = "不在哪个号的会话里。现在没有两个窗口都还有余量的套餐号。看某个号：cca quota-hint <号>。"
+        text = "Not inside an account session. No plan account has capacity in both windows. Check an account: cca quota-hint <account>."
     else:
         first, rest = ranked[0], [row["profile"] for row in ranked[1:]]
-        text = (f"不在哪个号的会话里（看某个号：cca quota-hint <号>）。现在要换号的话，首选 {first['profile']}"
-                f"（{target_why(first, thresholds(), now)}，5 小时已用 {_percent(first, 'five_hour', now)}、"
-                f"7 天已用 {_percent(first, 'seven_day', now)}）"
-                + (f"，其次 {'、'.join(rest)}。" if rest else "。"))
+        text = (f"Not inside an account session (check an account: cca quota-hint <account>). To switch, preferred {first['profile']} "
+                f"({target_why(first, thresholds(), now)}; 5-hour used {_percent(first, 'five_hour', now)}, "
+                f"7-day used {_percent(first, 'seven_day', now)})"
+                + (f", then {', '.join(rest)}." if rest else "."))
     return {"account": "", "warn": False, "targets": [row["profile"] for row in ranked],
             "next_check_seconds": POLL_FAR_SECONDS, "text": text}
 

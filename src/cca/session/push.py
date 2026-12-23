@@ -1354,8 +1354,8 @@ def _stop_bg_all(*, force: bool) -> int:
 
 RESUME_BG_USAGE = "cca resume-bg [--dry-run]"
 # 停之前在跑的会话，续上后说这一句；挂着的只重新登记，不跑模型
-RESUME_BG_NUDGE = ("换了 workspace，接着刚才没做完的事。旧 workspace 里的后台进程（监控脚本、后台命令）"
-                   "都已经停了：先查一下进度，需要的重新挂上。")
+RESUME_BG_NUDGE = ("Workspace changed; continue the unfinished work. Background processes from the old workspace "
+                   "(monitors, background commands) have been stopped: check progress and restart what you still need.")
 
 
 def _read_stopped() -> dict:

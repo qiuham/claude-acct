@@ -31,7 +31,7 @@ def why(name: str) -> str:
     entry = read().get(name)
     if not isinstance(entry, dict):
         return ""
-    return str(entry.get("why") or "已停用")
+    return str(entry.get("why") or "Disabled")
 
 
 # 服务商停用了这个账号（封号）时，代理回的话里会有这些字样（小写比较）。碰到就自动停用并写明原因，
@@ -47,7 +47,7 @@ def banned_reason(text: str) -> str:
     if not any(marker in lowered for marker in BANNED_MARKERS):
         return ""
     first = " ".join(str(text).split())[:160]
-    return f"服务商停用了这个账号（自动识别，{time.strftime('%m-%d %H:%M')}）：{first}"
+    return f"Provider disabled this account (auto-detected, {time.strftime('%m-%d %H:%M')}): {first}"
 
 
 def _write(data: dict) -> None:
@@ -60,7 +60,7 @@ def _write(data: dict) -> None:
 
 def turn_off(name: str, reason: str) -> None:
     data = read()
-    data[name] = {"why": reason or "已停用", "at": int(time.time())}
+    data[name] = {"why": reason or "Disabled", "at": int(time.time())}
     _write(data)
 
 

@@ -67,23 +67,23 @@ def card(session_id: str, *, account: str = "", title: str = "", state: str = ""
     依次是：Claude Code 自己写的回顾（recap，只有人离开一阵再回来才有）、最近几轮问答的原话、
     对话记录的路径（要细节自己去翻）。轮数、每段字数、总字数在 config 里。
     """
-    lines = [f"挂上了 {account}/{session_id[:8]}「{title or '无标题'}」" + (f"（{state}）" if state else "")]
+    lines = [f"Attached {account}/{session_id[:8]} \"{title or 'untitled'}\"" + (f" ({state})" if state else "")]
     summary = accounts.recap(session_id)
     if summary:
-        lines.append("回顾：" + _clip(summary))
+        lines.append("Recap: " + _clip(summary))
     pairs = accounts.recent_rounds(session_id)
     if pairs:
-        lines.append(f"最近 {len(pairs)} 轮：")
+        lines.append(f"Recent {len(pairs)} round(s):")
         for ask, said in pairs:
-            lines.append("  问：" + _clip(ask, ATTACH_CARD_TURN_CHARS))
+            lines.append("  Q: " + _clip(ask, ATTACH_CARD_TURN_CHARS))
             if said:
-                lines.append("  答：" + _clip(said, ATTACH_CARD_TURN_CHARS))
+                lines.append("  A: " + _clip(said, ATTACH_CARD_TURN_CHARS))
     text = "\n".join(lines)
     if len(text) > ATTACH_CARD_TOTAL_CHARS:
         text = text[:ATTACH_CARD_TOTAL_CHARS] + "…"
     path = accounts.transcript(session_id) if session_id else None
     if path is not None:
-        text += f"\n对话记录：{path}"
+        text += f"\nTranscript: {path}"
     return text
 
 
@@ -181,7 +181,7 @@ def attach(key: str, owner: dict, *, account: str = "") -> dict:
         row = accounts.from_transcript(key, account or owner.get("account") or sideagent._owner_account())  # noqa: SLF001
         hits = [row] if row else []
     if not hits:
-        return {"error": f"找不到会话 {key}；不带参数调 sideagent_attach 看能挂上哪些"}
+        return {"error": f"Cannot find session {key}; call sideagent_attach without arguments to list attachable sessions"}
     hits, ambiguous = accounts.narrow_by_name(hits)
     if ambiguous:
         return {"error": f"{key} {ambiguous}"}
@@ -189,13 +189,13 @@ def attach(key: str, owner: dict, *, account: str = "") -> dict:
     row = min(hits, key=accounts.registration_rank)
     spawner = _spawned_owner(row["session_id"])
     if spawner:
-        return {"error": f"这是 {spawner} 派出的 sideagent，不能挂上"}
+        return {"error": f"This is a sideagent started by {spawner}; it cannot be attached"}
     entry = accounts.registry_entry(row["account"], row["session_id"])
     woke = False
     if not entry:
         error = accounts.wake(row)
         if error:
-            return {"error": f"{row['account']}/{row['id']} 接着跑失败：{error}"}
+            return {"error": f"{row['account']}/{row['id']} failed to resume: {error}"}
         woke = True
         entry = accounts.registry_entry(row["account"], row["session_id"])
     name = (_attached_name_for(row["session_id"])
@@ -260,7 +260,7 @@ def tell(name: str, text: str, sender: dict) -> str:
     state = sideagent._read_state(name)  # noqa: SLF001
     entry = accounts.registry_entry(str(state.get("account") or ""), str(state.get("session_id") or ""))
     if not entry.get("messagingSocketPath"):
-        return f"{name} 没在跑；用 sideagent_send {{session: ...}} 发，会自动唤醒"
+        return f"{name} is not running; use sideagent_send {{session: ...}} to wake and deliver"
     return accounts.deliver(entry, text, sender)
 
 
@@ -275,7 +275,7 @@ def message(key: str, text: str, sender: dict, *, account: str = "") -> dict:
         return {"error": found["error"]}
     spawner = _spawned_owner(found["hits"][0]["session_id"])
     if spawner:
-        return {"error": f"这是 {spawner} 派出的 sideagent，只能由它的主人追问"}
+        return {"error": f"This is a sideagent started by {spawner}; only its owner can follow up"}
     return accounts.wake_and_deliver(found["hits"], text, sender, account=account)
 
 

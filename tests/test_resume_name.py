@@ -172,7 +172,7 @@ class DeliverAfterResumeTest(NameTestCase):
     def test_waits_for_socket_then_gives_up_with_reason(self):
         self.registry = {"status": "idle"}
         error = native.deliver_after_resume("001", SID, "话", wait=3)
-        self.assertIn("还没出现", error)
+        self.assertIn("did not appear", error)
         self.assertEqual(self.delivered, [])
 
     def test_socket_appearing_late_still_delivers(self):
@@ -608,5 +608,5 @@ class WakeCopyTest(unittest.TestCase):
              mock.patch.object(native.time, "sleep"), \
              mock.patch.object(native.subprocess, "run", return_value=done):
             error = native.wake(row)
-        self.assertIn("副本 f18b423f", error)
+        self.assertIn("copy f18b423f", error)
         self.assertIn(("b008", ["stop", "f18b423f"]), ran)

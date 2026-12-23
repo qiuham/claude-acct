@@ -269,7 +269,7 @@ class QuotaTest(unittest.TestCase):
              mock.patch.object(acp, "discover", return_value=[name]):
             entry = next(one for one in accounts_api.accounts() if one["name"] == name)
         self.assertEqual((entry["family"], entry["usable"], entry["five_hour_used"]), ("Gemini", False, "100%"))
-        self.assertIn("额度用满", entry["why"])
+        self.assertIn("quota full", entry["why"])
         self.assertTrue(entry["kind"].startswith("acp"))
 
     def test_cca_ls_lists_acp_account(self):
@@ -366,7 +366,7 @@ class OneTurnTest(ServerCase):
         self.assertEqual(kinds, ["task", "think", "say", "result"])
         done = self.events(name)[-1]
         self.assertEqual((done["tokens_in"], done["tokens_out"]), (150, 20))
-        # 完成通知：经 inbox.finalize 存进主会话的收件箱（主会话没有套接字，推不到就留着）
+        # 完成通知：经 inbox.finalize 存进主会话的inbox（主会话没有套接字，推不到就留着）
         files = wait_for(lambda: list(inbox.session_dir(self.owner).glob(f"{inbox.key_of(name, 'job-1')}.json")))
         self.assertEqual(len(files), 1)
         notice = json.loads(files[0].read_text(encoding="utf-8"))
@@ -437,7 +437,7 @@ class OneTurnTest(ServerCase):
         self.assertEqual(sideagent._read_state(name)["summary"], "Writing a.txt")  # noqa: SLF001
 
     def test_readonly_instance_rejects_edits_and_starts_without_bypass(self):
-        """只读实例（sideagent_send readonly）：agy 不带 bypass 参数起，编辑类的权限请求回 reject_once。"""
+        """Read-only instance（sideagent_send readonly）：agy 不带 bypass 参数起，编辑类的权限请求回 reject_once。"""
         account = new_account()
         name = self.start(account, sideagent.readonly_args())
         result = sideagent.ask(name, "TOOL", WAIT)
@@ -471,8 +471,8 @@ class OneTurnTest(ServerCase):
         server.turn_usage = {}
         event = server._result_event("end_turn", time.time())  # noqa: SLF001
         self.assertTrue(event["is_error"])
-        self.assertIn("已把这个号停用", event["result"])
-        self.assertIn("服务商停用", off.why(account))
+        self.assertIn("cca disabled this account", event["result"])
+        self.assertIn("Provider disabled", off.why(account))
 
     def test_silent_turn_after_readonly_rejection_explains_itself(self):
         """agy 实测：被拒后直接结束这一轮、一个字不说。结果里写明拒了什么，派活的人不会拿到空回报。"""
@@ -481,7 +481,7 @@ class OneTurnTest(ServerCase):
         server.last_say = ""
         server.turn_rejected = ["edit File ../a.txt"]
         event = server._result_event("end_turn", time.time())  # noqa: SLF001
-        self.assertIn("只读实例", event["result"])
+        self.assertIn("Read-only instance", event["result"])
         self.assertIn("edit File ../a.txt", event["result"])
 
     def test_unknown_agent_request_gets_error_and_turn_finishes(self):
@@ -588,13 +588,13 @@ class ResumeTest(ServerCase):
         server = acp_server._AcpServer(name, str(Path.home()), 600, ["--resume", "nope"])  # noqa: SLF001
         with mock.patch.object(acp_server, "say") as said:
             server.run()
-        self.assertIn("续不上会话 nope", said.call_args[0][0])
+        self.assertIn("Cannot resume session nope", said.call_args[0][0])
         self.assertFalse(sideagent.running(name))
 
 
 class McpNotifyTest(ServerCase):
     def test_agent_reports_to_main_session_mid_turn(self):
-        """假代理照 mcpServers 起 cca 的 MCP 服务（实例模式），一轮中间调 sideagent_send：存进主会话收件箱。"""
+        """假代理照 mcpServers 起 cca 的 MCP 服务（实例模式），一轮中间调 sideagent_send：存进主会话inbox。"""
         account = new_account()
         name = self.start(account)
         result = sideagent.ask(name, "MCP:做到一半了", WAIT)
@@ -602,7 +602,7 @@ class McpNotifyTest(ServerCase):
         log = fake_log(account)
         self.assertEqual(next(entry["mcp_tools"] for entry in log if "mcp_tools" in entry), ["sideagent_send"])
         reply = next(entry for entry in log if "mcp_reply" in entry)
-        self.assertIn("收件箱", reply["mcp_reply"])
+        self.assertIn("inbox", reply["mcp_reply"])
         found = [json.loads(path.read_text(encoding="utf-8"))
                  for path in inbox.session_dir(self.owner).glob(f"{inbox.key_of(name, 'msg-')}*.json")]
         self.assertEqual(len(found), 1)

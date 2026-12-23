@@ -1685,7 +1685,7 @@ async function deliverNotice($, notice) {
   const agent = String(notice.caller_agent || '')
   if (agent) {
     try {
-      const sent = await $.session.send({ to: { agentId: agent }, text: `（来自 sideagent ${notice.name}）\n${text}` })
+      const sent = await $.session.send({ to: { agentId: agent }, text: `(From sideagent ${notice.name})\n${text}` })
       if (sent?.isDelivered) return true
     } catch {
       // 那个子代理不在了：退回主对话
@@ -1693,7 +1693,7 @@ async function deliverNotice($, notice) {
   }
   try {
     // 主对话不收（返回 drop）也算没送到：放回收件箱，下次再送
-    const got = await $.prompt.submit({ text: agent ? `（原本是给子代理 ${agent} 的）\n${text}` : text })
+    const got = await $.prompt.submit({ text: agent ? `(Originally for subagent ${agent})\n${text}` : text })
     return !got?.drop
   } catch {
     return false
@@ -2412,13 +2412,13 @@ async function onReceive($, e, next) {
   let sent = { isDelivered: false, reason: '' }
   try {
     sent = await $.session.send({ to: { agentId: owner.callerAgent },
-      text: `（来自 sideagent ${owner.name}）\n${innerText(String(e.text || ''))}` })
+      text: `(From sideagent ${owner.name})\n${innerText(String(e.text || ''))}` })
   } catch (error) {
     sent = { isDelivered: false, reason: String(error) }
   }
   if (sent.isDelivered) return { consumed: `转给子代理 ${owner.callerAgent}（sideagent ${owner.name}）` }
   // 转不到（那个子代理不在了）：退回主对话，说清原本是给谁的
-  return next({ ...e, text: `（原本是给子代理 ${owner.callerAgent} 的，它已经不在：${sent.reason || '没送到'}）\n${e.text}` })
+  return next({ ...e, text: `(Originally for subagent ${owner.callerAgent}, which is no longer here: ${sent.reason || 'not delivered'})\n${e.text}` })
 }
 
 // 跨会话消息外面那层的属性：cca-instance（我们自己的回报带）或 from="uds:<socket>"（它自己用 SendMessage 发的）

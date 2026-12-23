@@ -45,7 +45,7 @@ HTTP_SERVER_ERROR_MIN = 500
 def _parse_proxy(value: str) -> tuple:
     """把配置值翻成 ((代理或 None, 是否没配置), 是否明确表态)。
 
-    明确的直连（none/off/-/inherit）算表态；空或 builtin 算没配置，继续往外找。
+    none/off/-/inherit 算明确不注入（沿用环境代理）；空或 builtin 算没配置，继续往外找。
     """
     low = value.strip().lower()
     if low in PROXY_DISABLED or low == "inherit":
@@ -60,8 +60,8 @@ def proxy_settings(marker: dict | None = None, stored: str | None = None) -> tup
 
     优先级：号里存的代理 → `CCA_PROXY`（全局默认）。
     单号配置优先，所以设了全局代理后，个别号仍然可以走自己的地址。
-    返回的第二项为 True 表示"既没配也没显式说直连"——订阅号遇到这种要拒绝启动。
-    显式写 none/off/- 表示直连，第二项为 False。
+    返回的第二项为 True 表示"既没配也没显式表态"——订阅号遇到这种要拒绝启动。
+    显式写 none/off/-/inherit 表示不注入代理（沿用环境代理），第二项为 False。
 
     `stored` 是订阅号的代理文件内容；`marker` 是 API 号的清单（proxy 字段）。
     """
@@ -141,8 +141,9 @@ def parse_catalog(payload) -> list:
 def fetch_model_catalog(url: str, *, proxy: str | None = None) -> list:
     """拉一次目录。网络/超时/坏 JSON 一律返回 []（由调用方决定回退）。"""
     request = urllib.request.Request(url, headers={"accept": "application/json"})  # noqa: S310 - 地址来自配置或环境
-    handlers = {} if proxy is None else {"http": proxy, "https": proxy}
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(handlers))
+    handler = (urllib.request.ProxyHandler() if proxy is None
+               else urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    opener = urllib.request.build_opener(handler)
     try:
         with opener.open(request, timeout=8) as response:
             payload = json.loads(response.read().decode("utf-8", "replace"))
@@ -273,7 +274,7 @@ def _fetch_endpoint_models(base: str, headers: dict, proxy) -> tuple:
     """发一次 GET /v1/models，返回 `(ids, 原因)`；网络错误不外抛。"""
     request = urllib.request.Request(f"{base}/v1/models", headers=headers)  # noqa: S310 - 地址来自该号清单
     opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({} if proxy is None else {"http": proxy, "https": proxy})
+        urllib.request.ProxyHandler() if proxy is None else urllib.request.ProxyHandler({"http": proxy, "https": proxy})
     )
     try:
         with opener.open(request, timeout=MODELS_TIMEOUT) as response:
@@ -377,7 +378,7 @@ def probe_endpoint(marker: dict, name: str = "", *, with_key: bool = False) -> t
     request = urllib.request.Request(url, data=body, headers=headers)  # noqa: S310 - 地址来自该号清单
     proxy, _ = proxy_settings(marker, read_account_proxy(name))
     opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({} if proxy is None else {"http": proxy, "https": proxy})
+        urllib.request.ProxyHandler() if proxy is None else urllib.request.ProxyHandler({"http": proxy, "https": proxy})
     )
     try:
         with opener.open(request, timeout=8) as response:

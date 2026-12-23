@@ -137,7 +137,7 @@ class _SideagentServer:
         """起 claude 子进程。返回起没起来。ACP 后端换成起 ACP 代理（见 acp_server）。"""
         exe = shutil.which("claude")
         if not exe:
-            say("找不到 claude 可执行文件")
+            say("cannot find the claude executable")
             return False
         self._refresh_caller()
         note = self._report_prompt()
@@ -201,12 +201,12 @@ class _SideagentServer:
         if not self.caller_socket:
             return ""
         address = f"uds:{self.caller_socket}"
-        target = (f'主会话的名字 "{self.caller_name}"（不认名字时填 "{address}"）'
+        target = (f'the main session name "{self.caller_name}" (or "{address}" if not recognized)'
                   if self.caller_name else f'"{address}"')
-        return ("你是主会话派出来干活的 sideagent。干完这一轮，结果会自动交回主会话，"
-                "不用你另外发。要中途汇报或提问（例如卡住了要它拿主意、"
-                "发现了会影响它计划的问题、长任务的阶段进展），就用 SendMessage 工具，"
-                f"to 填{target}。第一行写清楚是什么事，少发，别刷屏。")
+        return ("You are a sideagent delegated work by the main session. Your final result this turn is returned automatically; "
+                "you do not need to send it separately. To report progress or ask a question mid-task (blocked and need a decision, "
+                "found something that changes the plan, long-task milestones), use the SendMessage tool with "
+                f"to={target}. Put the subject on the first line; keep messages short and infrequent.")
 
     def _summary_loop(self) -> None:
         """每 30 秒看一次：在忙、最近几步有变化，就让这个号的小模型写一句进度短语。"""
@@ -320,7 +320,7 @@ class _SideagentServer:
         if now != self.owner:
             # 主会话换了编号（继续、恢复）或重开成了新进程：归属跟过去，面板和 MCP 也认得它
             self._note_text(f"OWNER {self.owner['session'] or '?'} -> {now['session'] or '?'}"
-                            f"（进程 {self.owner['pid'] or '?'} -> {now['pid'] or '?'}）")
+                            f" (pid {self.owner['pid'] or '?'} -> {now['pid'] or '?'})")
             self.owner = now
             # 名单（sessions/<编号>.json）由主会话自己并到新编号，这里只改自己的 state.json
             self._update_state(owner_session=now["session"], owner_pid=now["pid"],
@@ -393,8 +393,8 @@ class _SideagentServer:
             self._read_own_identity()
         if not text and status == "completed":
             # 做完了也要说一声（以前跳过，主会话就一直等）。走到这里说明这一轮一句话都没说过
-            text = (f"这一轮结束了，但它没有写任何文字结论（调了 {self.turn_tool_uses} 次工具）。"
-                    "要结论可以再问它一句。")
+            text = (f"This turn ended without any final text (it called tools {self.turn_tool_uses} times). "
+                    "Ask it a follow-up if you need a conclusion.")
         # 每次投递前都现查：主会话可能换了编号、换了 socket，不能用起进程时记下的
         entry = self._refresh_caller()
         if not entry:
@@ -406,8 +406,8 @@ class _SideagentServer:
                   "caller_agent": os.environ.get("CCA_CALLER_AGENT") or ""}
         posted = inbox.finalize(self.name, job, session=session, status=status, notice=notice, settle=settle)
         if posted is None:
-            self._note_text(f"NOTIFY skip 这件活已经通知过（{job or '这一轮'}）" if session
-                            else "NOTIFY skip 不知道主会话是谁，没处存")
+            self._note_text(f"NOTIFY skip already notified ({job or 'this turn'})" if session
+                            else "NOTIFY skip unknown main session; nowhere to store")
             return
         # 主会话自己在退出（会话结束时 stop-owned 停它）：别往正在关的会话推，存着等它续上时面板来取
         if push and inbox.owner_ending_path(self.name).exists():
@@ -416,7 +416,7 @@ class _SideagentServer:
             self._note_text("NOTIFY ok")
             return
         # 推不到：通知留在收件箱，面板看到收件箱里有文件就来取
-        self._note_text(f"NOTIFY queued 主会话现在收不到，通知存在 {posted.parent}，等它来取")
+        self._note_text(f"NOTIFY queued main session unreachable; notice stored at {posted.parent}")
 
     def _read_claude(self) -> None:
         if self.process is None or self.process.stdout is None:
@@ -466,7 +466,7 @@ class _SideagentServer:
                     self.notify_turn = True
                     self.current_job = self.current_job or str(entry.get("job") or "")
                 self._note_event({"kind": "task", "text": entry["text"], "interject": True})
-                self._note_text(f"TASK （插话）{entry['text']}")
+                self._note_text(f"TASK (interjection) {entry['text']}")
             elif stage in ("completed", "cancelled", "failed"):
                 self.injected.pop(key, None)
 
@@ -540,7 +540,7 @@ class _SideagentServer:
         summary = api_error_summary(event)
         attempt = _safe_int(event.get("attempt"))
         limit = _safe_int(event.get("max_retries"))
-        text = f"API 没回应：{summary}，第 {_retry_ordinal(attempt, limit)} 次重试"
+        text = f"API not responding: {summary}, retry {_retry_ordinal(attempt, limit)}"
         self.api_retry = {"summary": summary, "attempt": attempt, "max": limit, "at": time.time()}
         self._note_event({"kind": "error", "text": text, "api_retry": True})
         self._note_text("RETRY " + text)
@@ -681,8 +681,8 @@ class _SideagentServer:
     def _note_result(self, event: dict) -> str:
         text = str(event.get("result") or "")
         if event.get("is_error") and accounts_api.note_banned(self.account, text):
-            text = (f"（{self.account} 被服务商停用：{text[:200]}。cca 已把这个号停用，不再往它派活；"
-                    f"换一个号重派。恢复用 cca set on {self.account}）")
+            text = (f"({self.account} was disabled by the provider: {text[:200]}. cca disabled this account and will not use it; "
+                    f"choose another account. Re-enable with cca set on {self.account})")
         usage = event.get("usage") or {}
         # 结果里的 usage 是整轮累计；没有就用流里自己数的
         tokens_in = core.usage_in(usage) or self.turn_in
@@ -815,7 +815,7 @@ class _SideagentServer:
         if target is not None:
             with suppress(OSError):
                 target.sendall((json.dumps({"type": "cca_held", "background": count}) + "\n").encode("utf-8"))
-        self._note_text(f"WAIT 后台还有 {count} 个任务在跑，做完再交结果")
+        self._note_text(f"WAIT {count} background task(s) still running; result will be delivered after they finish")
         self._update_state(waiting_background=count)
 
     def _release_held(self) -> None:
@@ -836,7 +836,7 @@ class _SideagentServer:
     def _forward(self, target: socket.socket | None, line: str) -> None:
         event, line = self._annotate(line)
         if self._foreign_result(event):
-            self._note_text("SKIP 这一轮的话还在排队，先出的这个结果不是它的")
+            self._note_text("SKIP a message is still queued for this turn; this result is not for it")
             return
         if self._should_hold(event):
             self._hold(event)
@@ -907,15 +907,15 @@ class _SideagentServer:
 
     def _failure_text(self, event: dict) -> str:
         """result 带 is_error：CC 自己放弃了这一轮。取它给的真实错误，附上最后一次 api_retry。"""
-        text = " ".join(str(event.get("result") or event.get("subtype") or "未知错误").split())[:300]
+        text = " ".join(str(event.get("result") or event.get("subtype") or "unknown error").split())[:300]
         retry = self.api_retry
         if retry is not None:
-            text += f"（最后一次 API 错误：{retry['summary']}，第 {_retry_ordinal(retry['attempt'], retry['max'])} 次重试）"
+            text += f" (last API error: {retry['summary']}, retry {_retry_ordinal(retry['attempt'], retry['max'])})"
         return text
 
     def _finish_job(self, job: str, event: dict) -> None:
         """调用方断了：照它本来要写的样子，把这一轮的结果记进任务记录。"""
-        self._note_text("CALLER lost 等结果的调用方断了，结果由 sideagent 自己记下")
+        self._note_text("CALLER lost waiting caller disconnected; sideagent recorded the result itself")
         if not job:
             return
         with suppress(OSError):
@@ -981,7 +981,7 @@ class _SideagentServer:
             dropped = list(self.injected.values())
             self.injected.clear()
         self._update_state(busy=False, turn_started=0)
-        self._report_dropped(dropped, status="failed", error="claude 没有处理这条插话")
+        self._report_dropped(dropped, status="failed", error="claude did not process this interjection")
         self._dispatch()
 
     def _report_dropped(self, entries: list, *, status: str, error: str = "") -> None:
@@ -1065,7 +1065,7 @@ class _SideagentServer:
             return
         with self.lock:
             if len(self.queue) >= core.QUEUE_LIMIT:
-                _reply_error(conn, "排队太多了，等前面的跑完再发")
+                _reply_error(conn, "Too many queued messages; wait for earlier ones to finish")
                 return
             # 只发不等的：不留连接，结果照样写进进度文件，界面自己看
             self.queue.append((None if detach else conn, text, notify, job, keep))
@@ -1098,7 +1098,7 @@ class _SideagentServer:
         except OSError:
             with self.lock:
                 self.injected.pop(key, None)
-            _reply_error(conn, "写不进 sideagent 的输入，插话没送到")
+            _reply_error(conn, "Failed to write to sideagent input; interjection not delivered")
             return True
         _reply(conn, {"type": "cca_ack", "mode": "interject", "merged_into": merged_into,
                       "uuid": key})
@@ -1116,10 +1116,10 @@ class _SideagentServer:
         """按实际情况写卡住的原因：这一轮出现过 api_retry 就报最后一次错误，否则只陈述事实。"""
         retry = self.api_retry
         if retry is None:
-            return f"卡住了：{seconds} 秒没有任何输出，claude 进程没有动静"
+            return f"Stalled: no output for {seconds}s; claude process is silent"
         ago = int(time.time() - retry["at"])
-        return (f"卡住了：{seconds} 秒没有任何输出；最后一次 API 错误：{retry['summary']}"
-                f"（第 {_retry_ordinal(retry['attempt'], retry['max'])} 次重试，{ago} 秒前）")
+        return (f"Stalled: no output for {seconds}s; last API error: {retry['summary']}"
+                f" (retry {_retry_ordinal(retry['attempt'], retry['max'])}, {ago}s ago)")
 
     def _give_up(self) -> None:
         """卡住就收摊：写一行说明，叫醒等着的调用方，让界面看到原因，别一直挂着。"""
@@ -1157,7 +1157,7 @@ class _SideagentServer:
             if waiting:
                 self.held = {**self.held, "cca_interrupted": True}
         if busy:
-            self._note_text("INTERRUPT 主会话打断了这一轮")
+            self._note_text("INTERRUPT main session interrupted this turn")
         if waiting:
             # 结果压着、claude 闲着等后台：打断 = 把这一轮起的后台任务停掉。
             # 停完 claude 发空名单，那时把压下的结果交出去（_set_background），claude 不会再开一轮
@@ -1195,7 +1195,7 @@ class _SideagentServer:
                 self.current = None
             self._update_state(busy=False)
             if target is not None:
-                _reply_error(target, "sideagent进程不在")
+                _reply_error(target, "sideagent process is not running")
             return
         # 这一轮的账，谁发来的都记（tell 只发不等，也得算）
         self._start_turn_books()
@@ -1254,17 +1254,17 @@ class _SideagentServer:
             if busy and notify:
                 said = str((held or {}).get("result") or "") or self.last_say
                 self._notify_main(said, status=status, job=job, settle=True,
-                                  error="" if killed else "sideagent 的 claude 进程退出了，这一轮没做完")
+                                  error="" if killed else "sideagent claude process exited before this turn finished")
             for conn, _text, wants, queued_job, _keep in queued:
                 if wants:
                     self._notify_main("", status=status, job=queued_job, settle=True,
-                                      error="" if killed else "sideagent 退出了，这条排着队还没开始")
+                                      error="" if killed else "sideagent exited before this queued message started")
                 if conn is not None:
-                    _reply_error(conn, "sideagent 停了，这条没开始")
+                    _reply_error(conn, "sideagent stopped; this message did not start")
             for entry in waiting:
                 if entry.get("notify") and str(entry.get("job") or "") != job:
                     self._notify_main("", status=status, job=str(entry.get("job") or ""), settle=True,
-                                      error="" if killed else "sideagent 退出了，这条插话还没开始")
+                                      error="" if killed else "sideagent exited before this interjection started")
 
     def _shutdown(self) -> None:
         self.stop_flag.set()
@@ -1301,14 +1301,14 @@ def _retry_ordinal(attempt: int, limit: int) -> str:
 def api_error_summary(event: dict) -> str:
     """api_retry 行 → 一句错误摘要：状态码，或首字节超时等了多久。"""
     status = event.get("error_status")
-    names = {504: "504 网关超时", 502: "502 网关错误", 503: "503 服务不可用", 429: "429 被限流",
-             401: "401 鉴权失败", 529: "529 服务过载"}
+    names = {504: "504 gateway timeout", 502: "502 bad gateway", 503: "503 service unavailable", 429: "429 rate limited",
+             401: "401 auth failed", 529: "529 overloaded"}
     if isinstance(status, int):
         return names.get(status, f"HTTP {status}")
     waited = (event.get("no_response") or {}).get("waited_ms")
     if isinstance(waited, (int, float)):
-        return f"首字节超时（等了 {int(waited / 1000)} 秒没有响应）"
-    return " ".join(str(event.get("error") or "连接失败").split())[:80]
+        return f"first-byte timeout (no response after {int(waited / 1000)}s)"
+    return " ".join(str(event.get("error") or "connection failed").split())[:80]
 
 
 def _read_line(conn: socket.socket) -> bytes:
