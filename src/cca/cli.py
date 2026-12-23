@@ -106,6 +106,7 @@ HELP_SECTIONS = (
     ("sideagent（另一个号上的会话帮你干活；派活在对话里用 sideagent_* 工具）", (
         ("cca mcp install --all", "注册 MCP 工具（新建的号会自动注册）"),
         ("cca plugin install --all", "装面板插件"),
+        ("cca translator install --all", "开启中/英翻译显示插件（不需要常驻服务）"),
         ("cca sideagent hook install --all", "挂上会话的「请确认」转到面板上点"),
     )),
     ("设置与维护", (
@@ -329,6 +330,7 @@ _LAZY_COMMANDS = {
     "sideagent": ("cca.dispatch.api", "cmd_sideagent"),
     "mcp": ("cca.dispatch.api", "cmd_mcp"),
     "plugin": ("cca.dispatch.api", "cmd_plugin"),
+    "translator": ("cca.dispatch.api", "cmd_translator"),
     "trim": ("cca.session.trim", "cmd_trim"),
     "refresh-id": ("cca.session.refresh_id", "cmd_refresh_id"),
     "stop-bg": ("cca.session.push", "cmd_stop_bg"),

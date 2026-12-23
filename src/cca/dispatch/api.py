@@ -13,11 +13,12 @@ from cca.dispatch import roster, sideagent, summary
 from cca.dispatch.mcp_server import cmd_mcp
 from cca.dispatch.plugin import cmd_plugin
 from cca.dispatch.sideagent import cmd_sideagent
+from cca.dispatch.translator import cmd_translator
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-__all__ = ["DEFAULT_SUMMARY_MODEL", "cmd_mcp", "cmd_plugin", "cmd_sideagent", "install_panel", "register_mcp",
+__all__ = ["DEFAULT_SUMMARY_MODEL", "cmd_mcp", "cmd_plugin", "cmd_sideagent", "cmd_translator", "install_panel", "register_mcp",
            "rename_account", "running_on", "summary_model", "summary_model_file"]
 
 DEFAULT_SUMMARY_MODEL = summary.DEFAULT_MODEL

@@ -1,6 +1,8 @@
-// 翻译服务客户端。插件只知道一个简单的 HTTP JSON 契约，不读取 cca 的文件或环境。
+// 翻译客户端。默认每次通过一次性子进程调用插件自带的 bridge 脚本，不需要常驻服务；
+// 也支持连接兼容的 HTTP JSON 服务。插件只知道文本协议，不读取 cca 的文件或环境。
 
 const DEFAULT_ENDPOINT = 'http://127.0.0.1:18765/translate'
+const DEFAULT_TRANSPORT = 'command'
 const DEFAULT_TIMEOUT_MS = 20_000
 const MIN_TIMEOUT_MS = 1_000
 const MAX_TIMEOUT_MS = 60_000
@@ -22,8 +24,11 @@ export function normalizeConfig(options = {}) {
   const timeoutMs = Number.isFinite(timeout)
     ? Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, timeout))
     : DEFAULT_TIMEOUT_MS
+  const transport = asString(options.transport, DEFAULT_TRANSPORT)
   return {
     enabled: asBool(options.enabled, true),
+    transport: transport === 'http' ? 'http' : 'command',
+    keyFile: asString(options.key_file, ''),
     translateInput: asBool(options.translate_input, true),
     translateOutput: asBool(options.translate_output, true),
     translateHistory: asBool(options.translate_history, false),
@@ -36,12 +41,34 @@ export function normalizeConfig(options = {}) {
   }
 }
 
-/**
- * 调用翻译服务：
- *   POST <endpoint> { text, target, purpose } -> { text }
- * 服务实现方负责持有 DeepSeek key、选择模型和出网代理。
- */
-export async function translateText($, cfg, { text, target, purpose }) {
+function parseTranslation(stdout) {
+  let data
+  try {
+    data = JSON.parse(stdout)
+  } catch {
+    throw new Error('translator returned invalid JSON')
+  }
+  if (!data || typeof data.text !== 'string' || !data.text.trim()) {
+    throw new Error('translator returned empty text')
+  }
+  return data.text
+}
+
+async function translateViaCommand($, cfg, { text, target, purpose }) {
+  const script = `${$.plugin.root}/bridge/translator_bridge.py`
+  const argv = ['python3', script, '--once']
+  if (cfg.keyFile) argv.push('--key-file', cfg.keyFile)
+  const out = await $.process.run(argv, {
+    stdin: JSON.stringify({ text, target, purpose }),
+    timeoutMs: cfg.timeoutMs,
+  })
+  if (!out || out.exitCode !== 0) {
+    throw new Error(`translator command failed (${out?.exitCode ?? '?'})`)
+  }
+  return parseTranslation(out.stdout)
+}
+
+async function translateViaHttp($, cfg, { text, target, purpose }) {
   const init = {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json' },
@@ -51,14 +78,16 @@ export async function translateText($, cfg, { text, target, purpose }) {
   if (cfg.socketPath) init.socketPath = cfg.socketPath
   const res = await $.http.fetch(cfg.endpoint, init)
   if (!res || !res.ok) throw new Error(`translator HTTP ${res?.status ?? '?'}`)
-  let data
-  try {
-    data = JSON.parse(res.text)
-  } catch {
-    throw new Error('translator returned invalid JSON')
-  }
-  if (!data || typeof data.text !== 'string' || !data.text.trim()) {
-    throw new Error('translator returned empty text')
-  }
-  return data.text
+  return parseTranslation(res.text)
+}
+
+/**
+ * 调用翻译：
+ *   默认 command：一次性运行打包的 bridge 脚本，stdin/stdout 传 JSON，不常驻；
+ *   transport=http：POST <endpoint> { text, target, purpose } -> { text }
+ * 服务/脚本实现方负责持有 DeepSeek key、选择模型和出网代理。
+ */
+export async function translateText($, cfg, payload) {
+  if (cfg.transport === 'http') return translateViaHttp($, cfg, payload)
+  return translateViaCommand($, cfg, payload)
 }

@@ -1,6 +1,6 @@
 {
   "name": "cca-translator",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "输入先翻成英文再交给 Claude，回复只在界面显示中文（display-only），模型历史保持英文",
   "author": {
     "name": "ham"
@@ -15,7 +15,7 @@
     "translate_input": {
       "type": "boolean",
       "title": "中文输入先译成英文",
-      "description": "用户输入的中文自然语言先发给翻译服务，成功并通过校验才提交给 Claude；失败阻止发送",
+      "description": "用户输入的中文自然语言先发给翻译后端，成功并通过校验才提交给 Claude；失败阻止发送",
       "default": true
     },
     "translate_output": {
@@ -23,6 +23,22 @@
       "title": "回复显示中文",
       "description": "Claude 的回复正文只改界面显示，不写回会话历史；翻译失败保留英文原文",
       "default": true
+    },
+    "transport": {
+      "type": "string",
+      "title": "翻译调用方式",
+      "description": "command=每次运行插件自带的一次性 bridge 脚本（默认，不需要常驻服务）；http=连接 endpoint/socket_path 上的翻译服务",
+      "options": [
+        "command",
+        "http"
+      ],
+      "default": "command"
+    },
+    "key_file": {
+      "type": "string",
+      "title": "DeepSeek key 文件（command 方式）",
+      "description": "bridge 脚本读取该文件里的 DeepSeek API key；留空则读 DEEPSEEK_API_KEY 环境变量。key 不会进入插件进程",
+      "default": ""
     },
     "endpoint": {
       "type": "string",

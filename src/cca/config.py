@@ -33,6 +33,7 @@ SUBCOMMANDS = (
     "models",
     "sideagent",
     "plugin",
+    "translator",
     "mcp",
     "trim",
     "refresh-id",
@@ -584,6 +585,14 @@ COMMAND_USAGE = {
   make install 会自动对所有号跑一次；cca add 建完号也会顺手装。
   例: cca plugin install --all
       cca plugin list
+""",
+    "translator": """cca translator install [--all] [--profile 号] [--key-file=路径] | cca translator status [--all]
+
+  开启中英翻译插件：用户在输入框打中文，先翻成英文再交给 Claude；回复只在界面显示中文。
+  插件按号安装，新开或重启会话后生效；不需要常驻服务或端口（每次翻译起一次性子进程调用仓库自带桥脚本）。
+  DeepSeek key 默认读 ds 号的 ~/.claude-accounts/ds/.api-key，可用 --key-file 指定。
+  例: cca translator install --all
+      cca translator status
 """,
     "wake": """cca wake <号>… [--only=<前缀>] [--at=HH:MM] [--dry-run] | cca wake [status] | --once
 

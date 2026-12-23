@@ -6,8 +6,12 @@
 不继承订阅号会话的代理环境。
 
 用法:
+    python3 translator_bridge.py --key-file "$HOME/.claude-accounts/ds/.api-key" --once
     DEEPSEEK_API_KEY=... python3 translator_bridge.py --port 18765
     python3 translator_bridge.py --key-file "$HOME/.claude-accounts/ds/.api-key"
+
+--once 时从 stdin 读 {"text","target","purpose"}，向 stdout 写 {"text"} 后退出，
+不监听端口；插件默认用这种方式，只有需要常驻/共享服务时才用 --port/--socket。
 
 协议:
     POST /translate  {"text": "...", "target": "en", "purpose": "prompt"}
@@ -274,8 +278,49 @@ class UnixBridgeServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServe
         self.server_port = 0
 
 
+def run_once(args: argparse.Namespace) -> int:
+    """一次性模式：stdin JSON -> stdout JSON；不监听端口。"""
+    try:
+        raw_bytes = sys.stdin.buffer.read(MAX_BODY_BYTES + 1)
+    except OSError as exc:
+        print(f"translator: 读不到 stdin: {type(exc).__name__}", file=sys.stderr)
+        return 1
+    if len(raw_bytes) > MAX_BODY_BYTES:
+        print("translator: 请求太大", file=sys.stderr)
+        return 1
+    try:
+        body = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        print("translator: stdin 不是合法 JSON", file=sys.stderr)
+        return 1
+    if not isinstance(body, dict):
+        print("translator: 请求必须是 JSON 对象", file=sys.stderr)
+        return 1
+    text = body.get("text")
+    target = body.get("target") if isinstance(body.get("target"), str) else "en"
+    try:
+        key = read_key(args.key_file or None)
+        opener = make_opener(args.proxy or None)
+        out = translate(
+            text,
+            target,
+            key=key,
+            upstream=args.upstream,
+            model=args.model,
+            opener=opener,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"translator: {exc}", file=sys.stderr)
+        return 1
+    output = json.dumps({"text": out}, ensure_ascii=False) + "\n"
+    sys.stdout.buffer.write(output.encode("utf-8"))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="cca-translator DeepSeek bridge")
+    parser.add_argument("--once", action="store_true",
+                        help="从 stdin 读一条 JSON 请求，写一条 JSON 响应后退出（不监听端口）")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--socket", default="", help="监听 Unix domain socket（优先于 host/port）")
@@ -284,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--proxy", default="", help="调用 DeepSeek 用的代理；默认直连，不使用会话代理")
     args = parser.parse_args(argv)
+    if args.once:
+        return run_once(args)
 
     key = read_key(args.key_file or None)
     opener = make_opener(args.proxy or None)

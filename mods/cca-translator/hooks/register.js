@@ -4,7 +4,7 @@
 import { normalizeConfig, translateText } from './client.js'
 import { buildTemplate, restoreTemplate } from './text.js'
 
-const INPUT_FAILED = '翻译服务不可用，已阻止发送（输入没有发给 Claude）'
+const INPUT_FAILED = '翻译失败或不可用，已阻止发送（输入没有发给 Claude）'
 const INPUT_INVALID = '英文译文校验失败，已阻止发送'
 const PROTECTED_CJK_BLOCKED = '受保护内容（代码/路径/URL）里有中文，已阻止发送'
 const PROTECTED_CJK_WARN = '代码/路径/URL 里的中文不会翻译，仍会发给 Claude'

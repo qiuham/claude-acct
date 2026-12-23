@@ -33,12 +33,18 @@ def _claude() -> str:
     return exe
 
 
-def _run(name: str, args: list, cwd: str | None = None) -> tuple[bool, str]:
+def _run(name: str, args: list, cwd: str | None = None,
+         stdin_text: str | None = None) -> tuple[bool, str]:
     """在这个号的配置目录里跑一条 claude 命令；cwd 给项目范围的命令用。"""
     env = accounts_api.helper_env(name)
+    kwargs = {}
+    if stdin_text is None:
+        kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        kwargs["input"] = stdin_text
     result = subprocess.run(  # noqa: S603 - 参数由本模块拼好
         [_claude(), *args], env=env, capture_output=True, text=True, check=False, cwd=cwd,
-        stdin=subprocess.DEVNULL,
+        **kwargs,
     )
     ok = result.returncode == 0
     message = (result.stdout or result.stderr or "").strip().splitlines()
@@ -101,16 +107,13 @@ def _installed_scopes(name: str, package: str) -> list[tuple[str, str | None]]:
     return scopes or [("user", None)]
 
 
-def install(name: str) -> bool:
-    """给这个号装上 marketplace 和面板插件；已经装过也重跑一次（幂等）。"""
+def install_package(name: str, package: str, label: str = "插件") -> bool:
+    """给这个号装上仓库自带的 marketplace 和指定插件；已经装过也重跑一次（幂等）。"""
     repo = str(repo_root())
-    # 先把旧名字卸掉：同一个仓库路径的旧 marketplace 留着，会挡住新名字的安装
-    _drop_legacy(name)
     ok, message = _run(name, ["plugin", "marketplace", "add", repo])
     if not ok:
         say(f"{name}: 加 marketplace 失败 —— {message}")
         return False
-    package = f"{PLUGIN_NAME}@{PLUGIN_MARKETPLACE}"
     ok, message = _run(name, ["plugin", "install", package])
     if not ok:
         say(f"{name}: 装插件失败 —— {message}")
@@ -119,8 +122,23 @@ def install(name: str) -> bool:
     # 每个装过的范围都要更新：只更新 user 范围时，项目范围里的旧版会盖住新版
     for scope, project in _installed_scopes(name, package):
         _run(name, ["plugin", "update", "--scope", scope, package], cwd=project)
-    say(f"{name}: 面板已装（{package}）")
+    say(f"{name}: {label}已装（{package}）")
     return True
+
+
+def configure(name: str, package: str, values: dict) -> tuple[bool, str]:
+    """把非敏感插件选项写进这个号的 pluginConfigs；值通过 stdin 传给 claude。"""
+    import json  # noqa: PLC0415
+
+    return _run(name, ["plugin", "configure", package, "--values-stdin"],
+                stdin_text=json.dumps(values, ensure_ascii=False))
+
+
+def install(name: str) -> bool:
+    """给这个号装上 marketplace 和面板插件；已经装过也重跑一次（幂等）。"""
+    # 先把旧名字卸掉：同一个仓库路径的旧 marketplace 留着，会挡住新名字的安装
+    _drop_legacy(name)
+    return install_package(name, f"{PLUGIN_NAME}@{PLUGIN_MARKETPLACE}", "面板")
 
 
 def profiles(args: list) -> list[str]:

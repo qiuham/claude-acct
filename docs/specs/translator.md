@@ -1,6 +1,6 @@
 # cca-translator：输入英文门禁 + 回复中文显示（及 cca 集成边界）
 
-状态：插件原型 + 独立 DeepSeek 翻译桥已实现；cca Python 侧尚未接入。
+状态：插件原型 + 一次性 DeepSeek 翻译桥 + `cca translator install/status` 已实现。
 
 ## 目标
 
@@ -9,8 +9,8 @@
 1. 用户在 Claude Code 原输入框输入中文，实际进入模型上下文的是英文；
 2. Claude 的正常回复正文在界面上显示中文，但 `session.append` / transcript 只保存英文；
 3. 翻译失败时输入宁可不发送（fail-closed），回复翻译失败则保留英文原文显示（display-only）；
-4. 翻译只用 DeepSeek，密钥与出网由独立服务管理，不混用 Claude 订阅号代理；
-5. 插件与 cca 只做“可选搭配”，不做运行时强耦合。
+4. 翻译只用 DeepSeek，密钥不进入 Claude 会话/插件进程，出网不混用 Claude 订阅号代理；
+5. 插件与 cca 只做“可选搭配”，不做运行时强耦合：默认一次性调用自带 bridge 脚本，不要求常驻服务。
 
 明确不做（第一版）：
 
@@ -29,11 +29,11 @@
 │   ├─ ui.render UserMessage / AssistantMessage│
 │   └─ session.end                            │
 └──────────────────┬─────────────────────────┘
-                   │ 通用 HTTP JSON 契约
-                   │ POST /translate {text,target,purpose}
-                   │ （127.0.0.1 TCP 或 Unix socket）
+                   │ 默认：$.process.run 一次性子进程
+                   │ stdin/stdout JSON {text,target,purpose} -> {text}
+                   │ 可选：HTTP JSON / Unix socket 常驻服务
 ┌──────────────────▼─────────────────────────┐
-│ 独立翻译服务（可换实现）                    │
+│ 翻译桥（可换实现 / 可独立运行）             │
 │  mods/cca-translator/bridge/translator_bridge.py
 │   ├─ 持有 DeepSeek key                      │
 │   ├─ 调 DeepSeek OpenAI 兼容接口            │
@@ -44,16 +44,17 @@
 ### 插件侧（不依赖 cca）
 
 - 不 import cca 模块，不读取 `~/.cca`、`~/.claude-accounts` 等路径；
-- 只通过 `userConfig` 拿 `endpoint` / `socket_path` / `enabled` 等非敏感配置；
-- 只调用一个通用的翻译 HTTP 契约；任何实现该契约的服务都能用；
-- 不直接连 DeepSeek、不接触 API key。
+- 只通过 `userConfig` 拿 `transport` / `key_file` / `endpoint` / `socket_path` / `enabled` 等配置；
+- 默认用 `$.process.run` 调插件自带的 bridge 脚本（一次一个子进程）；也支持通用 HTTP JSON 契约；
+- 不直接连 DeepSeek、不读取 key 文件内容、不接触 API key。
 
 ### 翻译服务侧（可独立运行，也可由 cca 托管）
 
 - 服务自己读 key、选模型、决定代理；key 不进入 Claude 会话环境，也进不了插件进程；
 - 自带 `translator_bridge.py` 可用 `--key-file ~/.claude-accounts/ds/.api-key` 直接复用 cca 的 `ds` 号 key，但它本身不 import cca；
 - 默认 `--proxy` 为空时直连 DeepSeek，不继承会话的 `HTTP(S)_PROXY`，避免把翻译请求混进订阅号出口；
-- 若后续由 cca 托管，可以新增 `cca translator serve`，把 `--key-file` / 代理 / 监听 socket 统一在 cca 侧管理，插件不需要改。
+- 一次性模式（`--once`）不监听端口，没有常驻进程/端口暴露；代价是每次翻译多一次 Python 启动；
+- 需要更快或共享给多个本地程序时，可用 `--port` / `--socket` 常驻，并把插件 `transport` 改成 `http`；cca 不强制托管常驻进程。
 
 ### Claude Code 侧
 
@@ -66,25 +67,19 @@
 
 当前本机版本为 Claude Code `2.1.354`；Mods API 仍在演进，所以把“输入英文门禁”和“中文显示”解耦：显示 hook 失效最多回退英文，不影响出站门禁。
 
-## 后续 cca 集成（建议按阶段做，不一次耦合）
+## cca 集成（薄封装，运行时解耦）
 
-阶段 1（已完成）：
+已完成：
 
 - 插件作为独立目录放在 `mods/cca-translator/`，注册到 cca 的 `.claude-plugin/marketplace.json`；
-- 提供独立 `translator_bridge.py`，可手动启动；
-- 不改 cca Python 代码。
+- 提供独立 `translator_bridge.py`，支持 `--once`（默认一次性）和 `--port`/`--socket`（可选常驻）；
+- `cca translator install [--all] [--key-file=...]`：逐号安装插件，并把 `transport=command`、`key_file` 写进 `pluginConfigs`；`cca translator status` 查看状态；
+- 插件不 import cca；cca 只负责安装/配置，具体翻译由插件调用自带脚本完成。
 
-阶段 2（可选，运行时解耦）：
+可选的后续：
 
-- cca 增加可选命令（例如 `cca translator serve`）管理翻译桥：读取本地 `ds` 号 key、提供 Unix socket（如 `~/.cca/translator/translator.sock`）、配置独立代理；
-- 插件配置里填 `socket_path=~/.cca/translator/translator.sock` 即可；插件仍只认 `endpoint`/`socket_path`；
-- 翻译桥进程可被 cca 的 watchdog 或 systemd 拉起，也可完全手动运行，不是 Claude 会话的一部分。
-
-阶段 3（可选，安装/配置便利）：
-
-- cca 在 `cca plugin install --all` 时增加显式开关，或提供 `cca translator install --all`，把 `cca-translator@mods` 写进各号 `enabledPlugins` 并以统一非敏感配置写入 `pluginConfigs`；
-- 统一配置可放 `~/.cca/defaults/translator.json`，由 cca 生成各号 `settings.json` 的 `pluginConfigs`；插件仍只从 host 的 `register(on, options)` 读值；
-- 不建议让插件直接读取 cca 状态目录或调用 `cca` CLI——那会让插件离开 cca 就不能用。
+- 需要常驻服务时增加 `cca translator serve/status/stop` 或交给 systemd，统一管理 `--socket` 和代理；插件不需要改（只切 `transport=http`）；
+- 如需跨重启恢复中文显示，可加通用 `cache_dir` 配置；仍不写 transcript。
 
 阶段 4（可选，持久显示缓存）：
 

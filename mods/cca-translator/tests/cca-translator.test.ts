@@ -31,7 +31,7 @@ function drawText(on: any) {
   }))
 }
 
-test('中文输入先翻成英文再提交，模型只收到英文', async ($, on) => {
+test('中文输入先翻成英文再提交，模型只收到英文', { options: { transport: 'http' } }, async ($, on) => {
   const calls: Body[] = []
   const submitted: string[] = []
   mockHttp(on, calls, () => 'Please check the file')
@@ -42,7 +42,7 @@ test('中文输入先翻成英文再提交，模型只收到英文', async ($, o
   expect(calls).toEqual([{ text: '请检查文件', target: 'en', purpose: 'prompt' }])
 })
 
-test('已经是英文的输入不调用翻译，也不改文本', async ($, on) => {
+test('已经是英文的输入不调用翻译，也不改文本', { options: { transport: 'http' } }, async ($, on) => {
   const calls: Body[] = []
   const submitted: string[] = []
   mockHttp(on, calls, () => 'should not be called')
@@ -53,7 +53,7 @@ test('已经是英文的输入不调用翻译，也不改文本', async ($, on) 
   expect(calls.length).toBe(0)
 })
 
-test('代码、行内代码、路径和 URL 受保护，翻译后原样还原', async ($, on) => {
+test('代码、行内代码、路径和 URL 受保护，翻译后原样还原', { options: { transport: 'http' } }, async ($, on) => {
   const calls: Body[] = []
   const submitted: string[] = []
   mockHttp(on, calls, (body) => {
@@ -77,7 +77,7 @@ test('代码、行内代码、路径和 URL 受保护，翻译后原样还原', 
   expect(submitted).toEqual([result.text])
 })
 
-test('翻译服务失败时阻止发送，中文不会进模型', async ($, on) => {
+test('翻译服务失败时阻止发送，中文不会进模型', { options: { transport: 'http' } }, async ($, on) => {
   const calls: Body[] = []
   const submitted: string[] = []
   mockHttp(on, calls, () => ({ status: 503, text: '{"error":"down"}' }))
@@ -88,7 +88,7 @@ test('翻译服务失败时阻止发送，中文不会进模型', async ($, on) 
   expect(submitted.length).toBe(0)
 })
 
-test('译文里仍残留中文时阻止发送', async ($, on) => {
+test('译文里仍残留中文时阻止发送', { options: { transport: 'http' } }, async ($, on) => {
   const calls: Body[] = []
   const submitted: string[] = []
   mockHttp(on, calls, () => '请检查 the file')
@@ -98,7 +98,7 @@ test('译文里仍残留中文时阻止发送', async ($, on) => {
   expect(submitted.length).toBe(0)
 })
 
-test('占位符被翻译模型损坏时阻止发送', async ($, on) => {
+test('占位符被翻译模型损坏时阻止发送', { options: { transport: 'http' } }, async ($, on) => {
   const calls: Body[] = []
   const submitted: string[] = []
   mockHttp(on, calls, () => 'Please check `broken`')
@@ -108,7 +108,7 @@ test('占位符被翻译模型损坏时阻止发送', async ($, on) => {
   expect(submitted.length).toBe(0)
 })
 
-test('用户消息行按英文译文映射回中文原文显示', async ($, on) => {
+test('用户消息行按英文译文映射回中文原文显示', { options: { transport: 'http' } }, async ($, on) => {
   const calls: Body[] = []
   const submitted: string[] = []
   mockHttp(on, calls, () => 'Please check the file')
@@ -124,7 +124,7 @@ test('用户消息行按英文译文映射回中文原文显示', async ($, on) 
   expect(await ui.find({ type: 'Text', text: '请检查文件' })).toBeDefined()
 })
 
-test('助手回复只改显示为中文，不写回会话历史', { options: { translate_history: true } }, async ($, on) => {
+test('助手回复只改显示为中文，不写回会话历史', { options: { transport: 'http',  translate_history: true } }, async ($, on) => {
   const clock = mock.clock(on)
   const session = mock.session(on)
   const calls: Body[] = []
@@ -143,7 +143,7 @@ test('助手回复只改显示为中文，不写回会话历史', { options: { t
   expect(session.appended()).toEqual([])
 })
 
-test('助手回复翻译失败时保留英文原文显示', { options: { translate_history: true } }, async ($, on) => {
+test('助手回复翻译失败时保留英文原文显示', { options: { transport: 'http',  translate_history: true } }, async ($, on) => {
   const clock = mock.clock(on)
   const calls: Body[] = []
   mockHttp(on, calls, () => ({ status: 500, text: '{"error":"down"}' }))
@@ -158,7 +158,7 @@ test('助手回复翻译失败时保留英文原文显示', { options: { transla
   expect(await ui.find({ type: 'Text', text: 'Hello world' })).toBeDefined()
 })
 
-test('配置 socket_path 时请求走 Unix socket', { options: { socket_path: '/tmp/cca-translator-test.sock' } }, async ($, on) => {
+test('配置 socket_path 时请求走 Unix socket', { options: { transport: 'http',  socket_path: '/tmp/cca-translator-test.sock' } }, async ($, on) => {
   const seen: any[] = []
   on('http.fetch', async (_$: any, e: any) => {
     seen.push(e)
@@ -183,7 +183,7 @@ test('译文残留全角中文标点时按 CJK 拦住', async () => {
   expect(() => restoreTemplate('Please check，done', built, { requireEnglish: true })).toThrow(/CJK/)
 })
 
-test('受保护内容有中文时默认只提示放行，可配 block 阻止发送', async ($, on) => {
+test('受保护内容有中文时默认只提示放行，可配 block 阻止发送', { options: { transport: 'http' } }, async ($, on) => {
   const calls: Body[] = []
   const submitted: string[] = []
   mockHttp(on, calls, () => 'Please check')
@@ -193,7 +193,7 @@ test('受保护内容有中文时默认只提示放行，可配 block 阻止发�
   expect(calls.length).toBe(0)
 })
 
-test('protected_cjk=block 时受保护内容里有中文就阻止发送', { options: { protected_cjk: 'block' } }, async ($, on) => {
+test('protected_cjk=block 时受保护内容里有中文就阻止发送', { options: { transport: 'http',  protected_cjk: 'block' } }, async ($, on) => {
   const calls: Body[] = []
   const submitted: string[] = []
   mockHttp(on, calls, () => 'x')
@@ -209,7 +209,7 @@ test('占位符顺序被调换时按校验失败拦住', async () => {
   expect(() => restoreTemplate('First [[ORDER_1]] then [[ORDER_0]] English', built)).toThrow(/reordered/)
 })
 
-test('当前轮次进行中的回复会翻译显示', async ($, on) => {
+test('当前轮次进行中的回复会翻译显示', { options: { transport: 'http' } }, async ($, on) => {
   const clock = mock.clock(on)
   const calls: Body[] = []
   mockHttp(on, calls, () => '当前译文')
@@ -228,7 +228,7 @@ test('当前轮次进行中的回复会翻译显示', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: '当前译文' })).toBeDefined()
 })
 
-test('默认不把历史/恢复的回复再次发给翻译服务', async ($, on) => {
+test('默认不把历史/恢复的回复再次发给翻译服务', { options: { transport: 'http' } }, async ($, on) => {
   const clock = mock.clock(on)
   const calls: Body[] = []
   mockHttp(on, calls, () => '历史译文')
@@ -252,4 +252,32 @@ test('受保护片段拆分和模板校验的边界', async () => {
   expect(restoreTemplate('See [[TEST_0]] and English', built, { requireEnglish: true })).toBe('See `/a/b` and English')
   expect(() => restoreTemplate('See [[TEST_0]] 中文', built, { requireEnglish: true })).toThrow(/CJK/)
   expect(() => restoreTemplate('See no placeholder', built, { requireEnglish: true })).toThrow(/placeholder/)
+})
+
+
+test('默认通过一次性命令调用插件自带的 bridge，不需要常驻服务', { options: { key_file: '/tmp/ds.key' } }, async ($, on) => {
+  const runs: any[] = []
+  on('process.run', async (_$: any, e: any) => {
+    runs.push(e)
+    return { value: { exitCode: 0, stdout: JSON.stringify({ text: 'Please check the file' }), stderr: '' } }
+  })
+  on('prompt.submit', (_$: any, e: any) => ({ text: e.text }))
+  const result: any = await $.prompt.submit({ text: '请检查文件', asUser: true })
+  expect(result.text).toBe('Please check the file')
+  expect(runs.length).toBe(1)
+  expect(runs[0].argv[0]).toBe('python3')
+  expect(runs[0].argv[1]).toMatch(/bridge\/translator_bridge\.py$/)
+  expect(runs[0].argv).toContain('--once')
+  expect(runs[0].argv).toContain('--key-file')
+  expect(runs[0].argv).toContain('/tmp/ds.key')
+  expect(JSON.parse(runs[0].init.stdin)).toEqual({ text: '请检查文件', target: 'en', purpose: 'prompt' })
+})
+
+test('一次性命令失败时阻止发送，中文不会进模型', { options: { key_file: '/tmp/ds.key' } }, async ($, on) => {
+  const submitted: string[] = []
+  on('process.run', async () => ({ value: { exitCode: 1, stdout: '', stderr: 'translator: failed' } }))
+  capturePrompt(on, submitted)
+  const result: any = await $.prompt.submit({ text: '请检查文件', asUser: true })
+  expect(result.drop).toBeTruthy()
+  expect(submitted.length).toBe(0)
 })
