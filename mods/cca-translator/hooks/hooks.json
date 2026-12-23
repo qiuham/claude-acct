@@ -1,0 +1,4 @@
+{
+  "description": "cca 输入英文门禁 + 回复中文显示",
+  "modules": ["./register.js"]
+}

@@ -8,6 +8,11 @@
       "name": "sideagents-panel",
       "source": "./mods/sideagents-panel",
       "description": "在输入框上方显示 sideagent 正在干什么"
+    },
+    {
+      "name": "cca-translator",
+      "source": "./mods/cca-translator",
+      "description": "输入中文先翻英文；回复只在界面显示中文（display-only）"
     }
   ]
 }

@@ -1,0 +1,52 @@
+{
+  "name": "cca-translator",
+  "version": "0.1.0",
+  "description": "输入先翻成英文再交给 Claude，回复只在界面显示中文（display-only），模型历史保持英文",
+  "author": {
+    "name": "ham"
+  },
+  "userConfig": {
+    "enabled": {
+      "type": "boolean",
+      "title": "启用翻译",
+      "description": "总开关；关闭后输入和输出都保持原样",
+      "default": true
+    },
+    "translate_input": {
+      "type": "boolean",
+      "title": "中文输入先译成英文",
+      "description": "用户输入的中文自然语言先发给翻译服务，成功并通过校验才提交给 Claude；失败阻止发送",
+      "default": true
+    },
+    "translate_output": {
+      "type": "boolean",
+      "title": "回复显示中文",
+      "description": "Claude 的回复正文只改界面显示，不写回会话历史；翻译失败保留英文原文",
+      "default": true
+    },
+    "endpoint": {
+      "type": "string",
+      "title": "翻译服务地址",
+      "description": "本地或独立的翻译服务 HTTP 地址，协议见插件 README",
+      "default": "http://127.0.0.1:18765/translate"
+    },
+    "socket_path": {
+      "type": "string",
+      "title": "翻译服务 Unix socket（可选）",
+      "description": "填了就用该 Unix socket 连接翻译服务，绕过进程代理；留空走 endpoint 的 TCP 连接",
+      "default": ""
+    },
+    "display_language": {
+      "type": "string",
+      "title": "显示语言",
+      "description": "回复翻译的目标语言代码，例如 zh-Hans、zh-Hant、ja",
+      "default": "zh-Hans"
+    },
+    "timeout_ms": {
+      "type": "string",
+      "title": "翻译超时（毫秒）",
+      "description": "单次翻译请求超时，1000 到 60000 毫秒",
+      "default": "20000"
+    }
+  }
+}
