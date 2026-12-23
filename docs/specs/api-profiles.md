@@ -56,11 +56,9 @@
 
 * `env` 是**所有非密变量的唯一出口**（预设 + `--env` 覆盖合并后的结果）。`base_url` 单列，
   因为它同时要渲染进 `settings.json`（§4.2）。
-* `proxy`：空（默认，不配）| `none` | `inherit` | `<http(s)://url>`。**默认不配代理**；订阅号没配就拒绝启动，
-  但把该号端点主机加进 `NO_PROXY`：端点直连（实测 `api.deepseek.com` 直连 70ms、经代理 459ms），
-  其余流量（自动更新、遥测、模型目录）照常走代理。
-  曾经默认 `none`（完全不注入），结果把**自动更新**也饿死了 —— `downloads.claude.ai` 直连超时，
-  CLI 报红字 `Auto-update failed`（实测：直连 timeout / 经代理 200）。非端点流量与端点流量必须分开。
+* `proxy`：空（默认，不配）| `none` | `inherit` | `<http(s)://url>`。**默认不配代理**；订阅号没配就拒绝启动。
+  配置代理后，端点、自动更新、遥测、模型目录等流量都走代理，`NO_PROXY` 只保留集群内网和 `.example.com`。
+  这样非端点流量不会因直连超时把自动更新饿死（`downloads.claude.ai` 直连超时 → `Auto-update failed`）。
 * 写入即 0600；父目录 0700。工具只读它来做展示与注入，不需要 claude 感知。
 
 ### 3.3 密钥 `<配置目录>/.api-key`（0600）+ `apiKeyHelper`
@@ -245,8 +243,7 @@ API 号 ：CLAUDE_CONFIG_DIR
 模型名会被服务端自动映射（`claude-opus*` → `deepseek-v4-pro`，`claude-sonnet/haiku*` →
 `deepseek-flash`），所以预设里显式写上模型变量只是为了可预测与省排查。
 
-本机实测（2026-09-25）：`api.deepseek.com` 直连 70ms 返回 401 `Authentication Fails (governor)`；
-经内建集群代理 459ms 同样返回 401 —— 端点可达、代理非必需，故默认 `proxy=none`。
+本机实测：`api.deepseek.com` 返回 401 `Authentication Fails (governor)`（端点可达）。
 
 ## 9. 测试与验收
 
@@ -294,7 +291,7 @@ API 号 ：CLAUDE_CONFIG_DIR
 32. `--provider` 与 `--url` 同时给 → 报错并给出 `--url … --model <预设模型名>` 的替代写法；
 33. 只给 `--url` 且无预设、无 `--model` → 建号成功但提示"会用 Claude 自带模型名"；给了 `--model` 或
     主机命中预设时不提示；
-33b. 代理语义：默认 `builtin` → `HTTPS_PROXY` 注入内建、`NO_PROXY` 含端点主机且保留内建列表；
+33b. 代理语义：默认 `builtin` → `HTTPS_PROXY` 注入内建、`NO_PROXY` 只保留内建列表（端点也走代理）；
     `none`/`inherit` → 不注入；非法取值报错（含增量更新路径）；`proxy=none` 且 shell 无代理时
     `doctor` 提示"自动更新会失败"并给 `cca add <p> --proxy builtin`；
 34. `cca add <已存在的 API 号>`：`--model` 更新五个变量、`--env K=V` 增改、`--env K=` 删除、

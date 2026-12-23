@@ -342,7 +342,7 @@ cca relay -p /context     # 核对：应显示 / 900k
 - **配置**：`<号目录>/.cca-profile.json`（0600）是真相来源，`settings.json` 由它渲染；密钥单独放 `.api-key`（0600），
   经 `apiKeyHelper` 交给 claude——同时进 `Authorization` 和 `x-api-key`，不写进配置、也不进环境变量（agent 跑的 Bash 读不到）。
 - **key 的给法**：`--key-stdin`、环境变量（预设号用 `$DEEPSEEK_API_KEY`，通用端点 `$ANTHROPIC_API_KEY`）、`--key <key>`（会进 shell history）。
-- **代理**：API 号默认不配，端点直连；`--proxy http://host:port` 给非端点流量（自动更新、遥测）走代理，端点仍放进 `NO_PROXY`。
+- **代理**：API 号默认不配；`--proxy http://host:port`（或全局 `CCA_PROXY`）让端点、自动更新、遥测等流量都走代理。`NO_PROXY` 只保留集群内网与 `.example.com`。
 - **第一方工具自动排除**：第三方端点不认 Artifact 工具的 schema，cca 在 settings 里关掉工具集并在启动参数里禁用，两条都要（CLI 自己重启会话时会丢启动参数）。
 - **后台会话**：`cca <api号> --bg '<任务>'`，目录要已信任（`cca add` 会继承其它号已信任的目录）。
 - 需要协议转换或按请求路由（OpenAI / Gemini 原生端点、fallback）时，把 `--url` 指向 LiteLLM、claude-code-router 这类网关——cca 不做代理。

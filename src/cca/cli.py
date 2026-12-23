@@ -92,7 +92,7 @@ HELP_SECTIONS = (
         ("cca stop-bg <号>|--all", "停掉后台会话（只停不删）；--all 换 workspace 前用，会记下清单"),
         ("cca resume-bg", "换 workspace 后照 stop-bg --all 的清单在原号续上"),
         ("cca trim <会话id>", "把超限会话的历史裁到窗口内（先备份）"),
-        ("cca refresh-id <会话id>", "全量替换一条会话的 session id（先停会话，默认备份）"),
+        ("cca refresh-id <会话id> | --all", "全量替换一条或全部会话的 session id（先停会话，默认备份）"),
     )),
     ("号", (
         ("cca add <号>", "建订阅号并登录"),

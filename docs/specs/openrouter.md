@@ -46,7 +46,7 @@
 | `CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK` | `1` | 网关凭据下 `/fast` 的组织检查会误报 |
 | `ENABLE_TOOL_SEARCH` | 不设（关） | 混合模型场景最稳；多数开源模型不支持工具搜索 |
 | `CLAUDE_CODE_SUBAGENT_MODEL` | 不设 | 子代理跟随主模型；免费场景下别偷偷烧钱 |
-| `proxy` | `builtin` | 与其它 API 号一致；端点主机自动进 `NO_PROXY`（实测直连可用） |
+| `proxy` | `builtin` | 与其它 API 号一致；端点也走代理 |
 
 依据：官方 Ori Harness 公告给出的就是这套 env（本文只做取舍：密钥仍走 helper、
 tool search 默认关、补上第四档 Fable）。

@@ -15,7 +15,7 @@ from cca.account.store import (
     read_marker,
 )
 from cca.api import egress, regions
-from cca.api.client import api_no_proxy, find_model, load_model_catalog, proxy_settings
+from cca.api.client import find_model, load_model_catalog, proxy_settings
 from cca.config import (
     COMPACT_WINDOW_RATIO,
     GATEWAY_FIRST_BYTE_KEY,
@@ -465,7 +465,7 @@ def build_env(name: str, *, strict: bool = True) -> dict:
     if proxy is not None:
         for key in PROXY_KEYS:
             env[key] = proxy
-        no_proxy = api_no_proxy(marker) if marker is not None else NO_PROXY_VALUE
+        no_proxy = NO_PROXY_VALUE
         env["NO_PROXY"] = no_proxy
         env["no_proxy"] = no_proxy
     # proxy is None（CCA_PROXY=none）：不注入内建代理，也不动继承来的代理变量 ——

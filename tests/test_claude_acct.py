@@ -864,7 +864,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(env["CLAUDE_CODE_ENTRYPOINT"], "cli")
 
     def test_api_env_default_no_proxy(self):
-        """API 号默认不带代理：端点直连，也不注入任何代理变量。"""
+        """没有全局代理时，API 号不注入任何代理变量。"""
         self.run_cli("new", "002")
         r = self.run_cli("add", "sub", "--url", "https://sub2api.example.com",
                          "--key", "sk-1234567890abcd")
@@ -899,6 +899,16 @@ class CliTest(unittest.TestCase):
         self.seed_api_profile("002", proxy="http://my-proxy:8080")
         env = self.build_env_of("002")
         self.assertEqual(env["HTTPS_PROXY"], "http://my-proxy:8080")
+        self.assertIn(".example.com", env["NO_PROXY"])
+        self.assertNotIn("api.deepseek.com", env["NO_PROXY"])
+
+    def test_api_env_builtin_uses_global_proxy_for_endpoint(self):
+        """单号空（builtin）继承 CCA_PROXY；端点也走代理，不再放进 NO_PROXY。"""
+        self.seed_api_profile("002", proxy="")
+        env = self.build_env_of("002", env_extra={"CCA_PROXY": "http://global:7897"})
+        self.assertEqual(env["HTTPS_PROXY"], "http://global:7897")
+        self.assertIn(".example.com", env["NO_PROXY"])
+        self.assertNotIn("api.deepseek.com", env["NO_PROXY"])
 
     def test_oauth_env_requires_proxy(self):
         """订阅号没有代理就拒绝启动；配了 CCA_PROXY 才注入。"""

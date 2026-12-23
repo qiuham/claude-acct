@@ -401,8 +401,8 @@ key 的三种给法（从上到下越来越不留痕）:
   cca add ds --env ANTHROPIC_DEFAULT_OPUS_MODEL=deepseek-v4-pro
 
 其他参数: --env K=V（额外变量，可重复；空值 K= 表示删除；端点/密钥/代理/配置目录这几个键不允许）
-          --proxy builtin|none|inherit|<url>（默认 builtin：注入内建代理，但该号端点走直连 ——
-          自动更新/遥测这类非端点流量需要代理；单号代理优先于 CCA_PROXY）
+          --proxy builtin|none|inherit|<url>（默认 builtin：注入内建代理，端点、自动更新等流量都走代理；
+          单号代理优先于 CCA_PROXY）
 事后改（不必重建）: cca add <name> --model M / --env K=V / --env K=（删除）/ --url <新端点>
                    单号代理用 cca set proxy <name> <url|none>
 换 key: cca login <name> --key sk-xxxx        删 key: cca logout <name>
@@ -438,7 +438,7 @@ cca set on <号>                        恢复
 
 TRIM_USAGE = "cca trim <会话id|前缀> [--keep=<tokens>] [--dry-run] [--force]"
 
-REFRESH_ID_USAGE = "cca refresh-id <会话id|前缀> [--to=<新uuid>] [--dry-run] [--no-backup]"
+REFRESH_ID_USAGE = "cca refresh-id (<会话id|前缀> | --all) [--to=<新uuid>] [--dry-run] [--no-backup]"
 
 TRIM_KEEP_DEFAULT = 400_000
 
@@ -547,17 +547,20 @@ COMMAND_USAGE = {
   例: cca trim 4bd0a614 --dry-run         # 只看计划
       cca trim 4bd0a614 --keep=300000     # 裁到 30 万 tokens 以内
 """,
-    "refresh-id": """cca refresh-id <会话id|前缀> [--to=<新uuid>] [--dry-run] [--no-backup] —— 全量替换 session id
+    "refresh-id": """cca refresh-id (<会话id|前缀> | --all) [--to=<新uuid>] [--dry-run] [--no-backup] —— 全量替换 session id
 
-  把一条已停会话的旧 session id 原地换成新 UUID：
+  把已停会话的旧 session id 原地换成新 UUID：
   - transcript、子代理 JSONL、各号 history.jsonl/.claude.json：只改 JSON 的 sessionId/session_id 等字段，
     对话正文不改（改正文会改 prompt 前缀，缓存就不命中了）
   - 各号 session-env/<id>、file-history/<id> 目录改名；删掉进程已不在的旧 sessions 登记
   - cca 的 sessions/<id>.json、inbox/<id>/、sideagents/.sync-<id>.beat、sideagent 状态和缓存全量换
-  会话或它名下的 sideagent 还在跑时拒绝；默认改写前备份到 ~/.claude-accounts/_session-backups/。
+  --all：给共享池和各号目录里找到的全部会话一次换新（每条一个新 UUID，不能配 --to）
+  有会话或它名下的 sideagent 还在跑时拒绝；默认改写前备份到 ~/.claude-accounts/_session-backups/。
   例: cca refresh-id 4bd0a614 --dry-run
       cca refresh-id 4bd0a614                 # 随机生成新 UUID
       cca refresh-id 4bd0a614 --to=<uuid>     # 指定新 UUID
+      cca refresh-id --all --dry-run          # 看全部会话会换多少文件
+      cca refresh-id --all                    # 全部会话一次换新 session id
 """,
     "model": """cca model [<号>] [--main <slug>] [--sub <slug>] [--opus/--sonnet/--haiku/--fable <slug>]
                 [--effort low|medium|high|xhigh] [--all] [--json]

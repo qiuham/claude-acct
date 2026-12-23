@@ -1,6 +1,6 @@
 """出口探测：每次启动查一次出口 IP、国家、时区。
 
-用这个号的代理去问 ip-api，返回的是代理出口看到的信息。
+用这个号的代理去问 ipinfo.io（HTTPS），返回的是代理出口看到的信息。
 查不到不拦启动，只记一条提示 —— 断网时不能把所有人挡在门外。
 
 """
@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-API = "http://ip-api.com/json/?fields=status,query,countryCode,timezone"
+API = "https://ipinfo.io/json"
 
 # 语言固定美式英语；时区跟出口 IP 走，探测失败才回落新加坡（见 env.launch_env）。
 _available: set[str] | None = None
@@ -82,11 +82,11 @@ def probe(proxy: str | None, *, timeout_s: float = 3.0) -> dict | None:
             data = json.loads(response.read().decode("utf-8", "replace"))
     except (OSError, ValueError, urllib.error.URLError):
         return None
-    if not isinstance(data, dict) or data.get("status") != "success":
+    if not isinstance(data, dict) or not data.get("ip"):
         return None
     return {
-        "ip": str(data.get("query") or ""),
-        "country": str(data.get("countryCode") or "").upper(),
+        "ip": str(data.get("ip") or ""),
+        "country": str(data.get("country") or "").upper(),
         "timezone": str(data.get("timezone") or ""),
     }
 

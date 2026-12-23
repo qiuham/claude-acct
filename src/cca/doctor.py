@@ -210,7 +210,7 @@ def _check_api_network(n: str, marker: dict, opts: tuple, console, report: _Repo
         report.warns.append(
             f"{n}: 没有代理（清单里是 {current}，shell 里也没有）—— "
             "自动更新/遥测这类非端点流量会直连；实测 downloads.claude.ai 直连不通会报 "
-            f"Auto-update failed。建议 {advice}（端点仍走 NO_PROXY 直连）"
+            f"Auto-update failed。建议 {advice}（端点、自动更新都会走代理）"
         )
     if online:
         _probe_api_endpoint(n, marker, opts, console, report)

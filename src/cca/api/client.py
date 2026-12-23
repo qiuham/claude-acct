@@ -29,7 +29,6 @@ from cca.config import (
     CATALOG_TTL,
     CATALOG_URL,
     MODELS_TIMEOUT,
-    NO_PROXY_VALUE,
     PROVIDERS,
     PROXY_BUILTIN,
     PROXY_DISABLED,
@@ -107,19 +106,6 @@ def normalize_proxy(value) -> str:
     if not low.startswith(("http://", "https://")):
         die(f"只支持 http(s) 代理，Claude Code 不认 socks（收到 {value!r}）")
     return proxy
-
-def api_no_proxy(marker: dict) -> str:
-    """API 号的 NO_PROXY：内建列表 + 该号端点主机。
-
-    端点走直连（实测比经内建代理快 6 倍），其余流量（自动更新、遥测、模型目录等）照常走代理 ——
-    这两件事必须分开：上一版给 API 号"完全不注入代理"，结果把自动更新也饿死了
-    （`downloads.claude.ai` 直连超时 → 红字 `Auto-update failed`）。
-    """
-    host = (urllib.parse.urlsplit(str(marker.get("base_url") or "")).hostname or "").strip()
-    entries = [item for item in NO_PROXY_VALUE.split(",") if item]
-    if host and host not in entries:
-        entries.append(host)
-    return ",".join(entries)
 
 def api_display(provider: str, base_url: str) -> str:
     """API 号在面板/详情里的称呼：有预设用预设名，没有就用端点主机名（一眼看出指向哪里）。"""
