@@ -1,6 +1,6 @@
 {
   "name": "cca-translator",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "输入先翻成英文再交给 Claude，回复只在界面显示中文（display-only），模型历史保持英文",
   "author": {
     "name": "ham"
@@ -21,7 +21,7 @@
     "proxy": {
       "type": "string",
       "title": "DeepSeek 翻译代理（可选）",
-      "description": "传给 bridge 的代理地址；留空直连 DeepSeek",
+      "description": "留空继承 CCA/Claude 环境代理；none 强制直连；也可填 URL 覆盖",
       "default": ""
     }
   }

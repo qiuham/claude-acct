@@ -2,7 +2,7 @@
 """cca-translator 的一次性 DeepSeek 翻译桥（只依赖 Python 标准库）。
 
 不从属于 cca，不 import cca；密钥由 --key-file 或 DEEPSEEK_API_KEY 提供，
-proxy 可由 stdin JSON 或 --proxy 提供；默认直连，不继承会话代理。
+proxy 可由 stdin JSON 或 --proxy 提供：inherit 跟随环境代理（CCA 注入）、none/空直连、URL 显式代理。
 
 用法:
     python3 translator_bridge.py --once --key-file "$HOME/.claude-accounts/ds/.api-key"
@@ -138,11 +138,21 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def env_proxy_configured() -> bool:
+    return any(os.environ.get(key) for key in (
+        "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
+    ))
+
+
 def make_opener(proxy: str | None):
-    handler = urllib.request.ProxyHandler(
-        {"http": proxy, "https": proxy} if proxy else {}
-    )
-    return urllib.request.build_opener(_NoRedirect(), handler)
+    """proxy='inherit' 跟随 CCA 注入的环境代理；空/None/'none' 直连；URL 显式代理。"""
+    if proxy == "inherit":
+        return urllib.request.build_opener(_NoRedirect())
+    if proxy:
+        return urllib.request.build_opener(
+            _NoRedirect(), urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+        )
+    return urllib.request.build_opener(_NoRedirect(), urllib.request.ProxyHandler({}))
 
 
 def translate(
@@ -285,14 +295,19 @@ def run_once(args: argparse.Namespace) -> int:
     purpose = body.get("purpose")
     if purpose is not None and purpose not in ("prompt", "reply"):
         raise BridgeError("bad_response")
-    proxy = body.get("proxy") if isinstance(body.get("proxy"), str) else ""
-    proxy = proxy.strip() or args.proxy or ""
+    proxy_raw = body.get("proxy") if isinstance(body.get("proxy"), str) else None
+    proxy = (proxy_raw if proxy_raw is not None else args.proxy or "").strip()
+    if proxy.lower() == "inherit":
+        proxy = "inherit"
+    elif proxy.lower() in ("", "none", "off", "direct"):
+        proxy = ""
     timeout = args.timeout
     if isinstance(body.get("timeout"), (int, float)):
         timeout = min(timeout, float(body["timeout"]))
     timeout = max(1.0, float(timeout))
     key = read_key(args.key_file or None)
-    opener = make_opener(proxy or None)
+    opener = make_opener(proxy if proxy == "inherit" else (proxy or None))
+    proxy_configured = bool(proxy) and (proxy != "inherit" or env_proxy_configured())
     old_handler = None
     if hasattr(signal, "SIGALRM"):
         old_handler = signal.signal(signal.SIGALRM, _timeout_handler)
@@ -316,7 +331,7 @@ def run_once(args: argparse.Namespace) -> int:
                     timeout=remaining,
                     previous_output=seg["previousOutput"],
                     reason=seg["reason"],
-                    proxy_configured=bool(proxy),
+                    proxy_configured=proxy_configured,
                 )
                 results.append({"id": seg["id"], "text": out})
             output = json.dumps({"protocol": 1, "segments": results}, ensure_ascii=False) + "\n"
@@ -332,7 +347,7 @@ def run_once(args: argparse.Namespace) -> int:
                 model=args.model,
                 opener=opener,
                 timeout=max(0.05, deadline - time.monotonic()),
-                proxy_configured=bool(proxy),
+                proxy_configured=proxy_configured,
             )
             output = json.dumps({"text": out}, ensure_ascii=False) + "\n"
         sys.stdout.buffer.write(output.encode("utf-8"))
@@ -350,7 +365,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--key-file", default="", help="DeepSeek API key 文件（默认读 DEEPSEEK_API_KEY）")
     parser.add_argument("--upstream", default=DEFAULT_UPSTREAM)
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--proxy", default="", help="兼容参数；插件正常通过 stdin JSON 的 proxy 传递")
+    parser.add_argument("--proxy", default="", help="inherit/none/URL；插件正常通过 stdin JSON 的 proxy 传递")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="端到端总超时秒数")
     args = parser.parse_args(argv)
     try:

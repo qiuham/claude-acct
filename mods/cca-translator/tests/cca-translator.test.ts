@@ -76,13 +76,22 @@ test('中文输入翻译成英文并绑定 UUID，UserMessage 显示中文', asy
   expect(submitted).toEqual(['Please check the file'])
   expect(calls.length).toBe(1)
   expect(calls[0].argv).not.toContain('--proxy')
-  expect(calls[0].body.proxy).toBe('')
+  expect(calls[0].body.proxy).toBe('inherit')
   await appendUser($, 'u1', 'Please check the file')
   const ui = await $.ui.mount({
     plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'u1',
     props: { text: 'Please check the file', origin: { kind: 'composer' }, isExpanded: true },
   })
   expect(await ui.find({ type: 'Text', text: '请检查文件' })).toBeDefined()
+})
+
+test('proxy=none 显式直连，不继承环境代理', { options: { proxy: 'none' } }, async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({ segments: body.segments?.map(s => ({ id: s.id, text: 'OK' })) }))
+  capturePrompt(on, [])
+  await $.prompt.submit({ text: '你好', origin: { kind: 'composer' }, asUser: true })
+  expect(calls[0].body.proxy).toBe('none')
 })
 
 test('proxy 通过 stdin JSON 传递，不进 argv', { options: { proxy: 'http://user:pass@host:7897' } }, async ($, on) => {

@@ -19,10 +19,10 @@ cca translator test --profile ds   # 用当前配置实际翻译一句，验证 
 ```text
 enabled=true
 key_file=<ds/.api-key 绝对路径>
-proxy=<CCA_PROXY/HTTPS_PROXY；直连则留空>
+proxy=<留空=跟随 CCA/Claude 环境代理；none=强制直连；URL=显式覆盖>
 ```
 
-旧版遗留选项会被清理；含用户名/密码的代理 URL 会被拒绝写入 settings.json。新开或重启该号会话后生效。**不需要常驻服务、端口或 Unix socket**：插件在需要翻译时通过 `$.process.run` 运行一次自带 `bridge/translator_bridge.py --once`，文本与代理配置走 stdin/stdout JSON，key 只由子进程读取。
+默认 `proxy` 留空，bridge 从 Claude 进程继承 CCA 已注入的账号代理（账号代理变化时自动跟随）；`--proxy none` 写 `none` 强制直连，`--proxy URL` 显式覆盖。含用户名/密码的 URL 会被拒绝写入 settings.json。旧版遗留选项会被清理；新开或重启该号会话后生效。**不需要常驻服务、端口或 Unix socket**：插件在需要翻译时通过 `$.process.run` 运行一次自带 `bridge/translator_bridge.py --once`，文本与代理配置走 stdin/stdout JSON，key 只由子进程读取。
 
 ## 行为
 

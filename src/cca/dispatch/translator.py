@@ -10,8 +10,8 @@
 
 DeepSeek key 默认读 ds 号的 ~/.claude-accounts/ds/.api-key，可用 --key-file 换。
 key 只由子进程里的 bridge 读取，不写进插件或 Claude 会话环境。
-bridge 的代理由插件配置传给 stdin（不继承宿主环境代理）；环境里设了
-CCA_PROXY/HTTPS_PROXY 时 install 会把代理写进插件配置（--proxy none 可强制直连）。
+bridge 默认 inherit，跟随 CCA 注入 Claude 进程的环境代理（动态变化也会跟随）；
+插件 proxy 留空即继承，none 强制直连，URL 显式覆盖；含账号密码的 URL 不会写入 settings.json。
 """
 
 from __future__ import annotations
@@ -63,20 +63,11 @@ def _options(args: list[str]) -> tuple[list[str], str, str | None]:
                 index += 2
             else:
                 index += 1
-            proxy = "" if value.strip().lower() in ("", "none", "off", "-") else value.strip()
+            proxy = "none" if value.strip().lower() in ("", "none", "off", "-") else value.strip()
         else:
             rest.append(arg)
             index += 1
     return rest, key_file, proxy
-
-
-def default_proxy() -> str:
-    """当前环境的代理（CCA_PROXY 优先）；没有就是空串（直连）。"""
-    for key in ("CCA_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
-        value = os.environ.get(key, "").strip()
-        if value:
-            return value
-    return ""
 
 
 def default_key_file() -> str:
@@ -101,7 +92,9 @@ def _resolve_key_file(value: str) -> str:
 def _mask_proxy(value: str) -> str:
     """status/toast 中不显示代理 userinfo（user:pass@），并容忍无 scheme/IPv6/坏端口。"""
     raw = (value or "").strip()
-    if not raw:
+    if not raw or raw.lower() == "inherit":
+        return "跟随 CCA 环境代理"
+    if raw.lower() in ("none", "off", "direct"):
         return "直连"
     try:
         has_scheme = "://" in raw
@@ -125,7 +118,7 @@ def _mask_proxy(value: str) -> str:
 def _proxy_has_userinfo(value: str) -> bool:
     """代理 URL 是否含 user:pass@；这类凭据不允许写入 settings.json。"""
     raw = (value or "").strip()
-    if not raw:
+    if not raw or raw.lower() in ("inherit", "none", "off", "direct"):
         return False
     try:
         parts = urllib.parse.urlsplit(raw if "://" in raw else "http://" + raw)
@@ -148,7 +141,7 @@ def install_account(name: str, key_file: str, proxy: str = "") -> bool:
     if not plugin.replace_options(name, TRANSLATOR_PACKAGE, values):
         say(f"{name}: 配置翻译插件失败（读不到 settings.json）")
         return False
-    proxy_note = "直连" if not proxy else "代理已配置"
+    proxy_note = "代理覆盖已配置" if proxy and proxy != "none" else ("直连" if proxy == "none" else "跟随 CCA 环境代理")
     say(f"{name}: 翻译已开启（{proxy_note}；新开或重启这个号的会话后生效）")
     return True
 
@@ -204,13 +197,22 @@ def _profile_translation_config(name: str) -> tuple[str, str | None]:
     return key_file, proxy
 
 
-def test_bridge(key_file: str, proxy: str) -> int:
+def _bridge_proxy(value: str) -> str:
+    raw = (value or "").strip()
+    if not raw:
+        return "inherit"
+    if raw.lower() in ("none", "off", "direct"):
+        return "none"
+    return raw
+
+
+def test_bridge(key_file: str, proxy: str, name: str = "") -> int:
     script = repo_root() / "mods" / "cca-translator" / "bridge" / "translator_bridge.py"
     request = {
         "protocol": 1,
         "target": "en",
         "purpose": "prompt",
-        "proxy": proxy,
+        "proxy": _bridge_proxy(proxy),
         "segments": [{"id": "s0", "text": "请回复 OK"}],
     }
     started = time.monotonic()
@@ -218,7 +220,8 @@ def test_bridge(key_file: str, proxy: str) -> int:
         result = subprocess.run(  # noqa: S603 - 固定脚本与用户提供的 key/proxy
             [sys.executable, str(script), "--once", "--key-file", key_file, "--timeout", "18"],
             input=json.dumps(request, ensure_ascii=False), text=True, capture_output=True,
-            timeout=25, check=False, env=accounts_api.child_env(),
+            timeout=25, check=False,
+            env=accounts_api.helper_env(name) if name else accounts_api.child_env(),
         )
     except subprocess.TimeoutExpired:
         say("bridge: timeout")
@@ -258,7 +261,7 @@ def cmd_translator(args: list) -> int:
     if action == "install":
         names = plugin.profiles(rest)
         key = _resolve_key_file(key_file)
-        proxy = default_proxy() if proxy_arg is None else proxy_arg
+        proxy = proxy_arg if proxy_arg is not None else ""
         if proxy and _proxy_has_userinfo(proxy):
             die("代理地址包含用户名/密码，不能写入插件配置；请改用无凭据代理或 --proxy none")
         failed = [name for name in names if not install_account(name, key, proxy)]
@@ -274,8 +277,8 @@ def cmd_translator(args: list) -> int:
         name = _test_profile(rest)
         configured_key, configured_proxy = _profile_translation_config(name)
         key = _resolve_key_file(key_file or configured_key)
-        proxy = default_proxy() if configured_proxy is None else configured_proxy
+        proxy = configured_proxy if configured_proxy is not None else ""
         if proxy_arg is not None:
             proxy = proxy_arg
-        return test_bridge(key, proxy)
+        return test_bridge(key, proxy, name)
     return die(f"不认识的用法: {action}（可用 install / status / test）")

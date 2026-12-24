@@ -58,11 +58,14 @@ class TranslatorInstallTest(unittest.TestCase):
         rest, key, proxy = translator._options(["--all", "--proxy=http://p:1"])  # noqa: SLF001
         self.assertEqual((rest, key, proxy), (["--all"], "", "http://p:1"))
         rest, key, proxy = translator._options(["--all", "--proxy", "none"])  # noqa: SLF001
-        self.assertEqual((rest, key, proxy), (["--all"], "", ""))
+        self.assertEqual((rest, key, proxy), (["--all"], "", "none"))
 
-    def test_default_proxy_prefers_cca_proxy(self):
-        with mock.patch.dict(os.environ, {"CCA_PROXY": "http://p:1", "HTTPS_PROXY": "http://p:2"}):
-            self.assertEqual(translator.default_proxy(), "http://p:1")
+    def test_bridge_proxy_modes(self):
+        self.assertEqual(translator._bridge_proxy(""), "inherit")  # noqa: SLF001
+        self.assertEqual(translator._bridge_proxy("none"), "none")  # noqa: SLF001
+        self.assertEqual(translator._bridge_proxy("http://p:1"), "http://p:1")  # noqa: SLF001
+        self.assertEqual(translator._mask_proxy(""), "跟随 CCA 环境代理")  # noqa: SLF001
+        self.assertEqual(translator._mask_proxy("none"), "直连")  # noqa: SLF001
 
     def test_missing_key_file_dies(self):
         with self.assertRaises(SystemExit):
@@ -143,10 +146,9 @@ class TranslatorInstallTest(unittest.TestCase):
             "pluginConfigs": {translator.TRANSLATOR_PACKAGE: {"options": {
                 "key_file": str(self.key), "proxy": ""}}},
         }), encoding="utf-8")
-        with mock.patch.object(translator, "test_bridge", return_value=0) as bridge, \
-                mock.patch.object(translator, "default_proxy", return_value="http://env:1"):
+        with mock.patch.object(translator, "test_bridge", return_value=0) as bridge:
             self.assertEqual(translator.cmd_translator(["test", "--profile", "ds"]), 0)
-            bridge.assert_called_with(str(self.key), "")
+            bridge.assert_called_with(str(self.key), "", "ds")
 
     def test_test_command_uses_profile_proxy_override(self):
         settings = self.ds / "settings.json"
@@ -154,13 +156,12 @@ class TranslatorInstallTest(unittest.TestCase):
             "pluginConfigs": {translator.TRANSLATOR_PACKAGE: {"options": {
                 "key_file": str(self.key), "proxy": "http://configured:1"}}},
         }), encoding="utf-8")
-        with mock.patch.object(translator, "test_bridge", return_value=0) as bridge, \
-                mock.patch.object(translator, "default_proxy", return_value="http://env:1"):
+        with mock.patch.object(translator, "test_bridge", return_value=0) as bridge:
             self.assertEqual(translator.cmd_translator(["test", "--profile", "ds"]), 0)
-            bridge.assert_called_with(str(self.key), "http://configured:1")
+            bridge.assert_called_with(str(self.key), "http://configured:1", "ds")
             bridge.reset_mock()
             self.assertEqual(translator.cmd_translator(["test", "--profile", "ds", "--proxy=none"]), 0)
-            bridge.assert_called_with(str(self.key), "")
+            bridge.assert_called_with(str(self.key), "none", "ds")
 
 
 class _MockDeepSeek(BaseHTTPRequestHandler):

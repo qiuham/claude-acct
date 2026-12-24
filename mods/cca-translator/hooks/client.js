@@ -33,6 +33,14 @@ export function normalizeConfig(options = {}) {
   }
 }
 
+function bridgeProxy(value) {
+  const raw = String(value || '').trim()
+  if (!raw) return 'inherit'
+  const low = raw.toLowerCase()
+  if (low === 'none' || low === 'off' || low === 'direct') return 'none'
+  return raw
+}
+
 export function errorMessage(code, status, purpose) {
   const prefix = purpose === 'prompt' ? '翻译失败' : '回复翻译失败'
   const reason = {
@@ -103,7 +111,7 @@ export async function translateSegments($, cfg, { segments, target, purpose, tim
     protocol: 1,
     target,
     purpose,
-    proxy: cfg.proxy,
+    proxy: bridgeProxy(cfg.proxy),
     segments,
   }
   let out

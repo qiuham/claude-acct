@@ -7,7 +7,7 @@
 1. 用户在 Claude Code 原输入框输入中文，实际进入模型上下文的是英文；
 2. Claude 主循环回复的最终正文在界面上显示中文，但 `session.append` / transcript 只保存英文；
 3. 翻译失败时输入阻止发送（fail-closed），回复翻译失败保留英文原文（display-only）；
-4. 翻译只用 DeepSeek，key 不进 Claude 会话或插件进程；出网代理显式传给 bridge，不混用订阅号出口；
+4. 翻译只用 DeepSeek，key 不进 Claude 会话或插件进程；bridge 默认继承 CCA 注入当前 Claude 进程的账号代理（不写进 settings），可按需用 `none` 直连或 URL 覆盖；
 5. 插件与 cca 只做可选搭配：固定一次性调用自带 bridge 脚本，无常驻服务/端口/socket。
 
 明确不做：thinking、工具调用/结果、`CLAUDE.md`、Skills、附件、斜杠命令和 `!` 命令；不承诺模型上下文绝无中文（代码注释/工具输出/文件仍可能含中文）；不修改模型历史。
@@ -64,7 +64,7 @@ Claude Code 会话（Mods API）
 - 响应 stdout：`{"protocol":1,"segments":[{"id":"s0","text":"..."}]}`。
 - 错误 stderr 单行 JSON：`{"code":"timeout|proxy|network|auth|rate_limit|http_status|bad_response|truncated|key_error|input_too_long","status":...}`；不输出 key/原文/异常原文/代理 userinfo。
 - 总预算：插件子进程 20s，bridge 18s（SIGALRM 端到端 + 每段剩余时间）；不跟随重定向；`finish_reason` 非 stop/end_turn 视为 truncated；请求上限 24 段 / 60k 字符 / 4 MiB body；响应上限 4 MiB。
-- proxy 由 stdin JSON 传入，不进入 argv；bridge 不继承宿主 HTTP(S)_PROXY。
+- proxy 由 stdin JSON 传入，不进入 argv；默认 `inherit` 继承宿主/CCA 的 HTTP(S)_PROXY，`none` 显式直连，URL 显式代理。
 
 ## CLI
 
@@ -74,7 +74,7 @@ cca translator status  [--all]
 cca translator test    [--profile 号] [--key-file 路径] [--proxy 地址|none]
 ```
 
-`install` 写三项配置（`enabled` 为 JSON boolean）并清旧字段；含用户名/密码的代理 URL 拒绝写入 settings.json（用 `--proxy none` 或运行环境提供代理）。`status` 显示启用/总开关/key 是否存在/脱敏 proxy；`test` 用该号配置实际翻译一句验证 key+代理+bridge（配置 `proxy=""` 表示显式直连，不套环境代理）。
+`install` 写三项配置（`enabled` 为 JSON boolean）并清旧字段；`proxy` 默认留空跟随 CCA/Claude 环境代理，`--proxy none` 直连，`--proxy URL` 显式覆盖；含用户名/密码的代理 URL 拒绝写入 settings.json。`status` 显示启用/总开关/key 是否存在/脱敏 proxy；`test` 用该号配置实际翻译一句验证 key+代理+bridge（配置 `proxy=""` 表示跟随环境代理，`none` 表示显式直连）。
 
 ## 已知限制
 
