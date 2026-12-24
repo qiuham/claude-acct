@@ -2504,7 +2504,7 @@ export function register(on) {
       await $.command.register({
         name: CCA_COMMAND,
         description: 'cca：attach 挂上会话、handoff 换号、stay 留下、translate 翻译；不带参数弹菜单',
-        argumentHint: 'attach [第一句话] | handoff [号] | stay | t on|off|en|zh',
+        argumentHint: 'attach [第一句话] | handoff [号] | stay | translate on|off|en|zh|swap',
         immediate: true,
       })
     } catch {
