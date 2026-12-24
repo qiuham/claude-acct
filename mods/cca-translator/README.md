@@ -35,7 +35,7 @@ proxy=<留空=跟随 CCA/Claude 环境代理；none=强制直连；URL=显式覆
 - **显示切换**：`original` 显示原始 transcript 英文对话（用户消息=实际发送的英文译文，助手消息=英文原文）；`translated` 显示中文界面（用户消息=中文原文，助手消息=中文译文）。
 - **可见范围**：仅处理主循环（`agentId == null`）的 `UserMessage` / `AssistantMessage` 正文与 compaction summary；thinking、工具结果、子代理消息、`/btw` 内置 overlay 不翻译（`/btw` 不走 hooks/ui.render）。
 - **历史补译**：恢复会话或 rewind 后，尚未翻译的旧助手回复在可见时后台补译并写入缓存；已缓存的直接显示中文。
-- **Rewind 输入回填**：rewind 后引擎把 transcript 中的英文 prompt 放回输入框时，插件按缓存映射恢复当时的中文原文。
+- **输入回填**：rewind 或按 ⬆️ 召回历史时，若回填的是之前翻译后的英文 prompt，插件按缓存映射恢复当时的中文原文。
 - **宿主限制**：`/resume` 选择列表和 /rewind 菜单本身由 Claude Code 直接绘制，不走 Mods 的 `ui.render`，插件无法改写这些列表文字；只处理进入会话后的消息与回填输入。
 
 ## 会话内命令

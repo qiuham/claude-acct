@@ -1201,7 +1201,8 @@ export function register(on, options = {}) {
   }).catch(($, e, next) => next.called ? next(e) : { skip: 'no' })
 
   on('prompt.change', async ($, e, next) => {
-    if (ctx.cfg.enabled && e.text && (!e.origin || e.origin.kind === 'engine')) {
+    const originKind = e.origin && e.origin.kind
+    if (ctx.cfg.enabled && e.text && (!e.origin || originKind === 'engine' || originKind === 'history')) {
       try {
         const original = await findOriginalForTranslatedInput($, ctx, e.text)
         if (original && original !== e.text) {

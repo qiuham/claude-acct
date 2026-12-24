@@ -47,7 +47,7 @@ Claude Code 会话（Mods API）
 - `turn.complete` 忽略 refusal/error/非 aborted 的空 answer；用 `e.answer` 匹配最终行（ESC/aborted 空 answer 取最后可见文本行）；每个最终文本块翻译为 `zh-Hans` 并写缓存，`$.ui.invalidate('ui.render')` 重绘。失败只对可恢复传输错误最多重试一次，仍失败 toast 并保留英文。
 - `ui.render` 按需等待当前 session 的 `$.store` 读取：UserMessage 按 requestId/归一化 UUID/translatedKeyHash 显示原文中文；hash 不匹配不显示旧原文；无 UUID 记录时仅允许唯一且未过期的 pending fallback（仅内存）。AssistantMessage 按 requestId/归一化 UUID/sourceHash 显示译文；无命中显示英文。
 - 恢复/预览/rewind 时，若当前 session store 无记录，会按需查询其它 session 的 `$.store`（跨 session 预览）；可见的历史助手回复若从未翻译，会后台单次补译并持久化（不阻塞渲染）。
-- rewind 后引擎将英文 prompt 回填输入框时，`prompt.change(engine)` 会按缓存中的 translatedKeyHash 匹配并替换为当时的中文原文（冲突/无记录则保留原输入）。
+- rewind 或 ⬆️ 召回历史把英文 prompt 回填输入框时，`prompt.change(engine/history)` 会按缓存中的 translatedKeyHash 匹配并替换为当时的中文原文（冲突/无记录则保留原输入）。
 - `/resume` 选择列表、`/rewind` 菜单本身由宿主绘制，不经过 `ui.render`，无法由插件改写；`session.load` 后刷新会话并等待 store 加载。
 - 长回复超 bridge 限制时保留英文。
 
