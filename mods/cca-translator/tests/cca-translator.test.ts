@@ -638,6 +638,49 @@ test('away_summary recap 写入时翻译为中文，原文模式保留英文', a
   expect(calls.length).toBe(1)
 })
 
+test('turn.step 流式翻译中文输出，同时 transcript 恢复英文', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({
+    segments: body.segments?.map(s => ({
+      id: s.id,
+      text: s.text.includes('Second') ? '第二句。' : '你好世界。 ',
+    })),
+  }))
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
+  on('turn.step', async function* ($: any, e: any) {
+    yield { kind: 'text', index: 0, text: 'Hello' }
+    yield { kind: 'text', index: 0, text: ' world. ' }
+    yield { kind: 'text', index: 0, text: 'Second sentence.' }
+    return { turnId: e.turnId, index: e.index, answer: 'Hello world. Second sentence.', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't-stream' })
+  const stream = $.turn.step({ turnId: 't-stream', index: 0, model: 'test', messageCount: 1 })
+  const chunks: any[] = []
+  for await (const chunk of stream) chunks.push(chunk)
+  const translated = chunks.filter(c => c && c.kind === 'text').map(c => c.text).join('')
+  expect(translated).toBe('你好世界。 第二句。')
+  const appended: any = await $.session.append({
+    door: 'response',
+    origin: { kind: 'model', model: 'test' },
+    uuid: 'a-stream',
+    message: { type: 'assistant', content: [{ type: 'text', text: translated }] },
+  })
+  expect(appended.message.content[0].text).toBe('Hello world. Second sentence.')
+  const countAfterStream = calls.length
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'a-stream',
+    props: { text: 'Hello world. Second sentence.', isFirstOfReply: true },
+  })
+  expect(await ui.find({ type: 'Text', text: '你好世界。 第二句。' })).toBeDefined()
+  expect(calls.length).toBe(countAfterStream)
+})
+
 test('/cca btw 在 Pane 中翻译显示，不返回 transcript 文本', async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)

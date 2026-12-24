@@ -45,6 +45,7 @@ Claude Code 会话（Mods API）
 
 - `turn.start` 清空 active turn；`session.append(door=response)` 按 `e.uuid` 收集主循环文本行。
 - `turn.complete` 忽略 refusal/error/非 aborted 的空 answer；用 `e.answer` 匹配最终行（ESC/aborted 空 answer 取最后可见文本行）；每个最终文本块翻译为 `zh-Hans` 并写缓存，`$.ui.invalidate('ui.render')` 重绘。失败只对可恢复传输错误最多重试一次，仍失败 toast 并保留英文。
+- 流式显示：`turn.step`（async generator，仅主循环）把模型文本块按段落/句末标点增量切段（不切未闭合代码围栏/行内代码），在后台并发（≤2、每段 7s 预算）翻译为中文后直接按原 `index` yield 中文 text chunk，实现生成过程中渲染中文。每个已输出段的 `original↔translated` 映射按 step/block 记录；`session.append` 的 assistant response 到达时把文本块还原成英文原稿再交给宿主存储（transcript/模型历史保持英文），同时把中文译文预写入当前 session 的 `rows` 缓存（失败的段不预写，留给 `turn.complete` 全量补译）。显示原文模式或关闭翻译时 `turn.step` 原样透传；翻译失败/超时的段在流中回退英文。首个中文要等首个完整句/段翻译完成，可能比模型原始输出滞后一小段。
 - `ui.render` 按需等待当前 session 的 `$.store` 读取：UserMessage 按 requestId/归一化 UUID/translatedKeyHash 显示原文中文；hash 不匹配不显示旧原文；无 UUID 记录时仅允许唯一且未过期的 pending fallback（仅内存）。AssistantMessage 按 requestId/归一化 UUID/sourceHash 显示译文；无命中显示英文。
 - 恢复/预览/rewind 时，若当前 session store 无记录，会按需查询其它 session 的 `$.store`（跨 session 预览）；可见的历史助手回复若从未翻译，会后台单次补译并持久化（不阻塞渲染）。
 - rewind 或 ⬆️ 召回历史把英文 prompt 回填输入框时，`prompt.change(engine/history)` 会按缓存中的 translatedKeyHash 匹配并替换为当时的中文原文（冲突/无记录则保留原输入）。
@@ -92,7 +93,7 @@ cca translator test    [--profile 号] [--key-file 路径] [--proxy 地址|none]
 
 ## 已知限制
 
-- 流式输出期间显示英文，turn 完成后变中文；极端强退且翻译尚未完成时该条显示英文。
+- 流式翻译按段（段落/句末标点）提交，首个中文有句界 + 翻译延迟；长回复的翻译并发/总耗时仍受 hook 预算限制，失败段回退英文并在 turn 完成后补译。极端强退且翻译尚未完成时该条显示英文。
 - 单 session 512 KB / 30 天 TTL；接近宿主 `$.store` 4 MiB 总上限时按 `updatedAt` 淘汰最旧非当前 session；仍写失败时仅降级内存。
 - 不翻译 thinking/工具结果/子代理消息；支持 compaction summary（`session.append door=compaction` 翻译缓存，UserMessage 渲染替换中文）；`/btw` overlay 不经过 hooks/ui.render，无法翻译。
 - 自动 `away_summary` recap 没有宿主 `ui.render` 组件（参见 anthropics/claude-code #102794、#115144）：可在写入时翻译，但已生成行的原文/译文不能动态切换；`/recap` 命令输出是 `CommandOutput`，可正常动态切换。

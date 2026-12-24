@@ -31,6 +31,10 @@ const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_SESSION_BYTES = 512 * 1024
 const STORE_TARGET_BYTES = 3_500_000
 const TOTAL_TRANSLATION_BUDGET_MS = 20_000
+const STREAM_SEGMENT_BUDGET_MS = 7000
+const STREAM_TRANSLATE_CONCURRENCY = 2
+const STREAM_MAX_MAPPINGS = 100
+const STREAM_MAX_SEGMENT_CHARS = 600
 const BTW_PANE_ID = 'cca-btw'
 const BTW_MAX_HISTORY = 20
 const BTW_TIMEOUT_MS = 120_000
@@ -690,8 +694,8 @@ function lookupCrossAssistant(ctx, requestId, sourceHash) {
   return lookupAssistantInMaps(ctx.crossRows, ctx.crossFallback, requestId, sourceHash)
 }
 
-async function translateAll($, ctx, source, { target, purpose, requireEnglish }) {
-  const deadlineAt = Date.now() + TOTAL_TRANSLATION_BUDGET_MS
+async function translateAll($, ctx, source, { target, purpose, requireEnglish, budgetMs }) {
+  const deadlineAt = Date.now() + (budgetMs || TOTAL_TRANSLATION_BUDGET_MS)
   const chunks = splitTextSegments(source, MAX_SEGMENT_CHARS)
   const prepared = []
   for (let index = 0; index < chunks.length; index++) {
@@ -765,6 +769,120 @@ async function translateAll($, ctx, source, { target, purpose, requireEnglish })
     throw err
   }
   return out
+}
+
+function canCutStreamPrefix(text, end) {
+  if (end <= 0) return false
+  const prefix = text.slice(0, end)
+  const fences = (prefix.match(/```/g) || []).length + (prefix.match(/~~~/g) || []).length
+  if (fences % 2 !== 0) return false
+  if ((prefix.match(/`/g) || []).length % 2 !== 0) return false
+  return true
+}
+
+function splitStableStreamSegment(buffer, final) {
+  if (!buffer) return null
+  // 先按段落分隔，其次按句末标点；代码围栏/行内代码未闭合时不切。
+  let search = buffer.indexOf('\n\n')
+  while (search !== -1) {
+    let end = search + 2
+    while (end < buffer.length && /\s/.test(buffer[end])) end++
+    if (canCutStreamPrefix(buffer, end)) return { segment: buffer.slice(0, end), rest: buffer.slice(end) }
+    search = buffer.indexOf('\n\n', search + 2)
+  }
+  const sentence = /[.!?](?:["')\]]*)\s+/g
+  let match
+  while ((match = sentence.exec(buffer))) {
+    const end = match.index + match[0].length
+    if (canCutStreamPrefix(buffer, end)) return { segment: buffer.slice(0, end), rest: buffer.slice(end) }
+  }
+  if (buffer.length > STREAM_MAX_SEGMENT_CHARS) {
+    let end = STREAM_MAX_SEGMENT_CHARS
+    while (end > 160 && !/\s/.test(buffer[end])) end--
+    if (end > 160) {
+      while (end < buffer.length && /\s/.test(buffer[end])) end++
+      if (canCutStreamPrefix(buffer, end)) return { segment: buffer.slice(0, end), rest: buffer.slice(end) }
+    }
+  }
+  if (final) return { segment: buffer, rest: '' }
+  return null
+}
+
+function createStreamQueue() {
+  const items = []
+  let waiter = null
+  let closed = false
+  return {
+    push(item) {
+      if (closed) return
+      if (waiter) {
+        const resolve = waiter
+        waiter = null
+        resolve(item)
+      } else {
+        items.push(item)
+      }
+    },
+    close() {
+      if (closed) return
+      closed = true
+      if (waiter) {
+        const resolve = waiter
+        waiter = null
+        resolve(null)
+      }
+    },
+    next() {
+      if (items.length) return Promise.resolve(items.shift())
+      if (closed) return Promise.resolve(null)
+      return new Promise(resolve => { waiter = resolve })
+    },
+  }
+}
+
+function createStreamTranslator($, ctx) {
+  let active = 0
+  const waiting = []
+  const pump = () => {
+    while (active < STREAM_TRANSLATE_CONCURRENCY && waiting.length) {
+      const job = waiting.shift()
+      active += 1
+      translateAll($, ctx, job.text, {
+        target: 'zh-Hans',
+        purpose: 'reply',
+        requireEnglish: false,
+        budgetMs: STREAM_SEGMENT_BUDGET_MS,
+      }).then(
+        text => job.resolve({ text, failed: false }),
+        () => job.resolve({ text: job.text, failed: true }),
+      ).finally(() => {
+        active -= 1
+        pump()
+      })
+    }
+  }
+  return {
+    translate(text) {
+      return new Promise(resolve => {
+        waiting.push({ text, resolve })
+        pump()
+      })
+    },
+  }
+}
+
+function normalizeStreamMappingText(text) {
+  return String(text || '')
+}
+
+function findStreamMappingIndex(ctx, text) {
+  const wanted = normalizeStreamMappingText(text)
+  if (!wanted) return -1
+  for (let i = 0; i < ctx.streamMappings.length; i++) {
+    const item = ctx.streamMappings[i]
+    if (item && item.translated && normalizeStreamMappingText(item.translated) === wanted) return i
+  }
+  return -1
 }
 
 function selectFinalBlocks(turn, answer, isAborted) {
@@ -1148,6 +1266,7 @@ export function register(on, options = {}) {
     backfillQueue: [],
     backfillRunning: false,
     backfillTried: new Set(),
+    streamMappings: [],
     rewindUntil: 0,
     turnFinishing: 0,
     displayMode: 'translated',
@@ -1215,6 +1334,7 @@ export function register(on, options = {}) {
 
   on('session.load', async ($, e, next) => {
     if (Array.isArray(e.messages)) ctx.rewindUntil = Date.now() + 10_000
+    ctx.streamMappings = []
     ctx.crossLoaded = false
     ctx.crossInputs.clear()
     ctx.crossRows.clear()
@@ -1395,6 +1515,47 @@ export function register(on, options = {}) {
         if (ctx.cfg.enabled) scheduleHistoricalTranslation($, ctx, s, { uuid: e.uuid, text: texts.join('\n\n') })
       }
     }
+    let ev = e
+    if (e.door === 'response' && e.message && e.message.type === 'assistant'
+        && (e.agentId === undefined || e.agentId === null) && e.uuid && Array.isArray(e.message.content)) {
+      const cacheRows = []
+      let changed = false
+      const content = e.message.content.map(block => {
+        if (!block || block.type !== 'text' || typeof block.text !== 'string' || !block.text) return block
+        const index = findStreamMappingIndex(ctx, block.text)
+        if (index === -1) return block
+        const mapping = ctx.streamMappings[index]
+        ctx.streamMappings.splice(index, 1)
+        if (!mapping || !mapping.original) return block
+        changed = true
+        if (!mapping.failed && mapping.original !== mapping.translated) {
+          cacheRows.push({ original: mapping.original, translated: mapping.translated })
+        }
+        return { ...block, text: mapping.original }
+      })
+      if (changed) {
+        ev = { ...e, message: { ...e.message, content } }
+        if (cacheRows.length) {
+          const at = Date.now()
+          let row = s.rows.get(e.uuid)
+          if (!row) {
+            row = { blocks: [], at }
+            s.rows.set(e.uuid, row)
+          }
+          for (const item of cacheRows) {
+            const sourceHash = hashNorm(item.original)
+            const found = row.blocks.find(b => b.sourceHash === sourceHash)
+            if (found) found.translation = item.translated
+            else row.blocks.push({ sourceHash, translation: item.translated, at })
+          }
+          row.at = at
+          scheduleSave($, ctx, s)
+          if (ctx.currentSid === s.sid) {
+            try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+          }
+        }
+      }
+    }
     if (e.door === 'prompt' && e.message && e.message.type === 'user'
         && !e.message.isMeta && !e.isMeta && isUserOrigin(e.origin)
         && typeof e.uuid === 'string' && e.uuid) {
@@ -1431,25 +1592,126 @@ export function register(on, options = {}) {
       if (ctx.currentSid === s.sid) {
         try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
       }
-    } else if (e.door === 'response' && e.message && e.message.type === 'assistant'
-               && (e.agentId === undefined || e.agentId === null) && ctx.activeTurn && e.uuid) {
-      const texts = textBlocks(e.message.content).filter(t => t && t.trim())
-      const hasTools = Array.isArray(e.message.content)
-        && e.message.content.some(block => block && block.type === 'tool_use')
-      const existing = ctx.activeTurn.rows.find(row => row.uuid === e.uuid)
+    } else if (ev.door === 'response' && ev.message && ev.message.type === 'assistant'
+               && (ev.agentId === undefined || ev.agentId === null) && ctx.activeTurn && ev.uuid) {
+      const texts = textBlocks(ev.message.content).filter(t => t && t.trim())
+      const hasTools = Array.isArray(ev.message.content)
+        && ev.message.content.some(block => block && block.type === 'tool_use')
+      const existing = ctx.activeTurn.rows.find(row => row.uuid === ev.uuid)
       if (existing) {
         existing.texts = [...new Set([...existing.texts, ...texts])]
         existing.hasTools = existing.hasTools || hasTools
       } else if (texts.length || hasTools) {
-        ctx.activeTurn.rows.push({ uuid: e.uuid, texts, hasTools })
+        ctx.activeTurn.rows.push({ uuid: ev.uuid, texts, hasTools })
       }
     }
-    return next(e)
+    return next(ev)
+  })
+
+  on('turn.step', async function* ($, e, next) {
+    if (!ctx.cfg.enabled || (e.agentId !== undefined && e.agentId !== null)) return yield* next(e)
+    await loadDisplayPref($, ctx)
+    if (!ctx.cfg.enabled || ctx.displayMode === 'original') return yield* next(e)
+    const queue = createStreamQueue()
+    const translator = createStreamTranslator($, ctx)
+    const blocks = new Map()
+    const stepKey = `${e.turnId || ''}:${e.index}`
+    let blockSeq = 0
+    const blockFor = (index) => {
+      let block = blocks.get(index)
+      if (!block) {
+        block = { index, buf: '', mapping: null }
+        blocks.set(index, block)
+      }
+      return block
+    }
+    const enqueueSegment = (block, text) => {
+      if (!text) return
+      queue.push({
+        kind: 'segment',
+        index: block.index,
+        original: text,
+        promise: translator.translate(text),
+        block,
+      })
+    }
+    const flushBuffers = () => {
+      for (const block of blocks.values()) {
+        if (block.buf) {
+          const text = block.buf
+          block.buf = ''
+          enqueueSegment(block, text)
+        }
+      }
+    }
+    const stream = next(e)
+    let consumeError = null
+    const consume = (async () => {
+      try {
+        for await (const chunk of stream) {
+          if (chunk && chunk.kind === 'text' && typeof chunk.text === 'string' && chunk.text) {
+            const block = blockFor(chunk.index)
+            block.buf += chunk.text
+            while (true) {
+              const cut = splitStableStreamSegment(block.buf, false)
+              if (!cut) break
+              block.buf = cut.rest
+              enqueueSegment(block, cut.segment)
+            }
+          } else {
+            flushBuffers()
+            queue.push({ kind: 'chunk', chunk })
+          }
+        }
+        flushBuffers()
+      } catch (err) {
+        consumeError = err
+      } finally {
+        queue.close()
+      }
+    })()
+    try {
+      while (true) {
+        const item = await queue.next()
+        if (!item) break
+        if (item.kind === 'chunk') {
+          yield item.chunk
+          continue
+        }
+        if (item.kind !== 'segment') continue
+        const result = await item.promise
+        const out = result && typeof result.text === 'string' && result.text ? result.text : item.original
+        const block = item.block
+        if (!block.mapping) {
+          blockSeq += 1
+          block.mapping = {
+            key: `${stepKey}:${block.index}:${blockSeq}`,
+            original: '',
+            translated: '',
+            failed: false,
+          }
+          ctx.streamMappings.push(block.mapping)
+          if (ctx.streamMappings.length > STREAM_MAX_MAPPINGS) {
+            ctx.streamMappings.splice(0, ctx.streamMappings.length - STREAM_MAX_MAPPINGS)
+          }
+        }
+        block.mapping.original += item.original
+        block.mapping.translated += out
+        if (result && result.failed) block.mapping.failed = true
+        yield { kind: 'text', index: item.index, text: out }
+      }
+      await consume
+      if (consumeError) throw consumeError
+      return await stream.result
+    } finally {
+      queue.close()
+    }
   })
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId !== undefined && e.agentId !== null) return next(e)
     await ensureSession($, ctx)
+    ctx.streamMappings = []
     ctx.activeTurn = { turnId: e.turnId, rows: [] }
     return next(e)
   })
@@ -1561,6 +1823,7 @@ export function register(on, options = {}) {
   })
 
   on('session.end', async ($, e, next) => {
+    ctx.streamMappings = []
     ctx.activeTurn = null
     ctx.pendingInputs = []
     for (const timer of [...ctx.retryTimers]) cancelTimer(timer)
