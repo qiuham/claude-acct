@@ -32,6 +32,7 @@ proxy=<留空=跟随 CCA/Claude 环境代理；none=强制直连；URL=显式覆
 - **回复**：主循环的 `turn.complete` 到达后才按最终正文逐块翻译（`zh-Hans`）；**ESC 中止的 turn 也会翻译最终正文**。失败/超时/超长时界面保留英文原文，不阻塞对话。
 - **身份绑定**：输入通过 `session.append` 的 `e.uuid`（`door=prompt`）绑定到实际提交消息；回复通过 `requestId` / `firstBlockRenderId` / 文本 hash 匹配。并发 pending 输入按 FIFO 匹配，歧义时保留英文，不猜。
 - **持久化**：翻译结果按会话写入插件私有 `$.store`（版本化 CAS + 短暂防抖合并），完全退出重开后可恢复中文显示（包括 ESC 后的消息，只要在退出前已完成翻译）。超大历史按上限裁剪。
+- **显示切换**：`original` 显示原始 transcript 英文对话（用户消息=实际发送的英文译文，助手消息=英文原文）；`translated` 显示中文界面（用户消息=中文原文，助手消息=中文译文）。
 - **可见范围**：仅处理主循环（`agentId == null`）的 `UserMessage` / `AssistantMessage` 正文；thinking、工具结果、子代理消息不翻译。
 - **历史补译**：恢复会话或 rewind 后，尚未翻译的旧助手回复在可见时后台补译并写入缓存；已缓存的直接显示中文。
 - **Rewind 输入回填**：rewind 后引擎把 transcript 中的英文 prompt 放回输入框时，插件按缓存映射恢复当时的中文原文。
@@ -45,8 +46,8 @@ proxy=<留空=跟随 CCA/Claude 环境代理；none=强制直连；URL=显式覆
 /cca translate                 查看当前状态
 /cca translate on              开启翻译（写回插件 enabled）
 /cca translate off             关闭翻译
-/cca translate original        助手回复显示英文原文
-/cca translate translated      助手回复显示中文译文
+/cca translate original        显示原始英文对话（用户英文译文 + 助手英文原文）
+/cca translate translated      显示中文界面（用户中文原文 + 助手中文译文）
 /cca translate status          查看状态
 /cca translate toggle          切换开关
 /cca translate display         切换原文/译文显示

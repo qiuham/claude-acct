@@ -339,7 +339,7 @@ async function registerTranslateCommand($, ctx) {
 
 function commandStatusText(ctx) {
   const enabledText = ctx.cfg.enabled ? '开启' : '关闭'
-  const displayText = ctx.displayMode === 'original' ? '原文（助手英文）' : '译文（助手中文）'
+  const displayText = ctx.displayMode === 'original' ? '原文（原始英文对话）' : '译文（中文显示）'
   return `翻译：${enabledText}；显示：${displayText}。用法：/cca translate on|off|original|translated|status|toggle|display`
 }
 
@@ -970,18 +970,18 @@ export function register(on, options = {}) {
     if (arg === 'original' || arg === 'source' || arg === 'raw' || arg === 'en') {
       await saveDisplayPref($, ctx, 'original')
       try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
-      return { text: '已切换为显示原文（助手英文）。', isTextDisplayOnly: true }
+      return { text: '已切换为显示原文（原始英文对话）。', isTextDisplayOnly: true }
     }
     if (arg === 'translated' || arg === 'translation' || arg === 'zh') {
       await saveDisplayPref($, ctx, 'translated')
       try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
-      return { text: '已切换为显示译文（助手中文）。', isTextDisplayOnly: true }
+      return { text: '已切换为显示译文（中文显示）。', isTextDisplayOnly: true }
     }
     if (arg === 'display' || arg === 'toggle-display') {
       const mode = ctx.displayMode === 'original' ? 'translated' : 'original'
       await saveDisplayPref($, ctx, mode)
       try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
-      return { text: `已切换为显示${mode === 'original' ? '原文（助手英文）' : '译文（助手中文）'}。`, isTextDisplayOnly: true }
+      return { text: `已切换为显示${mode === 'original' ? '原文（原始英文对话）' : '译文（中文显示）'}。`, isTextDisplayOnly: true }
     }
     if (arg === 'help' || arg === '?') {
       return { text: commandStatusText(ctx), isTextDisplayOnly: true }
@@ -1163,6 +1163,7 @@ export function register(on, options = {}) {
 
   on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
     if (!ctx.cfg.enabled) return next(e)
+    if (ctx.displayMode === 'original') return next(e)
     if (e.props?.isMeta) return next(e)
     const origin = e.props?.origin
     if (!isUserOrigin(origin, true)) return next(e)

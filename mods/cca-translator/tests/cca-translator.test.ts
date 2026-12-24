@@ -550,10 +550,15 @@ test('/cca translate 支持 on/off 与 original/translated 切换', async ($, on
   await $.command.run({ command: 'cca', args: 'translate original' })
   await reply.redraw({ text: 'Original English reply', isFirstOfReply: true })
   expect(await reply.find({ type: 'Text', text: 'Original English reply' })).toBeDefined()
+  await user.redraw({ text: 'Please check', origin: { kind: 'composer' }, isExpanded: true })
+  expect(await user.find({ type: 'Text', text: 'Please check' })).toBeDefined()
+  expect(await user.find({ type: 'Text', text: '请检查' })).toBeUndefined()
 
   await $.command.run({ command: 'cca', args: 'translate translated' })
   await reply.redraw({ text: 'Original English reply', isFirstOfReply: true })
   expect(await reply.find({ type: 'Text', text: 'Please check' })).toBeDefined()
+  await user.redraw({ text: 'Please check', origin: { kind: 'composer' }, isExpanded: true })
+  expect(await user.find({ type: 'Text', text: '请检查' })).toBeDefined()
 })
 
 test('缺少 origin 的 prompt 不翻译不拦截', async ($, on) => {
