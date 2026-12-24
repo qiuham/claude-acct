@@ -779,11 +779,13 @@ async function translateAll($, ctx, source, { target, purpose, requireEnglish, b
   return out
 }
 
-function hasOpenStreamCode(text) {
+function analyzeStreamPrefix(text) {
   let fence = null
   let inlineLen = 0
+  const prose = []
   const lines = text.split('\n')
-  for (const line of lines) {
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li]
     if (fence) {
       const close = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
       if (close && close[1][0] === fence.char && close[1].length >= fence.len && /^\s*$/.test(close[2])) {
@@ -792,36 +794,39 @@ function hasOpenStreamCode(text) {
       continue
     }
     const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
-    if (open) {
+    if (inlineLen === 0 && open && !(open[1][0] === '`' && open[2].includes('`'))) {
       fence = { char: open[1][0], len: open[1].length }
       continue
     }
     let i = 0
     while (i < line.length) {
-      if (line[i] !== '`') {
-        i += 1
+      if (line[i] === '`') {
+        let j = i
+        while (j < line.length && line[j] === '`') j += 1
+        const runLen = j - i
+        if (inlineLen === 0) inlineLen = runLen
+        else if (inlineLen === runLen) inlineLen = 0
+        i = j
         continue
       }
-      let j = i
-      while (j < line.length && line[j] === '`') j += 1
-      const runLen = j - i
-      if (inlineLen === 0) inlineLen = runLen
-      else if (inlineLen === runLen) inlineLen = 0
-      i = j
+      if (inlineLen === 0) prose.push(line[i])
+      i += 1
     }
+    if (li < lines.length - 1 && inlineLen === 0 && !fence) prose.push('\n')
   }
-  return fence !== null || inlineLen !== 0
+  return { open: fence !== null || inlineLen !== 0, prose: prose.join('') }
 }
 
 function canCutStreamPrefix(text, end) {
   if (end <= 0) return false
-  const prefix = text.slice(0, end)
-  if (hasOpenStreamCode(prefix)) return false
-  if ((prefix.match(/\*\*/g) || []).length % 2 !== 0) return false
-  if ((prefix.match(/__/g) || []).length % 2 !== 0) return false
+  const info = analyzeStreamPrefix(text.slice(0, end))
+  if (info.open) return false
+  const prose = info.prose
+  if ((prose.match(/\*\*/g) || []).length % 2 !== 0) return false
+  if ((prose.match(/__/g) || []).length % 2 !== 0) return false
   // 未闭合的 Markdown 链接
-  const linkOpen = prefix.lastIndexOf('](')
-  if (linkOpen > prefix.lastIndexOf(')')) return false
+  const linkOpen = prose.lastIndexOf('](')
+  if (linkOpen > prose.lastIndexOf(')')) return false
   return true
 }
 
@@ -899,10 +904,11 @@ function createStreamQueue() {
   }
 }
 
-function createStreamTranslator($, ctx, deadlineAt) {
+function createStreamTranslator($, ctx) {
   let active = 0
   let cancelled = false
   let failures = 0
+  let usedMs = 0
   const waiting = []
   const jobs = new Set()
   const settle = (job, result) => {
@@ -912,14 +918,15 @@ function createStreamTranslator($, ctx, deadlineAt) {
   const pump = () => {
     while (!cancelled && active < STREAM_TRANSLATE_CONCURRENCY && waiting.length) {
       const job = waiting.shift()
-      if (Date.now() >= deadlineAt || failures >= STREAM_MAX_CONSECUTIVE_FAILURES) {
+      const remainingBudget = STREAM_STEP_BUDGET_MS - usedMs
+      if (remainingBudget < 1200 || failures >= STREAM_MAX_CONSECUTIVE_FAILURES) {
         settle(job, { text: job.text, failed: true })
         continue
       }
       active += 1
       jobs.add(job)
-      const remaining = deadlineAt - Date.now()
-      const budgetMs = Math.max(1200, Math.min(STREAM_SEGMENT_BUDGET_MS, remaining))
+      const startedAt = Date.now()
+      const budgetMs = Math.min(STREAM_SEGMENT_BUDGET_MS, remainingBudget)
       translateAll($, ctx, job.text, {
         target: 'zh-Hans',
         purpose: 'reply',
@@ -928,10 +935,12 @@ function createStreamTranslator($, ctx, deadlineAt) {
         noRepair: true,
       }).then(
         text => {
+          usedMs += Date.now() - startedAt
           failures = 0
           settle(job, { text, failed: false })
         },
         () => {
+          usedMs += Date.now() - startedAt
           failures += 1
           settle(job, { text: job.text, failed: true })
         },
@@ -1665,7 +1674,7 @@ export function register(on, options = {}) {
     }
     if (ev.uuid && mapped.failedRows.length) {
       for (const item of mapped.failedRows) {
-        scheduleHistoricalTranslation($, ctx, s, { uuid: ev.uuid, text: item.original })
+        void translateReplyBlock($, ctx, s, { uuid: ev.uuid, text: item.original }).catch(() => {})
       }
     }
     if (mapped.cacheRows.length && ev.uuid) {
@@ -1743,15 +1752,15 @@ export function register(on, options = {}) {
     if (!ctx.cfg.enabled || (e.agentId !== undefined && e.agentId !== null)) return yield* next(e)
     await loadDisplayPref($, ctx)
     if (!ctx.cfg.enabled || ctx.displayMode === 'original') return yield* next(e)
-    const deadlineAt = Date.now() + STREAM_STEP_BUDGET_MS
     const queue = createStreamQueue()
-    const translator = createStreamTranslator($, ctx, deadlineAt)
+    const translator = createStreamTranslator($, ctx)
     const blocks = new Map()
     const heldEngine = []
     const stepKey = `${e.turnId || ''}:${e.index}`
     let blockSeq = 0
     let activeTextIndex = null
     let cancelled = false
+    let streamClosed = false
     let completed = false
     const stream = next(e)
     let streamResult = null
@@ -1843,6 +1852,8 @@ export function register(on, options = {}) {
       cancelled = true
       translator.cancel()
       queue.close()
+      if (streamClosed) return
+      streamClosed = true
       try {
         const r = stream.return?.()
         if (r && typeof r.catch === 'function') r.catch(() => {})
@@ -1865,7 +1876,7 @@ export function register(on, options = {}) {
         const result = await item.promise
         if (cancelled) break
         let out = result && typeof result.text === 'string' && result.text ? result.text : item.original
-        if (out && out !== item.original) out = out.replace(/([。！？；：，、])[ \t]+/g, '$1')
+        if (out && out !== item.original) out = out.replace(/([。！？；：，、])[ \t]+$/, '$1')
         const block = item.block
         if (!block.mapping) {
           blockSeq += 1
@@ -1895,14 +1906,16 @@ export function register(on, options = {}) {
     } finally {
       if (signal) signal.removeEventListener('abort', onAbort)
       if (!completed) {
+        cancelled = true
         translator.cancel()
         queue.close()
-        try {
-          if (!cancelled) {
+        if (!streamClosed) {
+          streamClosed = true
+          try {
             const r = stream.return?.()
             if (r && typeof r.catch === 'function') r.catch(() => {})
-          }
-        } catch { /* 流已关闭 */ }
+          } catch { /* 流已关闭 */ }
+        }
       }
     }
   })

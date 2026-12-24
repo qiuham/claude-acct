@@ -1,6 +1,6 @@
 {
   "name": "cca-translator",
-  "version": "0.3.21",
+  "version": "0.3.22",
   "description": "输入先翻成英文再交给 Claude，回复只在界面显示中文（display-only），模型历史保持英文",
   "author": {
     "name": "ham"

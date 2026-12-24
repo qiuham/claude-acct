@@ -730,6 +730,36 @@ test('流式多 text block 按 index 顺序输出', async ($, on) => {
   expect(out).toEqual([{ index: 0, text: '甲' }, { index: 1, text: '乙' }])
 })
 
+test('流式翻译不因代码里的 ** / __ 卡住', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({
+    segments: body.segments?.map(s => ({
+      id: s.id,
+      text: s.text.includes('After') ? '第二段中文。' : '第一句中文。',
+    })),
+  }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.step', async function* ($: any, e: any) {
+    yield { kind: 'text', index: 0, text: 'First long sentence that should be translated without getting stuck because of later code. ' }
+    yield { kind: 'text', index: 0, text: '```python\n' }
+    yield { kind: 'text', index: 0, text: 'def f(**kwargs):\n    return foo__bar\n```\n\n' }
+    yield { kind: 'text', index: 0, text: 'After the code block this final paragraph should also be translated.\n\n' }
+    return { turnId: e.turnId, index: e.index, answer: 'done', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't-code' })
+  const stream = $.turn.step({ turnId: 't-code', index: 0, model: 'test', messageCount: 1 })
+  let out = ''
+  for await (const chunk of stream) if (chunk && chunk.kind === 'text') out += chunk.text
+  expect(out).toContain('第一句中文。')
+  expect(out).toContain('第二段中文。')
+  expect(out).toContain('**kwargs')
+  expect(out).toContain('foo__bar')
+  expect(calls.length).toBe(2)
+})
+
 test('summary 行也会补译中文（isSummary 且无 requestId）', async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)
