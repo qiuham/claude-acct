@@ -146,6 +146,14 @@ class CallerDirTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/cfg/a"}):
             self.assertEqual(str(sideagent._caller_sessions()), "/cfg/a/sessions")  # noqa: SLF001
 
+    def test_uses_owner_account_in_scrubbed_child_env(self):
+        # sideagent 常驻进程环境里没有 CLAUDE_CONFIG_DIR，只有派活主会话的号
+        folder = str(Path.home() / ".claude-accounts" / "003")
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(_env("CLAUDE_CONFIG_DIR", "/tmp/other"))
+            stack.enter_context(_env("CCA_OWNER_ACCOUNT", "003"))
+            self.assertEqual(str(sideagent._caller_sessions()), str(Path(folder) / "sessions"))  # noqa: SLF001
+
 
 class AccountLabelTest(unittest.TestCase):
     """号可以带标签：ds:2 是 ds 号上的第二个sideagent。"""
