@@ -1041,12 +1041,30 @@ async function runBtwCommand($, ctx, questionText) {
       }
       if (st.seq !== seq) return
       entry.questionEnglish = questionEnglish
-      const result = await $.model.complete({
-        from: {},
-        prompt: `Side question (answer directly in plain text; do not use tools):\n${questionEnglish}`,
-        maxTokens: 2048,
-        timeoutMs: BTW_TIMEOUT_MS,
-      }, controller ? { signal: controller.signal } : undefined)
+      const promptText = `Side question (answer directly in plain text; do not use tools):\n${questionEnglish}`
+      const opts = controller ? { signal: controller.signal } : undefined
+      let result
+      try {
+        result = await $.model.complete({
+          from: {},
+          prompt: promptText,
+          maxTokens: 2048,
+          timeoutMs: BTW_TIMEOUT_MS,
+        }, opts)
+      } catch (err) {
+        const message = String(err && err.message || err || '')
+        if (!/nothing to read|no request|host check/i.test(message)) throw err
+        // 新会话/恢复后宿主可能没有 held request；退回显式带上下文消息的 completion。
+        const model = await $.session.model()
+        const history = await $.session.messages({ as: 'api', last: 20 })
+        const messages = Array.isArray(history) ? history : []
+        result = await $.model.complete({
+          model,
+          prompt: [...messages, { role: 'user', content: [{ type: 'text', text: promptText }] }],
+          maxTokens: 2048,
+          timeoutMs: BTW_TIMEOUT_MS,
+        }, opts)
+      }
       if (st.seq !== seq) return
       if (!result || result.isAnswered !== true || !String(result.text || '').trim()) {
         const reason = result && result.reason ? `${result.reason}${result.status ? ` ${result.status}` : ''}` : '模型没有返回文本'
