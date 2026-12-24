@@ -68,7 +68,7 @@ Claude Code 会话（Mods API）
 
 ## 会话内命令
 
-- `/cca translate [status]`、`on|off|toggle`、`original|translated|display`；
+- `/cca t`（或 `translate`）：无参数/status、`on|off`、`en`=原始英文、`zh`=中文显示、`d`=切换显示；兼容 original/translated/display 全名；
 - 与 sideagents-panel 的 `/cca` 合并（不额外注册 /cca-translate）；translator 通过 `command.run {command:"cca"}` 处理 `translate` 子命令，非 translate 交给下一个 hook；未装面板时才兜底注册 `/cca`；
 - `on/off` 尝试通过 `$.config.set(<plugin>.enabled)` 写回设置，失败仍本次会话生效；`original/translated` 存到 `$.store` 的 `pref:display`：`original` 显示原始英文 transcript（用户英文译文 + 助手英文原文）；`translated` 显示中文界面（用户中文原文 + 助手中文译文）。
 

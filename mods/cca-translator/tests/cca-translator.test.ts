@@ -519,13 +519,13 @@ test('/cca translate 支持 on/off 与 original/translated 切换', async ($, on
   on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
 
-  const off: any = await $.command.run({ command: 'cca', args: 'translate off' })
+  const off: any = await $.command.run({ command: 'cca', args: 't off' })
   expect(off.text).toContain('关闭')
   await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
   expect(submitted[0]).toBe('请检查')
   expect(calls.length).toBe(0)
 
-  const onRes: any = await $.command.run({ command: 'cca', args: 'translate on' })
+  const onRes: any = await $.command.run({ command: 'cca', args: 't on' })
   expect(onRes.text).toContain('开启')
   await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
   expect(submitted[1]).toBe('Please check')
@@ -547,14 +547,14 @@ test('/cca translate 支持 on/off 与 original/translated 切换', async ($, on
   })
   expect(await reply.find({ type: 'Text', text: 'Please check' })).toBeDefined()
 
-  await $.command.run({ command: 'cca', args: 'translate original' })
+  await $.command.run({ command: 'cca', args: 't en' })
   await reply.redraw({ text: 'Original English reply', isFirstOfReply: true })
   expect(await reply.find({ type: 'Text', text: 'Original English reply' })).toBeDefined()
   await user.redraw({ text: 'Please check', origin: { kind: 'composer' }, isExpanded: true })
   expect(await user.find({ type: 'Text', text: 'Please check' })).toBeDefined()
   expect(await user.find({ type: 'Text', text: '请检查' })).toBeUndefined()
 
-  await $.command.run({ command: 'cca', args: 'translate translated' })
+  await $.command.run({ command: 'cca', args: 't zh' })
   await reply.redraw({ text: 'Original English reply', isFirstOfReply: true })
   expect(await reply.find({ type: 'Text', text: 'Please check' })).toBeDefined()
   await user.redraw({ text: 'Please check', origin: { kind: 'composer' }, isExpanded: true })

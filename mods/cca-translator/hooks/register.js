@@ -328,8 +328,8 @@ async function registerTranslateCommand($, ctx) {
   try {
     await $.command.register({
       name: 'cca',
-      description: 'cca：/cca translate on|off|original|translated|status',
-      argumentHint: 'translate on|off|original|translated|status',
+      description: 'cca：/cca t on|off|en|zh（翻译开关与原文/中文显示）',
+      argumentHint: 't on|off|en|zh',
       immediate: true,
     })
   } catch {
@@ -340,7 +340,7 @@ async function registerTranslateCommand($, ctx) {
 function commandStatusText(ctx) {
   const enabledText = ctx.cfg.enabled ? '开启' : '关闭'
   const displayText = ctx.displayMode === 'original' ? '原文（原始英文对话）' : '译文（中文显示）'
-  return `翻译：${enabledText}；显示：${displayText}。用法：/cca translate on|off|original|translated|status|toggle|display`
+  return `翻译：${enabledText}；显示：${displayText}。用法：/cca t on|off|en|zh`
 }
 
 function renderSession($, ctx) {
@@ -947,7 +947,7 @@ export function register(on, options = {}) {
   on('command.run', { command: 'cca' }, async ($, e, next) => {
     const rawArgs = String(e.args || '').trim()
     const parts = rawArgs ? rawArgs.split(/\s+/) : []
-    if (!parts.length || parts[0].toLowerCase() !== 'translate') return next(e)
+    if (!parts.length || !['translate', 't'].includes(parts[0].toLowerCase())) return next(e)
     const arg = parts.slice(1).join(' ').trim().toLowerCase()
     if (!arg || arg === 'status') {
       return { text: commandStatusText(ctx), isTextDisplayOnly: true }
@@ -977,7 +977,7 @@ export function register(on, options = {}) {
       try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
       return { text: '已切换为显示译文（中文显示）。', isTextDisplayOnly: true }
     }
-    if (arg === 'display' || arg === 'toggle-display') {
+    if (arg === 'display' || arg === 'toggle-display' || arg === 'd') {
       const mode = ctx.displayMode === 'original' ? 'translated' : 'original'
       await saveDisplayPref($, ctx, mode)
       try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }

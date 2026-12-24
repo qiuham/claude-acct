@@ -27,7 +27,7 @@ export const SUBCOMMANDS = [
   { name: 'attach', title: '挂上', note: '把本机别的会话挂到这里的 sideagent 面板上' },
   { name: 'handoff', title: '换号', note: '马上把本会话换到别的号（选号，或自动按额度挑）' },
   { name: 'stay', title: '留下', note: '本会话留在这个号，额度到提醒点也不搬（撞墙照搬）' },
-  { name: 'translate', title: '翻译', note: '开关中英翻译，切换显示原文/译文（on|off|original|translated）' },
+  { name: 'translate', title: '翻译', note: '翻译开关与显示：/cca t on|off|en|zh' },
 ]
 
 // 换号 / 留下：交给 cca（它登记给常驻的 watchdog），把 cca 的回话原样显示
@@ -164,7 +164,7 @@ export async function runCca($, e, next) {
     await openMenu($)
     return {}
   }
-  if (name === 'translate') {
+  if (name === 'translate' || name === 't') {
     // 由 cca-translator 插件的 command.run 钩子接手；未安装时给提示
     if (typeof next === 'function') {
       const result = await next(e)
