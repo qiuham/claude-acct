@@ -1008,6 +1008,10 @@ def _ensure_started(name: str, cwd: str, idle_seconds: int, claude_args: list,  
     (folder is not None and folder.exists()) or die(f"{account} is not a configured account")
     agent_dir(name).mkdir(parents=True, exist_ok=True)
     env = accounts_api.child_env()
+    # 常驻进程仍要按主会话的配置目录查调用方登记表；目标 Claude/ACP 启动时会重写或清掉它
+    caller_config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if caller_config_dir:
+        env["CLAUDE_CONFIG_DIR"] = caller_config_dir
     # 归属只记“主会话是哪个 claude 进程”；会话编号、socket 每次投递前到登记表现查
     caller = caller_now()
     owner = owner_of(caller)

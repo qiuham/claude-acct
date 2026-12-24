@@ -155,18 +155,11 @@ class CallerDirTest(unittest.TestCase):
             if saved is not None:
                 os.environ["CLAUDE_CONFIG_DIR"] = saved
 
-    def test_server_uses_owner_account_for_caller_sessions(self):
-        # 常驻进程环境里没有 CLAUDE_CONFIG_DIR，只有派活主会话的号
-        folder = Path.home() / ".claude-accounts" / "003" / "sessions"
-        saved = os.environ.pop("CLAUDE_CONFIG_DIR", None)
-        try:
-            with _env("CCA_OWNER_ACCOUNT", "003"):
-                server = sideagent._SideagentServer("ds#t1", "/tmp", 60, [])  # noqa: SLF001
-                self.assertEqual(server.owner_account, "003")
-                self.assertEqual(server.caller_sessions, folder)
-        finally:
-            if saved is not None:
-                os.environ["CLAUDE_CONFIG_DIR"] = saved
+    def test_server_caller_sessions_follows_config_dir(self):
+        with _env("CLAUDE_CONFIG_DIR", "/tmp/caller-cfg"), _env("CCA_OWNER_ACCOUNT", "003"):
+            server = sideagent._SideagentServer("ds#t1", "/tmp", 60, [])  # noqa: SLF001
+            self.assertEqual(server.owner_account, "003")
+            self.assertEqual(server.caller_sessions, Path("/tmp/caller-cfg/sessions"))
 
     def test_build_env_and_scrub_strip_sideagent_handoff_without_claudecode(self):
         from cca import env as cca_env  # noqa: PLC0415

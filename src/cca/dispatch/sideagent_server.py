@@ -32,10 +32,8 @@ class _SideagentServer:
         self.cwd = cwd
         self.idle_seconds = idle_seconds
         self.claude_args = claude_args
-        # 常驻进程环境没有 CLAUDE_CONFIG_DIR，调用方登记表按 spawn 时记下的 owner 号定位
-        self.owner_account = core._owner_account()
         # 登记表镜像：sideagent的条目发给调用方，调用方的条目发给sideagent。
-        self.caller_sessions = accounts_api.registry_dir(self.owner_account)
+        self.caller_sessions = core._caller_sessions()
         self.agent_sessions = accounts_api.registry_dir(self.account)
         self.mirrored: set[Path] = set()
         self.progress = core._progress_path(name)
@@ -103,6 +101,7 @@ class _SideagentServer:
             owner = {}
         self.owner = core.owner_of({"pid": owner.get("pid"), "procStart": owner.get("proc_start"),
                                "sessionId": owner.get("session")})
+        self.owner_account = core._owner_account()
         self.notify_turn = False
         self.caller_socket = ""
         self.caller_name = ""
