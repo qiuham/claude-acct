@@ -388,6 +388,22 @@ NESTED_ENV_KEYS = (
     "CCA_OWNER_ACCOUNT",
 )
 
+# spawn 出来的 sideagent 常驻进程环境里带着这些值；它再起目标号 claude/agy 时必须清掉，
+# 不能靠 CLAUDECODE 判断（常驻进程的 CLAUDECODE 已经被 child_env 清掉了）。
+SIDEAGENT_HANDOFF_ENV_KEYS = (
+    "CCA_OWNER",
+    "CCA_OWNER_SESSION",
+    "CCA_OWNER_ACCOUNT",
+    "CCA_LABEL",
+    "CCA_DESCRIPTION",
+    "CCA_CALLER_AGENT",
+)
+
+
+def _scrub_sideagent_handoff(env: dict) -> None:
+    for key in SIDEAGENT_HANDOFF_ENV_KEYS:
+        env.pop(key, None)
+
 
 def _scrub_nested(env: dict) -> None:
     """从 claude 会话里启动时，把父会话留下的标记清掉。
@@ -405,6 +421,7 @@ def _scrub_nested(env: dict) -> None:
 def scrub_child_env(env: dict) -> dict:
     """给非 Claude 的子进程（如 ACP 号）清理从 Claude 会话继承的标记、中文 locale 和配置目录。"""
     _scrub_nested(env)
+    _scrub_sideagent_handoff(env)
     _apply_locale(env, detect=False)
     env.pop("CLAUDE_CONFIG_DIR", None)
     for key in [name for name in env if name.startswith(("ANTHROPIC_", "CLAUDE_CODE_USE_"))]:
@@ -444,6 +461,7 @@ def build_env(name: str, *, strict: bool = True) -> dict:
     """
     env = with_runtime_defaults(dict(os.environ))
     _scrub_nested(env)
+    _scrub_sideagent_handoff(env)
     _apply_locale(env)
     # 渲染模式：fullscreen 就开 alt-screen 渲染（等价 claude --tui fullscreen）；
     # default 时清掉，免得从别的 fullscreen 会话里继承下来。

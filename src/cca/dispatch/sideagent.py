@@ -193,13 +193,8 @@ def _session_cwd(path: Path) -> str:
 
 
 def _caller_sessions() -> Path:
-    """调用方（主会话）的登记表目录。sideagent 只能在 Claude 会话里用。
-
-    主会话里的 MCP 进程有 CLAUDE_CONFIG_DIR；sideagent 常驻进程的环境被清理过，
-    只有 CCA_OWNER_ACCOUNT，按 owner 号定位调用方登记表。
-    """
-    owner_account = os.environ.get("CCA_OWNER_ACCOUNT") or ""
-    folder = accounts_api.registry_dir(owner_account or None)
+    """调用方（主会话）的登记表目录。sideagent 只能在 Claude 会话里用。"""
+    folder = accounts_api.registry_dir()
     if folder is None:
         msg = "sideagent can only be used in a cca-started session: CLAUDE_CONFIG_DIR is not set"
         raise SystemExit(msg)

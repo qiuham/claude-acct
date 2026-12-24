@@ -17,7 +17,8 @@ import tempfile
 from pathlib import Path
 
 # 这些变量会让代码认出「当前是哪个真实会话 / 哪个真实号」；测试要用时自己 patch.dict
-LEAKY_ENV = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_JOB_DIR")
+LEAKY_ENV = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_JOB_DIR", "CCA_OWNER", "CCA_OWNER_SESSION",
+             "CCA_OWNER_ACCOUNT", "CCA_LABEL", "CCA_DESCRIPTION", "CCA_CALLER_AGENT")
 # 有些测试（sideagent）要求「在 cca 起的会话里」，需要一个 CLAUDE_CONFIG_DIR：给它临时 HOME 里的一个号，
 # 而不是继承真实环境里的那个（以前测试因此往真实 ~/.claude-accounts/ds/sessions 写过假登记）
 TEST_PROFILE = "ds"

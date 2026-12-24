@@ -146,13 +146,43 @@ class CallerDirTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/cfg/a"}):
             self.assertEqual(str(sideagent._caller_sessions()), "/cfg/a/sessions")  # noqa: SLF001
 
-    def test_uses_owner_account_in_scrubbed_child_env(self):
-        # sideagent 常驻进程环境里没有 CLAUDE_CONFIG_DIR，只有派活主会话的号
-        folder = str(Path.home() / ".claude-accounts" / "003")
-        with contextlib.ExitStack() as stack:
-            stack.enter_context(_env("CLAUDE_CONFIG_DIR", "/tmp/other"))
-            stack.enter_context(_env("CCA_OWNER_ACCOUNT", "003"))
-            self.assertEqual(str(sideagent._caller_sessions()), str(Path(folder) / "sessions"))  # noqa: SLF001
+    def test_caller_sessions_ignores_owner_account_without_config_dir(self):
+        saved = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        try:
+            with _env("CCA_OWNER_ACCOUNT", "003"), self.assertRaises(SystemExit):
+                sideagent._caller_sessions()  # noqa: SLF001
+        finally:
+            if saved is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = saved
+
+    def test_server_uses_owner_account_for_caller_sessions(self):
+        # 常驻进程环境里没有 CLAUDE_CONFIG_DIR，只有派活主会话的号
+        folder = Path.home() / ".claude-accounts" / "003" / "sessions"
+        saved = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        try:
+            with _env("CCA_OWNER_ACCOUNT", "003"):
+                server = sideagent._SideagentServer("ds#t1", "/tmp", 60, [])  # noqa: SLF001
+                self.assertEqual(server.owner_account, "003")
+                self.assertEqual(server.caller_sessions, folder)
+        finally:
+            if saved is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = saved
+
+    def test_build_env_and_scrub_strip_sideagent_handoff_without_claudecode(self):
+        from cca import env as cca_env  # noqa: PLC0415
+
+        handoff = {
+            "CCA_OWNER": "{}", "CCA_OWNER_ACCOUNT": "003", "CCA_OWNER_SESSION": "s",
+            "CCA_LABEL": "l", "CCA_DESCRIPTION": "d", "CCA_CALLER_AGENT": "a",
+        }
+        base = {"HOME": str(Path.home()), "PATH": os.environ.get("PATH", ""),
+                "CCA_TZ": "UTC", "CCA_PROXY": "none", **handoff}
+        with mock.patch.dict(os.environ, base, clear=True):
+            got_build = cca_env.build_env("ds", strict=False)
+            got_scrub = cca_env.scrub_child_env(dict(os.environ))
+        for got in (got_build, got_scrub):
+            for key in cca_env.SIDEAGENT_HANDOFF_ENV_KEYS:
+                self.assertNotIn(key, got)
 
 
 class AccountLabelTest(unittest.TestCase):
