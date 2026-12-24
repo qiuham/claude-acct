@@ -75,6 +75,11 @@ Claude Code 会话（Mods API）
 - 与 sideagents-panel 的 `/cca` 合并（不额外注册 /cca-translate）；translator 通过 `command.run {command:"cca"}` 处理 `translate` 子命令，非 translate 交给下一个 hook；未装面板时才兜底注册 `/cca`；
 - `on/off` 尝试通过 `$.config.set(<plugin>.enabled)` 写回设置，失败仍本次会话生效；`original/translated` 存到 `$.store` 的 `pref:display`：`original` 显示原始英文 transcript（用户英文译文 + 助手英文原文）；`translated` 显示中文界面（用户中文原文 + 助手中文译文）。
 
+## Recap（会话摘要）
+
+- `/recap` 命令输出通过 `ui.render` 的 `CommandOutput`（`props.command === "recap"`）按缓存翻译为中文，和助手回复一样支持 `F2/Alt+Z` 与 `/cca translate en|zh` 动态切换原文/译文；历史 `/recap` 输出按 `requestId` 懒补译并持久化。
+- 自动 `away_summary` recap 行是 `system` 通知，没有 `ui.render` 组件；插件在 `session.append` 写入时按当前显示模式改写内容为中文（翻译失败保留原文，不阻塞）。由于宿主限制，已生成的行无法动态切回英文；切换显示模式后对之后新生成的自动 recap 生效。
+
 ## CLI
 
 ```bash
@@ -90,3 +95,4 @@ cca translator test    [--profile 号] [--key-file 路径] [--proxy 地址|none]
 - 流式输出期间显示英文，turn 完成后变中文；极端强退且翻译尚未完成时该条显示英文。
 - 单 session 512 KB / 30 天 TTL；接近宿主 `$.store` 4 MiB 总上限时按 `updatedAt` 淘汰最旧非当前 session；仍写失败时仅降级内存。
 - 不翻译 thinking/工具结果/子代理消息；支持 compaction summary（`session.append door=compaction` 翻译缓存，UserMessage 渲染替换中文）；`/btw` overlay 不经过 hooks/ui.render，无法翻译。
+- 自动 `away_summary` recap 没有宿主 `ui.render` 组件（参见 anthropics/claude-code #102794、#115144）：可在写入时翻译，但已生成行的原文/译文不能动态切换；`/recap` 命令输出是 `CommandOutput`，可正常动态切换。

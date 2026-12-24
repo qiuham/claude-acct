@@ -907,6 +907,42 @@ function looksLikeCompactionSummary(text) {
   return /^(?:This session is being continued from a previous conversation|The following is a summary of the conversation|Summary of the conversation so far)/i.test(head)
 }
 
+function isRecapNotice(e) {
+  if (!e || !e.message || e.message.type !== 'system') return false
+  const name = e.message.name || e.message.subtype || ''
+  return name === 'away_summary' || name === 'post_turn_summary'
+}
+
+async function translateRecapNotice($, ctx, e) {
+  if (!isRecapNotice(e)) return null
+  await loadDisplayPref($, ctx)
+  if (ctx.displayMode === 'original') return null
+  const blocks = Array.isArray(e.message.content) ? e.message.content : []
+  const content = []
+  let changed = false
+  for (const block of blocks) {
+    if (block && block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+      try {
+        const translated = await translateAll($, ctx, block.text, {
+          target: 'zh-Hans',
+          purpose: 'reply',
+          requireEnglish: false,
+        })
+        if (translated && translated.trim() && translated !== block.text) {
+          content.push({ ...block, text: translated })
+          changed = true
+          continue
+        }
+      } catch {
+        // 摘要行是非关键展示：翻译失败时保留原文，不阻塞写入 transcript
+      }
+    }
+    content.push(block)
+  }
+  if (!changed) return null
+  return { ...e, message: { ...e.message, content } }
+}
+
 async function maybeRestorePromptText($, ctx) {
   if (!ctx.cfg.enabled) return false
   let text = ''
@@ -1348,6 +1384,10 @@ export function register(on, options = {}) {
     if (!ctx.cfg.enabled) return next(e)
     const s = await ensureSession($, ctx)
     if (!s) return next(e)
+    if (isRecapNotice(e)) {
+      const rewritten = await translateRecapNotice($, ctx, e)
+      if (rewritten) return next(rewritten)
+    }
     if (e.door === 'compaction' && e.message && e.uuid && typeof e.uuid === 'string') {
       const texts = textBlocks(e.message.content).filter(t => t && t.trim())
       if (texts.length) {
@@ -1493,6 +1533,28 @@ export function register(on, options = {}) {
     if (translation) return next({ ...e, props: { ...e.props, text: translation } })
     if (!ctx.activeTurn && !ctx.turnFinishing && ctx.turnTimers.size === 0
         && e.requestId && e.props?.onScreen !== null && e.props?.isSummary !== true) {
+      scheduleHistoricalTranslation($, ctx, s, { uuid: e.requestId, text })
+    }
+    return next(e)
+  })
+
+  on('ui.render', { component: 'CommandOutput' }, async ($, e, next) => {
+    if (!ctx.cfg.enabled) return next(e)
+    if (e.props?.command !== 'recap') return next(e)
+    await loadDisplayPref($, ctx)
+    if (ctx.displayMode === 'original') return next(e)
+    const text = typeof e.props?.text === 'string' ? e.props.text : ''
+    if (!text.trim()) return next(e)
+    const s = await renderSession($, ctx)
+    if (!s || !s.loaded) return next(e)
+    const sourceHash = hashNorm(text)
+    let translation = lookupAssistantTranslation(s, e.requestId, sourceHash)
+    if (!translation && !hasAssistantIdentity(s, e.requestId, sourceHash)) {
+      await ensureCrossIndex($, ctx)
+      translation = lookupCrossAssistant(ctx, e.requestId, sourceHash)
+    }
+    if (translation) return next({ ...e, props: { ...e.props, text: translation } })
+    if (e.requestId && e.props?.onScreen !== null) {
       scheduleHistoricalTranslation($, ctx, s, { uuid: e.requestId, text })
     }
     return next(e)

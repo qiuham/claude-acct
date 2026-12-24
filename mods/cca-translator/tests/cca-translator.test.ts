@@ -587,6 +587,57 @@ test('compaction summary 也会翻译并显示中文', async ($, on) => {
   expect(calls.length).toBe(1)
 })
 
+test('/recap 命令输出翻译为中文并支持原文/译文切换', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, () => '回顾中文')
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const original = 'The task was to reply with ok. Nothing is pending.'
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'CommandOutput', requestId: 'recap-1',
+    props: { command: 'recap', args: '', text: original, isErrored: false },
+  } as any)
+  await clock.advance(0)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await clock.advance(10)
+  expect(await ui.find({ type: 'Text', text: '回顾中文' })).toBeDefined()
+  await $.command.run({ command: 'cca', args: 'translate en' })
+  await ui.redraw({ command: 'recap', args: '', text: original, isErrored: false } as any)
+  expect(await ui.find({ type: 'Text', text: original })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '回顾中文' })).toBeUndefined()
+  await $.command.run({ command: 'cca', args: 'translate zh' })
+  await ui.redraw({ command: 'recap', args: '', text: original, isErrored: false } as any)
+  expect(await ui.find({ type: 'Text', text: '回顾中文' })).toBeDefined()
+})
+
+test('away_summary recap 写入时翻译为中文，原文模式保留英文', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, () => '上次工作中文摘要')
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const original = 'You were working on the parser and stopped before tests.'
+  const zh: any = await $.session.append({
+    door: 'notice',
+    origin: { kind: 'engine' },
+    uuid: 'recap-zh',
+    message: { type: 'system', name: 'away_summary', content: [{ type: 'text', text: original }] },
+  })
+  expect(zh.message.content[0].text).toBe('上次工作中文摘要')
+  await $.command.run({ command: 'cca', args: 'translate en' })
+  const en: any = await $.session.append({
+    door: 'notice',
+    origin: { kind: 'engine' },
+    uuid: 'recap-en',
+    message: { type: 'system', name: 'away_summary', content: [{ type: 'text', text: original }] },
+  })
+  expect(en.message.content[0].text).toBe(original)
+  expect(calls.length).toBe(1)
+})
+
 test('/cca btw 在 Pane 中翻译显示，不返回 transcript 文本', async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)
