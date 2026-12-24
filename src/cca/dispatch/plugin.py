@@ -11,6 +11,9 @@
 
 from __future__ import annotations
 
+import json
+import os
+import stat
 import subprocess
 
 from cca import accounts_api
@@ -51,6 +54,43 @@ def _run(name: str, args: list, cwd: str | None = None,
     return ok, (message[-1] if message else "")
 
 
+def _load_settings(path):
+    """读 settings.json；不存在返回 {}，读取/解析失败返回 None（绝不覆写坏文件）。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_settings(path, data: dict) -> bool:
+    """原子写 settings.json，保留原权限，避免写一半或并发读时清空用户配置。"""
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError:
+            mode = None
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
 def _drop_legacy_settings(name: str) -> bool:
     """从这个号的 settings.json 里直接删掉旧名字的插件和 marketplace 键。
 
@@ -58,14 +98,11 @@ def _drop_legacy_settings(name: str) -> bool:
     只在第一个号上成功，后面的号报 not found，settings.json 里的旧键就一直留着。
     所以照 `cca mcp install` 清旧 MCP 键的做法，直接改文件。返回有没有改。
     """
-    import json  # noqa: PLC0415
-
     path = accounts_api.settings_path(name)
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    if path is None:
         return False
-    if not isinstance(data, dict):
+    data = _load_settings(path)
+    if data is None:
         return False
     changed = False
     enabled = data.get("enabledPlugins")
@@ -82,8 +119,8 @@ def _drop_legacy_settings(name: str) -> bool:
                 del markets[market]
                 changed = True
     if changed:
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return changed
+        return _write_settings(path, data)
+    return False
 
 
 def _drop_legacy(name: str) -> None:
@@ -126,12 +163,50 @@ def install_package(name: str, package: str, label: str = "插件") -> bool:
     return True
 
 
-def configure(name: str, package: str, values: dict) -> tuple[bool, str]:
-    """把非敏感插件选项写进这个号的 pluginConfigs；值通过 stdin 传给 claude。"""
-    import json  # noqa: PLC0415
+def ensure_enabled(name: str, package: str) -> bool:
+    """确保这个号的 settings.json 里插件是启用状态（install 不会把已禁用的重新启用）。"""
+    path = accounts_api.settings_path(name)
+    if path is None:
+        return False
+    data = _load_settings(path)
+    if data is None:
+        return False
+    plugins = data.get("enabledPlugins")
+    if not isinstance(plugins, dict):
+        plugins = {}
+        data["enabledPlugins"] = plugins
+    if plugins.get(package) is True:
+        return True
+    plugins[package] = True
+    return _write_settings(path, data)
 
-    return _run(name, ["plugin", "configure", package, "--values-stdin"],
-                stdin_text=json.dumps(values, ensure_ascii=False))
+
+def replace_options(name: str, package: str, values: dict) -> bool:
+    """直接替换某个号的 pluginConfigs[package].options，清掉旧配置残留字段。"""
+    path = accounts_api.settings_path(name)
+    if path is None:
+        return False
+    data = _load_settings(path)
+    if data is None:
+        return False
+    configs = data.get("pluginConfigs")
+    if not isinstance(configs, dict):
+        configs = {}
+        data["pluginConfigs"] = configs
+    entry = configs.get(package)
+    if not isinstance(entry, dict):
+        entry = {}
+        configs[package] = entry
+    options = {}
+    for key, value in values.items():
+        if isinstance(value, (bool, int, float)):
+            options[str(key)] = value
+        elif value is None:
+            options[str(key)] = ""
+        else:
+            options[str(key)] = str(value)
+    entry["options"] = options
+    return _write_settings(path, data)
 
 
 def install(name: str) -> bool:

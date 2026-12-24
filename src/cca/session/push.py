@@ -142,9 +142,15 @@ def live_session_ids(name: str) -> set:
     """这个号上进程还活着的会话（完整 id），读 daemon/roster.json，不起 claude，很快。
 
     会话说完一轮状态就是 done，但进程还在；要不要先 stop、目标号上是不是已经在跑，都看这个，
-    不看状态字。
+    不看状态字。daemon 重启 / 接管后 roster 里的 worker pid 可能落后，所以再用
+    `sessions/<pid>.json` 里实际存活的 pid 兜底，避免把正在跑的会话当成不在。
     """
-    return {item["full"] for item in _roster_sessions(name) if item.get("full")}
+    ids = {item["full"] for item in _roster_sessions(name) if item.get("full")}
+    for pid, entry in _registry_by_pid(name).items():
+        session_id = str(entry.get("sessionId") or "")
+        if session_id and _pid_alive(pid):
+            ids.add(session_id)
+    return ids
 
 def shares_sessions(name: str) -> bool:
     """这个号的对话目录是不是和大家共用的那一份（隔离号自己一份，别的号的对话它看不到）。"""

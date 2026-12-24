@@ -412,5 +412,21 @@ class RunHandoffTest(unittest.TestCase):
                 self.assertFalse(second)
 
 
+class LiveSessionIdsTest(unittest.TestCase):
+    def test_live_registry_entry_covers_stale_roster_pid(self):
+        """daemon 重启后 roster 里的 pid 可能落后，sessions/<pid>.json 里还活着的进程要算在跑。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "001" / "sessions"
+            folder.mkdir(parents=True)
+            full = "aaaa1111-0000-0000-0000-000000000000"
+            (folder / f"{os.getpid()}.json").write_text(
+                json.dumps({"pid": os.getpid(), "sessionId": full, "kind": "bg"}), encoding="utf-8")
+            with mock.patch.object(push, "profile_dir", side_effect=lambda name: root / name), \
+                    mock.patch.object(push, "_roster_sessions", return_value=[]):
+                ids = push.live_session_ids("001")
+        self.assertIn(full, ids)
+
+
 if __name__ == "__main__":
     unittest.main()

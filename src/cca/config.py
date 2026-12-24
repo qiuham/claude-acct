@@ -59,7 +59,7 @@ RESERVED_NAMES = tuple(SUBCOMMANDS) + tuple(REMOVED_COMMANDS)
 # 代理没有默认值：没配就拒绝启动 claude，避免账号从不明出口出去。
 DEFAULT_PROXY_URL = ""
 
-NO_PROXY_VALUE = "localhost,127.0.0.1,::1,.local,.svc,.svc.cluster.local,.cluster.local,.example.com"
+NO_PROXY_VALUE = "localhost,127.0.0.1,::1,.local,.svc,.svc.cluster.local,.cluster.local"
 
 PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
 
@@ -586,13 +586,18 @@ COMMAND_USAGE = {
   例: cca plugin install --all
       cca plugin list
 """,
-    "translator": """cca translator install [--all] [--profile 号] [--key-file=路径] | cca translator status [--all]
+    "translator": """cca translator install [--all] [--profile 号] [--key-file=路径] [--proxy=地址|none]
+  cca translator status [--all]
+  cca translator test [--profile 号]
 
-  开启中英翻译插件：用户在输入框打中文，先翻成英文再交给 Claude；回复只在界面显示中文。
-  插件按号安装，新开或重启会话后生效；不需要常驻服务或端口（每次翻译起一次性子进程调用仓库自带桥脚本）。
+  开启中英翻译插件：输入的中文翻成英文再交给 Claude；回复完成后只在界面显示中文（ESC 已中止的回复也会翻）。
+  插件按号安装，新开或重启会话后生效；不需要常驻服务、端口或 socket。每次翻译起一次性子进程调用自带桥脚本。
   DeepSeek key 默认读 ds 号的 ~/.claude-accounts/ds/.api-key，可用 --key-file 指定。
+  环境里有 CCA_PROXY/HTTPS_PROXY 时默认写入 proxy；直连可用 --proxy none 强制关闭。
+  test 会用该号当前配置实际翻译一句，确认 key/代理/桥可用。
   例: cca translator install --all
       cca translator status
+      cca translator test --profile ds
 """,
     "wake": """cca wake <号>… [--only=<前缀>] [--at=HH:MM] [--dry-run] | cca wake [status] | --once
 

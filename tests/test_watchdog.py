@@ -360,6 +360,14 @@ class IntentTest(AccountsCase):
         watchdog.request_move("b005", "b003", "sid-1")
         self.assertEqual(list(watchdog.read_intents()["moves"]), ["sid-1"])
 
+    def test_manual_move_clears_previous_failed_targets(self):
+        """手动 handoff 不能被以前的 bad 目标 / 冷却记录挡住。"""
+        watchdog._write_intents({"version": 1, "moves": {}, "stays": {},  # noqa: SLF001
+                                 "fails": {"sid-1": {"account": "b005", "n": watchdog.MAX_FAILS,
+                                                      "until": time.time() + 999, "bad": ["b004"]}}})
+        watchdog.request_move("b005", "b004", "sid-1", immediate=True)
+        self.assertNotIn("sid-1", watchdog.read_intents()["fails"])
+
     def test_immediate_move_is_flagged_and_wakes_the_daemon(self):
         before = watchdog._wake_stamp()  # noqa: SLF001
         watchdog.request_move("b005", "b004", "sid-1", immediate=True)

@@ -455,7 +455,7 @@ def _no_proxy_for_marker(marker: dict | None) -> str:
     for entry in NO_PROXY_VALUE.split(","):
         item = entry.strip()
         low = item.lower()
-        # 只处理后缀匹配（.example.com 这类）；localhost/127.0.0.1 等精确项保持原样
+        # 只处理后缀匹配（.local / .svc 这类）；localhost/127.0.0.1 等精确项保持原样
         if low.startswith(".") and (host == low[1:] or host.endswith(low)):
             continue
         if item:

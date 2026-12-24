@@ -25,10 +25,11 @@ from cca.account.store import (
     credential_expiry,
     key_state,
     profile_kind,
+    read_account_proxy,
     read_api_key,
     read_marker,
 )
-from cca.api.client import api_display
+from cca.api.client import api_display, proxy_settings
 from cca.api.oauth_usage import active_cards, has_profile_scope, oauth_block
 from cca.api.usage import (
     cached_resets,
@@ -436,6 +437,22 @@ def _status_identity(grid, row: dict, name: str) -> None:
     grid.add_row("账号", identity)
     grid.add_row("目录", _plain(row["dir"]))
 
+def _api_proxy_label(marker: dict, name: str) -> str:
+    """`cca status` 里给 API 号看的代理：空（builtin）是继承全局，不能显示成 none。"""
+    raw = str(marker.get("proxy") or "").strip()
+    low = raw.lower()
+    if low in ("", "builtin"):
+        effective, unset = proxy_settings(marker, read_account_proxy(name))
+        if effective:
+            return f"继承全局：{effective}"
+        return "未配置（继承全局）" if unset else "直连（全局 CCA_PROXY=none）"
+    if low in ("none", "off", "-"):
+        return "直连（none）"
+    if low == "inherit":
+        return "继承 shell 原值（inherit）"
+    return raw
+
+
 def _add_api_status_rows(grid, row: dict, name: str) -> None:
     """API 号特有的端点/模型/密钥/代理/额度行。"""
     marker = read_marker(name)[0] or {}
@@ -443,7 +460,7 @@ def _add_api_status_rows(grid, row: dict, name: str) -> None:
     grid.add_row("端点", _plain(row["base_url"]))
     grid.add_row("模型", _plain(str(marker.get("env", {}).get("ANTHROPIC_MODEL") or "-")))
     grid.add_row("密钥", _plain(state, style="green" if state != "缺失" else "yellow"))
-    grid.add_row("代理", _plain(str(marker.get("proxy") or "none")))
+    grid.add_row("代理", _plain(_api_proxy_label(marker, name)))
     drift = {k: v for k, v in api_env_vars(marker).items() if _settings_env(name).get(k) != v}
     if drift:
         grid.add_row(

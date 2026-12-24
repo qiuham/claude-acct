@@ -115,7 +115,8 @@ class ProxyLoginTest(unittest.TestCase):
         self.assertEqual(env["HOME"], acp.read(name)["home"])
         for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
             self.assertEqual(env[key], self.PROXY)
-        self.assertIn(".example.com", env["NO_PROXY"])
+        self.assertIn(".svc.cluster.local", env["NO_PROXY"])
+        self.assertNotIn(".example.com", env["NO_PROXY"])
 
     def test_launch_env_scrubs_inherited_claude_vars(self):
         name = new_account()

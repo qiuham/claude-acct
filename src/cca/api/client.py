@@ -139,7 +139,7 @@ def parse_catalog(payload) -> list:
     return out
 
 class _ExplicitProxyHandler(urllib.request.ProxyHandler):
-    """显式配置的代理必须生效，不能因为进程里的 NO_PROXY（如 .example.com）被绕过。"""
+    """显式配置的代理必须生效，不能因为进程里的 NO_PROXY 后缀被绕过。"""
 
     def proxy_open(self, req, proxy, type):  # noqa: A002 - 与 urllib 接口一致
         import base64  # noqa: PLC0415

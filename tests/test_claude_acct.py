@@ -899,7 +899,8 @@ class CliTest(unittest.TestCase):
         self.seed_api_profile("002", proxy="http://my-proxy:8080")
         env = self.build_env_of("002")
         self.assertEqual(env["HTTPS_PROXY"], "http://my-proxy:8080")
-        self.assertIn(".example.com", env["NO_PROXY"])
+        self.assertIn(".svc.cluster.local", env["NO_PROXY"])
+        self.assertNotIn(".example.com", env["NO_PROXY"])
         self.assertNotIn("api.deepseek.com", env["NO_PROXY"])
 
     def test_api_env_proxy_keeps_endpoint_off_no_proxy(self):
@@ -910,18 +911,20 @@ class CliTest(unittest.TestCase):
         self.assertEqual(env["HTTPS_PROXY"], "http://my-proxy:8080")
         self.assertNotIn(".example.com", env["NO_PROXY"])
         self.assertIn("localhost", env["NO_PROXY"])
-        self.seed_api_profile("sub", base_url="https://sub.example.org",
+        self.seed_api_profile("sub", base_url="https://sub.example.com",
                               provider="generic", proxy="http://my-proxy:8080")
         env2 = self.build_env_of("sub")
-        self.assertIn(".example.com", env2["NO_PROXY"])
-        self.assertNotIn("sub.example.org", env2["NO_PROXY"])
+        self.assertIn(".svc.cluster.local", env2["NO_PROXY"])
+        self.assertNotIn(".example.com", env2["NO_PROXY"])
+        self.assertNotIn("sub.example.com", env2["NO_PROXY"])
 
     def test_api_env_builtin_uses_global_proxy_for_endpoint(self):
         """单号空（builtin）继承 CCA_PROXY；端点也走代理，不再放进 NO_PROXY。"""
         self.seed_api_profile("002", proxy="")
         env = self.build_env_of("002", env_extra={"CCA_PROXY": "http://global:7897"})
         self.assertEqual(env["HTTPS_PROXY"], "http://global:7897")
-        self.assertIn(".example.com", env["NO_PROXY"])
+        self.assertIn(".svc.cluster.local", env["NO_PROXY"])
+        self.assertNotIn(".example.com", env["NO_PROXY"])
         self.assertNotIn("api.deepseek.com", env["NO_PROXY"])
 
     def test_oauth_env_requires_proxy(self):
@@ -2817,6 +2820,14 @@ class CliTest(unittest.TestCase):
         self.assertIn("订阅", r.stdout)
         self.assertNotIn("首订日", r.stdout)
 
+    def test_status_shows_inherited_global_proxy_not_none(self):
+        """API 号清单 proxy 为空是继承全局，不是 none 直连。"""
+        self.seed_api_profile("sub", base_url="https://gw.example", provider="generic", proxy="")
+        r = self.run_cli("status", "sub", CCA_PROXY="http://global-proxy:7897")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("继承全局：http://global-proxy:7897", r.stdout)
+        self.assertNotIn("代理  none", r.stdout)
+
     def test_ls_shows_current_time(self):
         """表头要有"现在几点"—— 重置时刻是绝对时间，没有当前时间就得自己做减法。"""
         self.run_cli("new", "002")
@@ -3828,7 +3839,8 @@ class CliTest(unittest.TestCase):
         self.assertEqual(data["off_http"], "http://inherited:1")
         self.assertEqual(data["custom_https"], "http://my-proxy:3128")
         self.assertEqual(data["custom_http"], "http://my-proxy:3128")
-        self.assertIn(".example.com", data["custom_no_proxy"])
+        self.assertIn(".svc.cluster.local", data["custom_no_proxy"])
+        self.assertNotIn(".example.com", data["custom_no_proxy"])
 
     def test_run_proxy_none_keeps_inherited(self):
         self.run_cli("new", "002")

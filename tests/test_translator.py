@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -39,16 +40,29 @@ class TranslatorInstallTest(unittest.TestCase):
     def test_default_key_file_from_ds_account(self):
         self.assertEqual(translator.default_key_file(), str(self.key))
 
-    def test_install_account_sets_command_transport_and_key_path(self):
+    def test_install_account_writes_minimal_options(self):
         configured = []
         with mock.patch.object(plugin, "install_package", return_value=True) as install, \
-                mock.patch.object(plugin, "configure",
+                mock.patch.object(plugin, "ensure_enabled", return_value=True) as enable, \
+                mock.patch.object(plugin, "replace_options",
                                   side_effect=lambda name, package, values: configured.append(
-                                      (name, package, values)) or (True, "")):
-            self.assertTrue(translator.install_account("002", str(self.key)))
+                                      (name, package, values)) or True):
+            self.assertTrue(translator.install_account("002", str(self.key), "http://127.0.0.1:7890"))
         install.assert_called_once_with("002", translator.TRANSLATOR_PACKAGE, "翻译插件")
+        enable.assert_called_once_with("002", translator.TRANSLATOR_PACKAGE)
         self.assertEqual(configured, [("002", translator.TRANSLATOR_PACKAGE,
-                                       {"transport": "command", "key_file": str(self.key)})])
+                                       {"enabled": True, "key_file": str(self.key),
+                                        "proxy": "http://127.0.0.1:7890"})])
+
+    def test_options_parse_proxy_and_disable(self):
+        rest, key, proxy = translator._options(["--all", "--proxy=http://p:1"])  # noqa: SLF001
+        self.assertEqual((rest, key, proxy), (["--all"], "", "http://p:1"))
+        rest, key, proxy = translator._options(["--all", "--proxy", "none"])  # noqa: SLF001
+        self.assertEqual((rest, key, proxy), (["--all"], "", ""))
+
+    def test_default_proxy_prefers_cca_proxy(self):
+        with mock.patch.dict(os.environ, {"CCA_PROXY": "http://p:1", "HTTPS_PROXY": "http://p:2"}):
+            self.assertEqual(translator.default_proxy(), "http://p:1")
 
     def test_missing_key_file_dies(self):
         with self.assertRaises(SystemExit):
@@ -59,14 +73,94 @@ class TranslatorInstallTest(unittest.TestCase):
         settings.write_text(json.dumps({
             "enabledPlugins": {translator.TRANSLATOR_PACKAGE: True},
             "pluginConfigs": {translator.TRANSLATOR_PACKAGE: {"options": {
-                "transport": "command", "key_file": str(self.key)}}},
+                "enabled": "true", "key_file": str(self.key),
+                "proxy": "http://user:pass@p:1"}}},
         }), encoding="utf-8")
         with mock.patch("builtins.print") as printed:
             translator._status("ds")  # noqa: SLF001
         text = " ".join(str(call.args[0]) for call in printed.call_args_list)
         self.assertIn("已装", text)
-        self.assertIn("command", text)
         self.assertIn("存在", text)
+        self.assertIn("***@p:1", text)
+        self.assertNotIn("user:pass", text)
+
+    def test_replace_options_cleans_legacy_fields(self):
+        settings = self.ds / "settings.json"
+        settings.write_text(json.dumps({
+            "enabledPlugins": {"other@mods": True},
+            "pluginConfigs": {translator.TRANSLATOR_PACKAGE: {"options": {
+                "transport": "command", "translate_output": "true", "endpoint": "x"}},
+                "other@mods": {"options": {"keep": "yes"}}},
+        }), encoding="utf-8")
+        ok = plugin.replace_options("ds", translator.TRANSLATOR_PACKAGE, {
+            "enabled": True, "key_file": str(self.key), "proxy": "http://p:1"})
+        self.assertTrue(ok)
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        self.assertEqual(data["pluginConfigs"][translator.TRANSLATOR_PACKAGE]["options"], {
+            "enabled": True, "key_file": str(self.key), "proxy": "http://p:1"})
+        self.assertEqual(data["pluginConfigs"]["other@mods"], {"options": {"keep": "yes"}})
+        self.assertTrue(data["enabledPlugins"]["other@mods"])
+
+    def test_invalid_settings_json_is_not_overwritten(self):
+        settings = self.ds / "settings.json"
+        original = '{"broken": '
+        settings.write_text(original, encoding="utf-8")
+        self.assertFalse(plugin.ensure_enabled("ds", translator.TRANSLATOR_PACKAGE))
+        self.assertFalse(plugin.replace_options("ds", translator.TRANSLATOR_PACKAGE, {"enabled": True}))
+        self.assertEqual(settings.read_text(encoding="utf-8"), original)
+
+    def test_replace_options_preserves_boolean_and_status_disabled(self):
+        settings = self.ds / "settings.json"
+        settings.write_text(json.dumps({
+            "enabledPlugins": {translator.TRANSLATOR_PACKAGE: True},
+        }), encoding="utf-8")
+        self.assertTrue(plugin.replace_options("ds", translator.TRANSLATOR_PACKAGE, {
+            "enabled": True, "key_file": str(self.key), "proxy": ""}))
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        self.assertIs(data["pluginConfigs"][translator.TRANSLATOR_PACKAGE]["options"]["enabled"], True)
+        plugin.replace_options("ds", translator.TRANSLATOR_PACKAGE, {
+            "enabled": False, "key_file": str(self.key), "proxy": ""})
+        with mock.patch("builtins.print") as printed:
+            translator._status("ds")  # noqa: SLF001
+        text = " ".join(str(call.args[0]) for call in printed.call_args_list)
+        self.assertIn("enabled=false", text)
+        self.assertNotIn("user:pass", text)
+
+    def test_install_refuses_proxy_credentials(self):
+        with mock.patch.object(plugin, "install_package") as install:
+            self.assertFalse(translator.install_account("ds", str(self.key), "http://user:secret@host:1"))
+            install.assert_not_called()
+
+    def test_mask_proxy_edge_cases(self):
+        self.assertEqual(translator._mask_proxy("http://user:secret@host:1"), "http://***@host:1")  # noqa: SLF001
+        self.assertNotIn("secret", translator._mask_proxy("user:secret@host:7890"))  # noqa: SLF001
+        self.assertEqual(translator._mask_proxy("http://user:secret@host:abc"), "<invalid proxy>")  # noqa: SLF001
+        self.assertNotIn("secret", translator._mask_proxy("http://user:secret@[::1]:7890"))  # noqa: SLF001
+
+    def test_test_command_respects_explicit_direct_proxy(self):
+        settings = self.ds / "settings.json"
+        settings.write_text(json.dumps({
+            "pluginConfigs": {translator.TRANSLATOR_PACKAGE: {"options": {
+                "key_file": str(self.key), "proxy": ""}}},
+        }), encoding="utf-8")
+        with mock.patch.object(translator, "test_bridge", return_value=0) as bridge, \
+                mock.patch.object(translator, "default_proxy", return_value="http://env:1"):
+            self.assertEqual(translator.cmd_translator(["test", "--profile", "ds"]), 0)
+            bridge.assert_called_with(str(self.key), "")
+
+    def test_test_command_uses_profile_proxy_override(self):
+        settings = self.ds / "settings.json"
+        settings.write_text(json.dumps({
+            "pluginConfigs": {translator.TRANSLATOR_PACKAGE: {"options": {
+                "key_file": str(self.key), "proxy": "http://configured:1"}}},
+        }), encoding="utf-8")
+        with mock.patch.object(translator, "test_bridge", return_value=0) as bridge, \
+                mock.patch.object(translator, "default_proxy", return_value="http://env:1"):
+            self.assertEqual(translator.cmd_translator(["test", "--profile", "ds"]), 0)
+            bridge.assert_called_with(str(self.key), "http://configured:1")
+            bridge.reset_mock()
+            self.assertEqual(translator.cmd_translator(["test", "--profile", "ds", "--proxy=none"]), 0)
+            bridge.assert_called_with(str(self.key), "")
 
 
 class _MockDeepSeek(BaseHTTPRequestHandler):
@@ -87,6 +181,28 @@ class _MockDeepSeek(BaseHTTPRequestHandler):
         self.send_header("content-length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+
+class _SlowDeepSeek(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        return
+
+    def do_POST(self):
+        length = int(self.headers.get("content-length", "0"))
+        if length:
+            self.rfile.read(length)
+        time.sleep(2)
+        try:
+            raw = json.dumps({
+                "choices": [{"message": {"content": "late"}, "finish_reason": "stop"}]
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except OSError:
+            pass
 
 
 class BridgeOnceTest(unittest.TestCase):
@@ -125,6 +241,63 @@ class BridgeOnceTest(unittest.TestCase):
             input="not json", text=True, capture_output=True, timeout=10, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(_MockDeepSeek.seen, {})
+
+    def test_once_segments_and_repair(self):
+        request = {
+            "protocol": 1, "target": "en", "purpose": "prompt", "proxy": "",
+            "segments": [{"id": "s0", "text": "请检查 [[X_0]]"}],
+        }
+        result = self._run(request)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"protocol": 1, "segments": [{"id": "s0", "text": "Please check the file"}]})
+        repair = {
+            "protocol": 1, "target": "en", "purpose": "prompt",
+            "segments": [{"id": "s0", "text": "请检查 [[X_0]]", "previousOutput": "Please check", "reason": "missing placeholder [[X_0]]"}],
+        }
+        result2 = self._run(repair)
+        self.assertEqual(result2.returncode, 0, result2.stderr)
+        self.assertEqual(len(_MockDeepSeek.seen["body"]["messages"]), 4)
+
+    def test_once_sigalrm_reports_timeout_not_bad_response(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowDeepSeek)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            upstream = f"http://127.0.0.1:{server.server_port}/chat/completions"
+            result = subprocess.run(
+                [sys.executable, str(self.script), "--once", "--key-file", str(self.key),
+                 "--upstream", upstream, "--timeout", "1"],
+                input=json.dumps({"text": "请检查", "target": "en", "purpose": "prompt"}),
+                text=True, capture_output=True, timeout=10, check=False)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stderr)["code"], "timeout")
+
+    def test_once_rejects_bad_protocol_or_target_without_upstream(self):
+        result = self._run({"protocol": 2, "text": "x", "target": "en"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stderr)["code"], "bad_response")
+        result2 = self._run({"protocol": 1, "text": "x", "target": "evil"})
+        self.assertNotEqual(result2.returncode, 0)
+        self.assertEqual(json.loads(result2.stderr)["code"], "bad_response")
+        self.assertEqual(_MockDeepSeek.seen, {})
+
+    def test_once_structured_error_without_leaking(self):
+        upstream = f"http://127.0.0.1:{self.server.server_port}/chat/completions"
+        env = {key: value for key, value in os.environ.items() if key.upper() != "NO_PROXY"}
+        result = subprocess.run(
+            [sys.executable, str(self.script), "--once", "--key-file", str(self.key), "--upstream", upstream],
+            input=json.dumps({"text": "x", "target": "en", "proxy": "http://user:secret@127.0.0.1:1"}),
+            text=True, capture_output=True, timeout=10, check=False, env=env,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        data = json.loads(result.stderr)
+        self.assertEqual(data["code"], "proxy")
+        self.assertNotIn("secret", result.stderr)
+        self.assertNotIn("secret", result.stdout)
 
 
 if __name__ == "__main__":

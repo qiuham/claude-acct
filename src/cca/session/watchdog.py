@@ -382,6 +382,8 @@ def request_move(account: str, target: str, session: str, *, immediate: bool = F
     with _state_lock():
         data = read_intents()
         data["stays"].pop(session, None)
+        # 新的显式换号请求作废这条会话之前的失败记录：手动 handoff 不能被旧的 bad / 冷却挡住
+        data["fails"].pop(session, None)
         entry = {"account": account, "target": target, "at": int(time.time())}
         if immediate:
             entry["immediate"] = True
@@ -1098,7 +1100,10 @@ class Loop:
                 resolve_duplicate(decision)
                 continue
             if self.cooldown.get(decision.session, 0) > now:
-                continue
+                # 显式 --current 的立即换号不受旧冷却影响；真正的失败会在下面重新写 fails
+                if not (decision.action == MOVE_NOW and decision.explicit
+                        and decision.session not in read_intents()["fails"]):
+                    continue
             if decision.action == ARMED:
                 seen.add(decision.session)
                 entry = self.armed.setdefault(decision.session, {"idle": 0, "settled": 0})

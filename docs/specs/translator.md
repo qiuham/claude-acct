@@ -1,104 +1,80 @@
-# cca-translator：输入英文门禁 + 回复中文显示（及 cca 集成边界）
+# cca-translator：输入英文门禁 + 回复中文显示
 
-状态：插件原型 + 一次性 DeepSeek 翻译桥 + `cca translator install/status` 已实现。
+状态：v6 已实现（插件 + 一次性 DeepSeek bridge + `cca translator install/status/test`）。
 
 ## 目标
 
-在尽量不改变现有使用方式的前提下：
-
 1. 用户在 Claude Code 原输入框输入中文，实际进入模型上下文的是英文；
-2. Claude 的正常回复正文在界面上显示中文，但 `session.append` / transcript 只保存英文；
-3. 翻译失败时输入宁可不发送（fail-closed），回复翻译失败则保留英文原文显示（display-only）；
-4. 翻译只用 DeepSeek，密钥不进入 Claude 会话/插件进程，出网不混用 Claude 订阅号代理；
-5. 插件与 cca 只做“可选搭配”，不做运行时强耦合：默认一次性调用自带 bridge 脚本，不要求常驻服务。
+2. Claude 主循环回复的最终正文在界面上显示中文，但 `session.append` / transcript 只保存英文；
+3. 翻译失败时输入阻止发送（fail-closed），回复翻译失败保留英文原文（display-only）；
+4. 翻译只用 DeepSeek，key 不进 Claude 会话或插件进程；出网代理显式传给 bridge，不混用订阅号出口；
+5. 插件与 cca 只做可选搭配：固定一次性调用自带 bridge 脚本，无常驻服务/端口/socket。
 
-明确不做（第一版）：
+明确不做：thinking、工具调用/结果、`CLAUDE.md`、Skills、附件、斜杠命令和 `!` 命令；不承诺模型上下文绝无中文（代码注释/工具输出/文件仍可能含中文）；不修改模型历史。
 
-- 不翻译 thinking（不挂 `turn.step`，不碰 signed thinking）；
-- 不翻译工具调用/工具结果、`CLAUDE.md`、Skills、附件；默认也不自动翻译历史/恢复的回复（`translate_history=true` 可开）；
-- 不做完整“模型上下文绝无中文”的承诺——代码注释、工具输出、文件内容仍可能含中文；
-- 不修改模型历史来塞中文译文。
-
-## 分层与耦合边界
+## 架构
 
 ```text
-┌────────────────────────────────────────────┐
-│ Claude Code 会话（Mods API）                │
-│  mods/cca-translator                       │
-│   ├─ prompt.submit  → 中文输入门禁          │
-│   ├─ ui.render UserMessage / AssistantMessage│
-│   └─ session.end                            │
-└──────────────────┬─────────────────────────┘
-                   │ 默认：$.process.run 一次性子进程
-                   │ stdin/stdout JSON {text,target,purpose} -> {text}
-                   │ 可选：HTTP JSON / Unix socket 常驻服务
-┌──────────────────▼─────────────────────────┐
-│ 翻译桥（可换实现 / 可独立运行）             │
-│  mods/cca-translator/bridge/translator_bridge.py
-│   ├─ 持有 DeepSeek key                      │
-│   ├─ 调 DeepSeek OpenAI 兼容接口            │
-│   └─ 独立出网/代理设置                      │
-└────────────────────────────────────────────┘
+Claude Code 会话（Mods API）
+  mods/cca-translator/hooks/register.js
+   ├─ prompt.submit       中文输入 → 英文；失败 drop
+   ├─ session.append      door=prompt 绑定 uuid；door=response 收集 turn rows
+   ├─ turn.start/complete 主循环；turn 完成后翻译最终正文（含 ESC aborted）
+   ├─ ui.render           UserMessage/AssistantMessage 只查缓存，不联网不写盘
+   └─ session.end         flush $.store
+          │ $.process.run（一次性子进程）
+          ▼
+  mods/cca-translator/bridge/translator_bridge.py
+   ├─ stdin JSON: {protocol,target,purpose,proxy,segments[]}
+   ├─ 持有 DeepSeek key（--key-file 或 DEEPSEEK_API_KEY）
+   └─ 调 https://api.deepseek.com/chat/completions（deepseek-flash，无 thinking）
 ```
 
-### 插件侧（不依赖 cca）
+插件配置只有三项：`enabled`、`key_file`、`proxy`。不需要常驻服务；旧配置字段由 `cca translator install` 清理。
 
-- 不 import cca 模块，不读取 `~/.cca`、`~/.claude-accounts` 等路径；
-- 只通过 `userConfig` 拿 `transport` / `key_file` / `endpoint` / `socket_path` / `enabled` 等配置；
-- 默认用 `$.process.run` 调插件自带的 bridge 脚本（一次一个子进程）；也支持通用 HTTP JSON 契约；
-- 不直接连 DeepSeek、不读取 key 文件内容、不接触 API key。
+## 输入路径
 
-### 翻译服务侧（可独立运行，也可由 cca 托管）
+- 仅处理用户来源（composer/bridge/plugin-asUser；ui.render 兼容缺失/unclassified 旧消息），跳过 `/`、`!`、command、isMeta、无中文脚本（Han/Kana/Hangul）的输入。
+- 保护 fenced code、inline code、URL（含 Markdown/平衡括号/IPv6）、路径（绝对/相对）。受保护片段含中文直接阻止发送并提示类型。
+- 非保护片段占位符 `[[CCA:v1:<base>:n]]`，送翻译时随机 boundary 包裹；校验：每个唯一 token 恰好一次、无未知 CCA token、允许语序重排；英文门禁归一化全角/中文标点并拒绝残留 CJK。
+- 长文本按段落/保护片段边界切段（≤2800 字符，原文拼接不变）；纯代码/纯英文段不送翻；保留各段首尾空白。
+- 校验失败只对失败段做一次 targeted repair；网络/鉴权/超时等不 repair；首次与 repair 共享 20s deadline。任一段失败则整体 drop。
+- 成功后 pending 记录 `{sessionId,translated,original,expiresAt}`；`session.append` 用实际提交文本匹配（含换行/多 block 拼接差异）绑定 `e.uuid`；纯英文直通也记录 passthrough，防止被之后同译文误认领。多个不同原文候选冲突标 ambiguous 并显示英文。
 
-- 服务自己读 key、选模型、决定代理；key 不进入 Claude 会话环境，也进不了插件进程；
-- 自带 `translator_bridge.py` 可用 `--key-file ~/.claude-accounts/ds/.api-key` 直接复用 cca 的 `ds` 号 key，但它本身不 import cca；
-- 默认 `--proxy` 为空时直连 DeepSeek，不继承会话的 `HTTP(S)_PROXY`，避免把翻译请求混进订阅号出口；
-- 一次性模式（`--once`）不监听端口，没有常驻进程/端口暴露；代价是每次翻译多一次 Python 启动；
-- 需要更快或共享给多个本地程序时，可用 `--port` / `--socket` 常驻，并把插件 `transport` 改成 `http`；cca 不强制托管常驻进程。
+## 回复显示
 
-### Claude Code 侧
+- `turn.start` 清空 active turn；`session.append(door=response)` 按 `e.uuid` 收集主循环文本行。
+- `turn.complete` 忽略 refusal/error/非 aborted 的空 answer；用 `e.answer` 匹配最终行（ESC/aborted 空 answer 取最后可见文本行）；每个最终文本块翻译为 `zh-Hans` 并写缓存，`$.ui.invalidate('ui.render')` 重绘。失败只对可恢复传输错误最多重试一次，仍失败 toast 并保留英文。
+- `ui.render` 只查内存：UserMessage 按 requestId/归一化 UUID/translatedKeyHash 显示原文中文；hash 不匹配不显示旧原文；无 UUID 记录时仅允许唯一且未过期的 pending fallback（仅内存）。AssistantMessage 按 requestId/归一化 UUID/sourceHash 显示译文；无命中显示英文。
+- 长回复超 bridge 限制时保留英文。
 
-官方 Mods API 已提供所需能力：
+## 持久化
 
-- `prompt.submit`：改写或 `{ drop }` 阻止提交；
-- `ui.render`：`AssistantMessage`、`UserMessage` 只改绘制文本，不改存储；
-- `$.http.fetch` 的 `socketPath`：走 Unix socket，明确不走 TCP 代理；
-- `.catch`：失败时兜底阻断输入。
+- 每个 session 一个 `$.store` key：`session:<sha256(sessionId)>`，schema 版本 1，校验 `hashAlgo=sha256-norm-v1`、`lang=zh-Hans`、`sessionId`、30 天 TTL。
+- 加载懒合并磁盘到内存（不覆盖内存已有记录）；写入 200ms 防抖，`session.end` 取消 timer/retry timer 并 await flush 所有 dirty session。
+- CAS：`get(key,{isVersioned:true})` → 合并 → `set(...,{ifVersion})`，冲突最多重试 3 次；失败降级内存。`rows` 按 `sourceHash` 合并；`inputs` 的 `ambiguous` 保持单向升级，临时 `passthrough` 可被成功匹配原文的记录恢复，冲突匹配标 `ambiguous`。
+- 单 session 上限 512 KB（按序列化 UTF-8 字节淘汰最旧项）、inputs 400 / rows 500 / fallback 200；接近 `$.store` 4 MiB 总上限时按 `updatedAt` 淘汰最旧非当前 session（至少删一条后重试）。只存 input 原文与回复译文、hash；不存英文回复原文、key、请求头、proxy。
 
-当前本机版本为 Claude Code `2.1.354`；Mods API 仍在演进，所以把“输入英文门禁”和“中文显示”解耦：显示 hook 失效最多回退英文，不影响出站门禁。
+## Bridge 协议与错误
 
-## cca 集成（薄封装，运行时解耦）
+- 请求 stdin：`{"protocol":1,"target":"en","purpose":"prompt","proxy":"...","segments":[{"id":"s0","text":"..."}]}`；修复段可带 `previousOutput`/`reason`；兼容单 `text`。
+- 响应 stdout：`{"protocol":1,"segments":[{"id":"s0","text":"..."}]}`。
+- 错误 stderr 单行 JSON：`{"code":"timeout|proxy|network|auth|rate_limit|http_status|bad_response|truncated|key_error|input_too_long","status":...}`；不输出 key/原文/异常原文/代理 userinfo。
+- 总预算：插件子进程 20s，bridge 18s（SIGALRM 端到端 + 每段剩余时间）；不跟随重定向；`finish_reason` 非 stop/end_turn 视为 truncated；请求上限 24 段 / 60k 字符 / 4 MiB body；响应上限 4 MiB。
+- proxy 由 stdin JSON 传入，不进入 argv；bridge 不继承宿主 HTTP(S)_PROXY。
 
-已完成：
+## CLI
 
-- 插件作为独立目录放在 `mods/cca-translator/`，注册到 cca 的 `.claude-plugin/marketplace.json`；
-- 提供独立 `translator_bridge.py`，支持 `--once`（默认一次性）和 `--port`/`--socket`（可选常驻）；
-- `cca translator install [--all] [--key-file=...]`：逐号安装插件，并把 `transport=command`、`key_file` 写进 `pluginConfigs`；`cca translator status` 查看状态；
-- 插件不 import cca；cca 只负责安装/配置，具体翻译由插件调用自带脚本完成。
+```bash
+cca translator install [--all] [--profile 号] [--key-file 路径] [--proxy 地址|none]
+cca translator status  [--all]
+cca translator test    [--profile 号] [--key-file 路径] [--proxy 地址|none]
+```
 
-可选的后续：
-
-- 需要常驻服务时增加 `cca translator serve/status/stop` 或交给 systemd，统一管理 `--socket` 和代理；插件不需要改（只切 `transport=http`）；
-- 如需跨重启恢复中文显示，可加通用 `cache_dir` 配置；仍不写 transcript。
-
-阶段 4（可选，持久显示缓存）：
-
-- 当前用户原文映射和回复译文缓存在进程内存，会话恢复后用户行可能显示英文；
-- 如需要跨重启/换号恢复中文显示，可由 cca 提供共享缓存目录或由插件新增通用 `cache_dir` 配置（不默认指向 cca 目录）；
-- 缓存按会话/消息/内容 hash 存，不写入 transcript，不动 `session.append`。
-
-## 失败与安全检查
-
-- 输入翻译失败、超时、非 2xx、非法 JSON、空译文、占位符数量不符、去掉占位符后仍有 CJK：全部 `{ drop }`，中文不提交给 Claude。
-- 只有 `composer`、`bridge`、以及以用户身份提交的插件输入会翻译；`/`、`!` 开头、slash command、`isMeta`、后台/peer/通知不翻译，避免影响 `claude -p`、sideagent、cca 探活。
-- 回复翻译只改 `ui.render` 返回的文本，不调用 `session.append`，不写 transcript；默认只在当前轮次（`turn.start` 到 `turn.complete` 后短暂窗口）翻译新回复，恢复历史不自动外发；失败保留英文并提示一次。
-- 代码块、行内代码、URL、路径用随机占位符保护；插件不把受保护内容发给翻译服务。
-- 翻译服务不记录正文，只记录请求行/状态；key 在服务侧。
+`install` 写三项配置（`enabled` 为 JSON boolean）并清旧字段；含用户名/密码的代理 URL 拒绝写入 settings.json（用 `--proxy none` 或运行环境提供代理）。`status` 显示启用/总开关/key 是否存在/脱敏 proxy；`test` 用该号配置实际翻译一句验证 key+代理+bridge（配置 `proxy=""` 表示显式直连，不套环境代理）。
 
 ## 已知限制
 
-- thinking 仍按原样显示，不翻译；如果以后要做，另开一个基于 `turn.step` 的独立模块，保留原始 signed block，仅实时显示翻译。
-- 用户消息行原始中文只在当前进程内存映射；重启/恢复后用户行显示英文。历史回复默认不回译；`translate_history=true` 时会在渲染时重新请求翻译。
-- 代码块里的中文注释不会翻译，因为它属于受保护片段；这仍可能成为模型上下文中的中文来源。
-- 模型本身生成的中文、工具输出、Skills/CLAUDE.md 等不受该插件控制。
-- 需要 Claude Code 支持 Mods API（当前验证版本 `2.1.354`）；`ui.render` 组件名和 hook 细节随版本变化时需要跟着升级。
+- 流式输出期间显示英文，turn 完成后变中文；极端强退且翻译尚未完成时该条显示英文。
+- 单 session 512 KB / 30 天 TTL；接近宿主 `$.store` 4 MiB 总上限时按 `updatedAt` 淘汰最旧非当前 session；仍写失败时仅降级内存。
+- 不翻译 thinking/工具结果/子代理消息；不支持 AskUserQuestion 结构化回译。

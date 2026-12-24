@@ -1,24 +1,72 @@
-// cca-translator：输入中文先翻成英文再提交；Claude 回复只改界面显示为中文。
-// 模型历史和 transcript 只保留英文；翻译后端是独立的 HTTP 服务，不依赖 cca 内部模块。
+// cca-translator：中文输入先翻英文再提交；回复只在界面显示中文（display-only）。
+// 身份用 session.append.uuid + ui.render.requestId；持久化用 $.store。
 
-import { normalizeConfig, translateText } from './client.js'
-import { buildTemplate, restoreTemplate } from './text.js'
+import {
+  TranslateError,
+  errorMessage,
+  normalizeConfig,
+  translateSegments,
+} from './client.js'
+import {
+  buildTemplate,
+  firstBlockRenderId,
+  hashNorm,
+  hasScriptCjk,
+  normalizeForHash,
+  normalizeFullwidth,
+  restoreTemplate,
+  splitTextSegments,
+} from './text.js'
 
 const INPUT_FAILED = '翻译失败或不可用，已阻止发送（输入没有发给 Claude）'
-const INPUT_INVALID = '英文译文校验失败，已阻止发送'
-const PROTECTED_CJK_BLOCKED = '受保护内容（代码/路径/URL）里有中文，已阻止发送'
-const PROTECTED_CJK_WARN = '代码/路径/URL 里的中文不会翻译，仍会发给 Claude'
+const INPUT_INVALID = '英文译文校验失败，已阻止发送（输入没有发给 Claude）'
 const OUTPUT_FAILED = '回复翻译失败，显示英文原文'
-const DEBOUNCE_MS = 700
-const MAX_CACHE = 256
-const MAX_CACHE_CHARS = 2_000_000
+const MAX_SEGMENT_CHARS = 2800
+const PENDING_TTL_MS = 60_000
+const SAVE_DEBOUNCE_MS = 200
+const SAVE_MAX_INPUTS = 400
+const SAVE_MAX_ROWS = 500
+const SAVE_MAX_FALLBACK = 200
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
+const MAX_SESSION_BYTES = 512 * 1024
+const STORE_TARGET_BYTES = 3_500_000
+const TOTAL_TRANSLATION_BUDGET_MS = 20_000
+const MAX_REPLY_ATTEMPTS = 2
 
-function isUserPrompt(origin) {
-  // 旧宿主/测试环境可能不带 origin；正常交互提交都是 composer
-  if (!origin || typeof origin !== 'object') return true
+class ProtectedCjkError extends Error {
+  constructor(kinds) {
+    super('protected content contains CJK')
+    this.name = 'ProtectedCjkError'
+    this.kinds = kinds
+  }
+}
+
+function kindLabel(kinds) {
+  const map = { fenced_code: '代码块', inline_code: '行内代码', url: 'URL', path: '路径' }
+  const labels = [...new Set((kinds || []).map(k => map[k] || k))]
+  return labels.join('、') || '受保护内容'
+}
+
+function isUserOrigin(origin, allowUnclassified = false) {
+  if (!origin || typeof origin !== 'object') return allowUnclassified === true
   if (origin.kind === 'composer' || origin.kind === 'bridge') return true
-  // 另一个插件以“用户自己的话”提交的输入；普通插件/通知不算
-  return origin.kind === 'plugin' && origin.asUser === true
+  if (origin.kind === 'plugin') return origin.asUser === true
+  if (allowUnclassified && origin.kind === 'unclassified') return true
+  return false
+}
+
+function cancelTimer(timer) {
+  if (timer && typeof timer.cancel === 'function') {
+    try { timer.cancel() } catch { /* 已触发或宿主无取消 */ }
+  }
+}
+
+function jsonBytesString(text) {
+  try { return new TextEncoder().encode(String(text || '')).length } catch { return String(text || '').length * 3 }
+}
+
+function jsonBytes(value) {
+  try { return jsonBytesString(JSON.stringify(value)) } catch { return 0 }
 }
 
 function isCommandLike(text) {
@@ -26,226 +74,834 @@ function isCommandLike(text) {
   return trimmed.startsWith('/') || trimmed.startsWith('!')
 }
 
-function dropInputMap(ctx, key) {
-  const old = ctx.inputOriginals.get(key)
-  if (typeof old === 'string') ctx.inputChars -= key.length + old.length
-  else if (old === null) ctx.inputChars -= key.length
-  ctx.inputOriginals.delete(key)
-}
-
-function rememberInput(ctx, original, translated) {
-  const previous = ctx.inputOriginals.get(translated)
-  if (previous !== undefined) dropInputMap(ctx, translated)
-  if (previous !== undefined && previous !== original) {
-    ctx.inputOriginals.set(translated, null)
-    ctx.inputChars += translated.length
-  } else {
-    ctx.inputOriginals.set(translated, original)
-    ctx.inputChars += original.length + translated.length
+function textBlocks(content) {
+  if (typeof content === 'string') return [content]
+  if (!Array.isArray(content)) return []
+  const out = []
+  for (const block of content) {
+    if (typeof block === 'string') out.push(block)
+    else if (block && block.type === 'text' && typeof block.text === 'string') out.push(block.text)
   }
-  while (ctx.inputOriginals.size > MAX_CACHE || ctx.inputChars > MAX_CACHE_CHARS) {
-    const oldest = ctx.inputOriginals.keys().next().value
-    if (oldest === undefined) break
-    dropInputMap(ctx, oldest)
-  }
+  return out
 }
 
-function dropOutput(ctx, key) {
-  const old = ctx.outputCache.get(key)
-  if (old) ctx.outputChars -= key.length + (old.text?.length || 0)
-  ctx.outputCache.delete(key)
-}
-
-function putOutput(ctx, key, entry) {
-  if (ctx.outputCache.has(key)) dropOutput(ctx, key)
-  ctx.outputCache.set(key, entry)
-  ctx.outputChars += key.length + (entry.text?.length || 0)
-  while (ctx.outputCache.size > MAX_CACHE || ctx.outputChars > MAX_CACHE_CHARS) {
-    const oldest = ctx.outputCache.keys().next().value
-    if (oldest === undefined || oldest === key) break
-    const timer = ctx.outputTimers.get(oldest)
-    if (timer) {
-      timer.cancel()
-      ctx.outputTimers.delete(oldest)
-    }
-    dropOutput(ctx, oldest)
+function emptySession(sid) {
+  return {
+    sid,
+    loaded: false,
+    loading: null,
+    version: 0,
+    inputs: new Map(),
+    rows: new Map(),
+    fallbackOutputs: new Map(),
+    saveTimer: null,
+    saving: Promise.resolve(),
+    dirty: false,
+    rev: 0,
+    outputWarned: false,
   }
 }
 
-function cancelOutputTimers(ctx) {
-  for (const timer of ctx.outputTimers.values()) timer.cancel()
-  ctx.outputTimers.clear()
+function sessionState(ctx, sid) {
+  let s = ctx.sessions.get(sid)
+  if (!s) {
+    s = emptySession(sid)
+    ctx.sessions.set(sid, s)
+  }
+  return s
 }
 
-async function finishOutput(ctx, $, text, built) {
-  const { cfg } = ctx
-  if (!cfg.enabled || !cfg.translateOutput) return
+function storeKey(sid) {
+  return 'session:' + hashNorm(sid)
+}
+
+async function getSessionId($, fallback = '') {
   try {
-    const raw = await translateText($, cfg, {
-      text: built.template,
-      target: cfg.displayLanguage,
-      purpose: 'reply',
-    })
-    const translated = restoreTemplate(raw, built)
-    const current = ctx.outputCache.get(text)
-    if (!current || current.state !== 'pending') return
-    putOutput(ctx, text, { state: 'done', text: translated, built })
-    ctx.outputWarned = false
-    try {
-      $.ui.invalidate('ui.render')
-    } catch {
-      // 会话已经关闭/界面重载时忽略
-    }
+    const sid = await $.session.id()
+    if (typeof sid === 'string' && sid) return sid
   } catch {
-    const current = ctx.outputCache.get(text)
-    if (current && current.state === 'pending') {
-      putOutput(ctx, text, { state: 'error', built })
+    // 宿主没提供 session.id 时使用已记录的当前会话
+  }
+  return fallback || 'default'
+}
+
+function validStoreValue(value, sid, now = Date.now()) {
+  if (!value || typeof value !== 'object') return null
+  if (value.version !== 1 || value.hashAlgo !== 'sha256-norm-v1' || value.lang !== 'zh-Hans'
+      || value.sessionId !== sid) return null
+  if (typeof value.updatedAt === 'number' && value.updatedAt > 0 && now - value.updatedAt > SESSION_TTL_MS) {
+    return null
+  }
+  return value
+}
+
+function normalizeInputRecord(record) {
+  return {
+    original: typeof record.original === 'string' ? record.original : '',
+    translatedKeyHash: typeof record.translatedKeyHash === 'string' ? record.translatedKeyHash : '',
+    passthrough: record.passthrough === true,
+    ambiguous: record.ambiguous === true,
+    at: Number(record.at) || 0,
+  }
+}
+
+function isMatchedInput(r) {
+  return !!(r && r.ambiguous !== true && r.passthrough !== true && r.translatedKeyHash && r.original)
+}
+
+function mergeInputRecord(a, b) {
+  // ambiguous 保持单向升级；临时 passthrough（匹配失败）可被真正绑定原文的记录恢复，
+  // 但两个不同的成功匹配互相冲突时保守标 ambiguous。
+  const ambiguous = a.ambiguous === true || b.ambiguous === true
+  if (ambiguous) {
+    return {
+      original: '',
+      translatedKeyHash: a.translatedKeyHash || b.translatedKeyHash || '',
+      passthrough: false,
+      ambiguous: true,
+      at: Math.max(a.at || 0, b.at || 0),
     }
-    if (!ctx.outputWarned) {
-      ctx.outputWarned = true
-      try {
-        $.ui.toast(OUTPUT_FAILED)
-      } catch {
-        // 没有界面时忽略
+  }
+  const aMatch = isMatchedInput(a)
+  const bMatch = isMatchedInput(b)
+  if (aMatch && bMatch) {
+    if (a.original !== b.original || a.translatedKeyHash !== b.translatedKeyHash) {
+      return {
+        original: '',
+        translatedKeyHash: '',
+        passthrough: false,
+        ambiguous: true,
+        at: Math.max(a.at || 0, b.at || 0),
       }
     }
-  }
-}
-
-function scheduleOutput(ctx, $, text, built) {
-  const { cfg } = ctx
-  if (!cfg.enabled || !cfg.translateOutput) return
-  if (ctx.outputCache.has(text)) return
-  // 流式回复不断变长：新文本是旧文本的延续时，取消旧文本的防抖任务，只翻最后的完整稿
-  for (const [old, timer] of [...ctx.outputTimers]) {
-    if (old !== text && (text.startsWith(old) || old.startsWith(text))) {
-      timer.cancel()
-      ctx.outputTimers.delete(old)
-      dropOutput(ctx, old)
+    return {
+      original: a.original,
+      translatedKeyHash: a.translatedKeyHash,
+      passthrough: false,
+      ambiguous: false,
+      at: Math.max(a.at || 0, b.at || 0),
     }
   }
-  putOutput(ctx, text, { state: 'pending', built })
-  const timer = $.clock.after(DEBOUNCE_MS, () => {
-    ctx.outputTimers.delete(text)
-    const entry = ctx.outputCache.get(text)
-    if (!entry || entry.state !== 'pending') return
-    void finishOutput(ctx, $, text, entry.built)
-  })
-  ctx.outputTimers.set(text, timer)
+  if (aMatch || bMatch) {
+    const best = aMatch ? a : b
+    return {
+      original: best.original,
+      translatedKeyHash: best.translatedKeyHash,
+      passthrough: false,
+      ambiguous: false,
+      at: Math.max(a.at || 0, b.at || 0),
+    }
+  }
+  const passthrough = a.passthrough === true || b.passthrough === true
+  return {
+    original: '',
+    translatedKeyHash: a.translatedKeyHash || b.translatedKeyHash || '',
+    passthrough,
+    ambiguous: false,
+    at: Math.max(a.at || 0, b.at || 0),
+  }
 }
 
-function checkProtectedCjk(ctx, $, built) {
-  if (!built.protectedCjk || ctx.cfg.protectedCjk === 'allow') return null
-  if (ctx.cfg.protectedCjk === 'block') return { drop: PROTECTED_CJK_BLOCKED }
-  if (!ctx.protectedWarned) {
-    ctx.protectedWarned = true
+function mergeDiskIntoSession(s, disk) {
+  if (!disk) return
+  for (const [uuid, record] of Object.entries(disk.inputs || {})) {
+    if (!record || typeof record !== 'object') continue
+    const incoming = normalizeInputRecord(record)
+    const local = s.inputs.get(uuid)
+    s.inputs.set(uuid, local ? mergeInputRecord(local, incoming) : incoming)
+  }
+  for (const [uuid, row] of Object.entries(disk.rows || {})) {
+    if (!row || !Array.isArray(row.blocks)) continue
+    const blocks = row.blocks.filter(b => b && typeof b.sourceHash === 'string'
+      && typeof b.translation === 'string' && b.translation.trim())
+      .map(b => ({ sourceHash: b.sourceHash, translation: b.translation, at: Number(b.at) || 0 }))
+    if (!blocks.length) continue
+    const local = s.rows.get(uuid)
+    if (!local) {
+      s.rows.set(uuid, { blocks, at: Number(row.at) || 0 })
+      continue
+    }
+    for (const block of blocks) {
+      if (!local.blocks.some(b => b.sourceHash === block.sourceHash)) local.blocks.push(block)
+    }
+    local.at = Math.max(local.at || 0, Number(row.at) || 0)
+  }
+  for (const [hash, item] of Object.entries(disk.fallbackOutputs || {})) {
+    if (!item || typeof item.translation !== 'string' || s.fallbackOutputs.has(hash)) continue
+    s.fallbackOutputs.set(hash, { translation: item.translation, at: Number(item.at) || 0 })
+  }
+}
+
+async function loadSession($, ctx, s) {
+  if (s.loaded) return
+  if (s.loading) return s.loading
+  s.loading = (async () => {
     try {
-      $.ui.toast(PROTECTED_CJK_WARN)
-    } catch {
-      // 没有界面时忽略
+      if (ctx.cfg.enabled) {
+        let held
+        try {
+          held = await $.store.get(storeKey(s.sid), { isVersioned: true })
+        } catch {
+          held = undefined
+        }
+        const value = held && typeof held === 'object' && 'value' in held ? held.value : held
+        const version = held && typeof held === 'object' && typeof held.version === 'number' ? held.version : 0
+        s.version = version
+        mergeDiskIntoSession(s, validStoreValue(value, s.sid))
+      }
+    } finally {
+      s.loaded = true
+      s.loading = null
+      if (ctx.currentSid === s.sid) {
+        try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+      }
     }
+  })()
+  return s.loading
+}
+
+function ensureSession($, ctx) {
+  return (async () => {
+    const sid = await getSessionId($, ctx.currentSid)
+    if (!sid) return null
+    if (sid !== ctx.currentSid) {
+      ctx.currentSid = sid
+      ctx.activeTurn = null
+    }
+    const s = sessionState(ctx, sid)
+    await loadSession($, ctx, s)
+    return s
+  })()
+}
+
+function renderSession($, ctx) {
+  return (async () => {
+    const sid = await getSessionId($, ctx.currentSid)
+    if (!sid) return null
+    if (sid !== ctx.currentSid) {
+      ctx.currentSid = sid
+      ctx.activeTurn = null
+    }
+    const s = sessionState(ctx, sid)
+    if (!s.loaded && !s.loading) {
+      void loadSession($, ctx, s)
+    }
+    return s
+  })()
+}
+
+function serializeSession(s) {
+  const inputs = {}
+  for (const [uuid, r] of s.inputs) {
+    inputs[uuid] = {
+      original: (r.ambiguous || r.passthrough) ? '' : (r.original || ''),
+      translatedKeyHash: r.translatedKeyHash || '',
+      passthrough: r.passthrough === true,
+      ambiguous: r.ambiguous === true,
+      at: r.at || 0,
+    }
+  }
+  const rows = {}
+  for (const [uuid, r] of s.rows) {
+    rows[uuid] = {
+      blocks: (r.blocks || []).map(b => ({ sourceHash: b.sourceHash, translation: b.translation, at: b.at || 0 })),
+      at: r.at || 0,
+    }
+  }
+  const fallbackOutputs = {}
+  for (const [hash, r] of s.fallbackOutputs) {
+    fallbackOutputs[hash] = { translation: r.translation, at: r.at || 0 }
+  }
+  return {
+    version: 1,
+    hashAlgo: 'sha256-norm-v1',
+    lang: 'zh-Hans',
+    sessionId: s.sid,
+    updatedAt: Date.now(),
+    inputs,
+    rows,
+    fallbackOutputs,
+  }
+}
+
+function trimSession(s) {
+  const now = Date.now()
+  const trimMap = (map, max) => {
+    for (const [key, value] of [...map.entries()]) {
+      const at = Number(value && value.at) || 0
+      if (at > 0 && now - at > SESSION_TTL_MS) map.delete(key)
+    }
+    if (map.size <= max) return
+    const entries = [...map.entries()].sort((a, b) => (a[1].at || 0) - (b[1].at || 0))
+    for (let i = 0; i < entries.length - max; i++) map.delete(entries[i][0])
+  }
+  trimMap(s.inputs, SAVE_MAX_INPUTS)
+  trimMap(s.rows, SAVE_MAX_ROWS)
+  trimMap(s.fallbackOutputs, SAVE_MAX_FALLBACK)
+  if (jsonBytes(serializeSession(s)) <= MAX_SESSION_BYTES) return
+  const candidates = []
+  for (const [key, value] of s.inputs) candidates.push({ map: s.inputs, key, at: value.at || 0 })
+  for (const [key, value] of s.rows) candidates.push({ map: s.rows, key, at: value.at || 0 })
+  for (const [key, value] of s.fallbackOutputs) candidates.push({ map: s.fallbackOutputs, key, at: value.at || 0 })
+  candidates.sort((a, b) => a.at - b.at)
+  for (const item of candidates) {
+    if (jsonBytes(serializeSession(s)) <= MAX_SESSION_BYTES) break
+    item.map.delete(item.key)
+  }
+}
+
+function scheduleSave($, ctx, s) {
+  if (!ctx.cfg.enabled) return
+  s.rev += 1
+  s.dirty = true
+  if (s.saveTimer) return
+  let timer = null
+  timer = $.clock.after(SAVE_DEBOUNCE_MS, () => {
+    s.saveTimer = null
+    void flushSave($, ctx, s)
+  })
+  s.saveTimer = timer
+}
+
+async function evictOldSessions($, keepKey, keepBytes) {
+  let keys = []
+  try { keys = await $.store.keys() } catch { return 0 }
+  const candidates = []
+  let total = keepBytes
+  for (const key of Array.isArray(keys) ? keys : []) {
+    if (typeof key !== 'string' || !key.startsWith('session:') || key === keepKey) continue
+    try {
+      const held = await $.store.get(key, { isVersioned: true })
+      const value = held && typeof held === 'object' && 'value' in held ? held.value : held
+      const version = held && typeof held === 'object' && typeof held.version === 'number' ? held.version : 0
+      const bytes = jsonBytes(value)
+      total += bytes
+      candidates.push({ key, version, bytes, updatedAt: Number(value && value.updatedAt) || 0 })
+    } catch {
+      // 读不出的旧 key 不在这里删，避免误删
+    }
+  }
+  candidates.sort((a, b) => a.updatedAt - b.updatedAt)
+  let removed = 0
+  for (const item of candidates) {
+    if (total <= STORE_TARGET_BYTES && removed > 0) break
+    try {
+      await $.store.delete(item.key, { ifVersion: item.version })
+      total -= item.bytes
+      removed += 1
+    } catch {
+      // 被其他进程更新或删除，跳过
+    }
+  }
+  return removed
+}
+
+function flushSave($, ctx, s) {
+  if (!ctx.cfg.enabled) return Promise.resolve()
+  trimSession(s)
+  const startRev = s.rev
+  s.saving = s.saving.then(async () => {
+    const key = storeKey(s.sid)
+    let evicted = false
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        let held
+        try {
+          held = await $.store.get(key, { isVersioned: true })
+        } catch {
+          held = undefined
+        }
+        const value = held && typeof held === 'object' && 'value' in held ? held.value : held
+        const version = held && typeof held === 'object' && typeof held.version === 'number' ? held.version : 0
+        mergeDiskIntoSession(s, validStoreValue(value, s.sid))
+        trimSession(s)
+        const payload = serializeSession(s)
+        try {
+          const result = await $.store.set(key, payload, { ifVersion: version })
+          if (result && typeof result === 'object' && result.isSet === false) continue
+          if (result && typeof result === 'object' && typeof result.version === 'number') s.version = result.version
+          if (s.rev === startRev) s.dirty = false
+          return
+        } catch {
+          if (!evicted) {
+            evicted = true
+            await evictOldSessions($, key, jsonBytes(payload))
+            continue
+          }
+          if (attempt === 2) return
+        }
+      } catch {
+        if (attempt === 2) return
+      }
+    }
+  }).catch(() => {})
+  return s.saving
+}
+
+function removePendingInput(ctx, item) {
+  const index = ctx.pendingInputs.indexOf(item)
+  if (index >= 0) ctx.pendingInputs.splice(index, 1)
+}
+
+function cleanPendingInputs(ctx) {
+  const now = Date.now()
+  ctx.pendingInputs = ctx.pendingInputs.filter(item => now < item.expiresAt)
+}
+
+function findPendingMatches(ctx, sid, texts) {
+  const variants = new Set()
+  if (texts.length === 1) variants.add(texts[0])
+  if (texts.length > 1) {
+    variants.add(texts.join(''))
+    variants.add(texts.join('\n'))
+    variants.add(texts.join('\n\n'))
+  }
+  for (const t of texts) variants.add(t)
+  const normalized = new Set([...variants].map(v => normalizeForHash(v)))
+  return ctx.pendingInputs.filter(item => item.sessionId === sid
+    && (variants.has(item.translated) || normalized.has(normalizeForHash(item.translated))))
+}
+
+function lookupInputRecord(s, requestId, keyHash) {
+  if (!s) return null
+  if (requestId && s.inputs.has(requestId)) {
+    const r = s.inputs.get(requestId)
+    if (r.translatedKeyHash === keyHash || r.passthrough || r.ambiguous) return r
+    return null
+  }
+  if (requestId) {
+    const norm = firstBlockRenderId(requestId)
+    const matches = []
+    for (const [uuid, record] of s.inputs) {
+      if (firstBlockRenderId(uuid) === norm && (record.translatedKeyHash === keyHash || record.passthrough || record.ambiguous)) {
+        matches.push(record)
+      }
+    }
+    if (matches.length === 1) return matches[0]
   }
   return null
 }
 
-export function register(on, options = {}) {
-  const cfg = normalizeConfig(options)
-  const ctx = {
-    cfg,
-    outputCache: new Map(),
-    outputTimers: new Map(),
-    inputOriginals: new Map(),
-    inputChars: 0,
-    outputChars: 0,
-    outputWarned: false,
-    protectedWarned: false,
-    activeTurns: new Set(),
-    turnGrace: false,
-    turnGraceTimer: null,
+function lookupPendingOriginal(ctx, s, text) {
+  if (!ctx || !s || !text) return ''
+  const now = Date.now()
+  const norm = normalizeForHash(text)
+  const matches = ctx.pendingInputs.filter(item => item.sessionId === s.sid
+    && now < item.expiresAt
+    && normalizeForHash(item.translated) === norm)
+  if (!matches.length) return ''
+  const originals = new Set(matches.map(item => item.original))
+  if (originals.size !== 1) return ''
+  return matches[0].original || ''
+}
+
+function hasInputIdentity(s, requestId) {
+  if (!s || !requestId) return false
+  if (s.inputs.has(requestId)) return true
+  const norm = firstBlockRenderId(requestId)
+  for (const uuid of s.inputs.keys()) {
+    if (firstBlockRenderId(uuid) === norm) return true
+  }
+  return false
+}
+
+function lookupAssistantTranslation(s, requestId, sourceHash) {
+  if (!s) return ''
+  const findRow = (uuid) => {
+    const row = s.rows.get(uuid)
+    if (!row) return undefined
+    return row.blocks.find(b => b.sourceHash === sourceHash && b.translation)?.translation || ''
+  }
+  if (requestId) {
+    const exact = findRow(requestId)
+    if (exact) return exact
+    const norm = firstBlockRenderId(requestId)
+    const matches = []
+    for (const uuid of s.rows.keys()) {
+      if (firstBlockRenderId(uuid) === norm) {
+        const found = findRow(uuid)
+        if (found) matches.push(found)
+      }
+    }
+    if (matches.length === 1) return matches[0]
+  }
+  const fallback = s.fallbackOutputs.get(sourceHash)
+  return fallback?.translation || ''
+}
+
+async function translateAll($, ctx, source, { target, purpose, requireEnglish }) {
+  const deadlineAt = Date.now() + TOTAL_TRANSLATION_BUDGET_MS
+  const chunks = splitTextSegments(source, MAX_SEGMENT_CHARS)
+  const prepared = []
+  for (let index = 0; index < chunks.length; index++) {
+    const raw = chunks[index]
+    const lead = raw.match(/^\s*/)[0]
+    const trail = raw.slice(lead.length).match(/\s*$/)[0]
+    const core = raw.slice(lead.length, raw.length - trail.length)
+    const built = buildTemplate(core)
+    if (target === 'en' && built.protectedCjkKinds.length) {
+      throw new ProtectedCjkError(built.protectedCjkKinds)
+    }
+    if (!built.hasProse) {
+      prepared.push({ kind: 'raw', text: raw })
+      continue
+    }
+    if (target === 'en' && !built.hasCjkProse) {
+      prepared.push({ kind: 'raw', text: raw })
+      continue
+    }
+    if (target !== 'en' && !built.hasLatinProse) {
+      prepared.push({ kind: 'raw', text: raw })
+      continue
+    }
+    prepared.push({ kind: 'trans', id: 's' + index, built, raw, lead, trail })
+  }
+  const toTranslate = prepared.filter(p => p.kind === 'trans')
+  if (!toTranslate.length) return requireEnglish ? normalizeFullwidth(source) : source
+
+  const send = (segments) => {
+    const timeoutMs = deadlineAt - Date.now()
+    if (timeoutMs < 1200) return Promise.reject(new TranslateError('timeout', 0))
+    return translateSegments($, ctx.cfg, { segments, target, purpose, timeoutMs })
   }
 
+  const outMap = new Map()
+  const first = await send(toTranslate.map(item => ({ id: item.id, text: item.built.template })))
+  const firstById = new Map(first.map(item => [item.id, item.text]))
+  const failed = []
+  for (const item of toTranslate) {
+    const raw = firstById.get(item.id)
+    try {
+      const restored = restoreTemplate(raw, item.built, { requireEnglish }).trim()
+      outMap.set(item.id, restored)
+    } catch (err) {
+      if (err && err.code === 'validation') failed.push({ item, raw, err })
+      else throw err
+    }
+  }
+  if (failed.length) {
+    const repaired = await send(failed.map(({ item, raw, err }) => ({
+      id: item.id,
+      text: item.built.template,
+      previousOutput: raw,
+      reason: err.message,
+    })))
+    const repairedById = new Map(repaired.map(item => [item.id, item.text]))
+    for (const { item } of failed) {
+      const raw = repairedById.get(item.id)
+      const restored = restoreTemplate(raw, item.built, { requireEnglish }).trim()
+      outMap.set(item.id, restored)
+    }
+  }
+  let out = ''
+  for (const item of prepared) {
+    if (item.kind === 'raw') out += item.text
+    else out += item.lead + outMap.get(item.id) + item.trail
+  }
+  if (requireEnglish && hasScriptCjk(out)) {
+    const err = new Error('translation still contains CJK')
+    err.code = 'validation'
+    throw err
+  }
+  return out
+}
 
-  on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) ctx.activeTurns.add(e.turnId)
+function selectFinalBlocks(turn, answer, isAborted) {
+  const rows = turn?.rows || []
+  const all = []
+  for (const row of rows) {
+    for (const text of row.texts || []) {
+      if (text && text.trim()) all.push({ uuid: row.uuid, text })
+    }
+  }
+  const answerNorm = normalizeForHash(answer)
+  const exact = all.filter(b => normalizeForHash(b.text) === answerNorm)
+  if (exact.length === 1) return exact
+  if (isAborted) {
+    const lastRow = [...rows].reverse().find(row => (row.texts || []).some(t => t && t.trim()))
+    if (lastRow) {
+      const texts = lastRow.texts.filter(t => t && t.trim())
+      return [{ uuid: lastRow.uuid, text: texts[texts.length - 1] }]
+    }
+  } else {
+    const contained = all.filter(b => {
+      const n = normalizeForHash(b.text)
+      return n && (answerNorm.includes(n) || n.includes(answerNorm))
+    })
+    if (contained.length) return contained
+  }
+  return [{ uuid: '', text: answer }]
+}
+
+function replyErrorRetryable(err) {
+  if (!(err instanceof TranslateError)) return false
+  if (err.code === 'http_status') return err.status >= 500
+  return ['timeout', 'network', 'proxy', 'rate_limit', 'command', 'truncated'].includes(err.code)
+}
+
+async function translateReplyBlock($, ctx, s, block, attempt = 1) {
+  if (!block.text || !block.text.trim()) return
+  const built = buildTemplate(block.text)
+  if (!built.hasProse || !built.hasLatinProse) return
+  const sourceHash = hashNorm(block.text)
+  if (lookupAssistantTranslation(s, block.uuid || '', sourceHash)) return
+  const inflightKey = `${s.sid}:${block.uuid || ''}:${sourceHash}`
+  if (ctx.replyInflight.has(inflightKey)) return
+  ctx.replyInflight.add(inflightKey)
+  try {
+    const translation = await translateAll($, ctx, block.text, {
+      target: 'zh-Hans',
+      purpose: 'reply',
+      requireEnglish: false,
+    })
+    if (!translation || !translation.trim()) throw new Error('empty reply translation')
+    const at = Date.now()
+    if (block.uuid) {
+      let row = s.rows.get(block.uuid)
+      if (!row) {
+        row = { blocks: [], at }
+        s.rows.set(block.uuid, row)
+      }
+      const existing = row.blocks.find(b => b.sourceHash === sourceHash)
+      if (existing) existing.translation = translation
+      else row.blocks.push({ sourceHash, translation, at })
+      row.at = at
+    } else {
+      s.fallbackOutputs.set(sourceHash, { translation, at })
+    }
+    scheduleSave($, ctx, s)
+    s.outputWarned = false
+    if (ctx.currentSid === s.sid) {
+      try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+    }
+  } catch (err) {
+    if (attempt < MAX_REPLY_ATTEMPTS && replyErrorRetryable(err)) {
+      let timer = null
+      timer = $.clock.after(1000, () => {
+        ctx.retryTimers.delete(timer)
+        void translateReplyBlock($, ctx, s, block, attempt + 1)
+      })
+      ctx.retryTimers.add(timer)
+      return
+    }
+    if (!s.outputWarned) {
+      s.outputWarned = true
+      if (ctx.currentSid === s.sid) {
+        try { $.ui.toast(err instanceof TranslateError ? errorMessage(err.code, err.status, 'reply') : OUTPUT_FAILED) } catch { /* 无界面时忽略 */ }
+      }
+    }
+  } finally {
+    ctx.replyInflight.delete(inflightKey)
+  }
+}
+
+async function finishTurn($, ctx, s, turn, answer, isAborted) {
+  if (!s || !ctx.cfg.enabled) return
+  for (const block of selectFinalBlocks(turn, answer, isAborted)) {
+    await translateReplyBlock($, ctx, s, block)
+  }
+}
+
+export function register(on, options = {}) {
+  const ctx = {
+    cfg: normalizeConfig(options),
+    sessions: new Map(),
+    currentSid: '',
+    pendingInputs: [],
+    activeTurn: null,
+    replyInflight: new Set(),
+    retryTimers: new Set(),
+    turnTimers: new Set(),
+  }
+
+  on('session.start', async ($, e, next) => {
+    await ensureSession($, ctx)
     return next(e)
   })
 
-  on('turn.complete', async ($, e, next) => {
-    if (e.agentId === undefined) {
-      ctx.activeTurns.delete(e.turnId)
-      if (e.answer) {
-        ctx.turnGrace = true
-        if (ctx.turnGraceTimer) ctx.turnGraceTimer.cancel()
-        ctx.turnGraceTimer = $.clock.after(5000, () => {
-          ctx.turnGrace = false
-          ctx.turnGraceTimer = null
+  on('prompt.submit', async ($, e, next) => {
+    if (!ctx.cfg.enabled) return next(e)
+    if (e.command || e.isMeta) return next(e)
+    if (!isUserOrigin(e.origin)) return next(e)
+    const text = typeof e.text === 'string' ? e.text : ''
+    if (!text.trim() || isCommandLike(text)) return next(e)
+    if (!hasScriptCjk(text)) return next(e)
+    const preSession = await ensureSession($, ctx)
+    let translated
+    try {
+      translated = await translateAll($, ctx, text, {
+        target: 'en',
+        purpose: 'prompt',
+        requireEnglish: true,
+      })
+    } catch (err) {
+      if (err instanceof ProtectedCjkError) {
+        return { drop: `受保护内容（${kindLabel(err.kinds)}）里有中文，已阻止发送` }
+      }
+      if (err instanceof TranslateError) {
+        const suffix = '，已阻止发送（输入没有发给 Claude）'
+        return { drop: err.code === 'validation' ? INPUT_INVALID : `${errorMessage(err.code, err.status, 'prompt')}${suffix}` }
+      }
+      if (err && err.code === 'validation') return { drop: INPUT_INVALID }
+      return { drop: INPUT_FAILED }
+    }
+    const pending = {
+      sessionId: preSession?.sid || ctx.currentSid,
+      translated,
+      original: text,
+      at: Date.now(),
+      expiresAt: Date.now() + PENDING_TTL_MS,
+    }
+    ctx.pendingInputs.push(pending)
+    let result
+    try {
+      result = await next({ ...e, text: translated })
+    } catch (err) {
+      removePendingInput(ctx, pending)
+      throw err
+    }
+    if (result && result.drop) removePendingInput(ctx, pending)
+    return result
+  }).catch(($, e, next) => {
+    if (next.called) throw new Error('prompt submit failed after next')
+    return { drop: INPUT_FAILED }
+  })
+
+  on('session.append', async ($, e, next) => {
+    if (!ctx.cfg.enabled) return next(e)
+    const s = await ensureSession($, ctx)
+    if (!s) return next(e)
+    if (e.door === 'prompt' && e.message && e.message.type === 'user'
+        && !e.message.isMeta && !e.isMeta && isUserOrigin(e.origin)
+        && typeof e.uuid === 'string' && e.uuid) {
+      cleanPendingInputs(ctx)
+      const texts = textBlocks(e.message.content)
+      const matches = findPendingMatches(ctx, s.sid, texts)
+      const originals = new Set(matches.map(item => item.original))
+      const at = Date.now()
+      if (matches.length === 0) {
+        s.inputs.set(e.uuid, {
+          original: '', translatedKeyHash: '', passthrough: true, ambiguous: false, at,
         })
+      } else if (originals.size > 1) {
+        for (const item of matches) removePendingInput(ctx, item)
+        s.inputs.set(e.uuid, {
+          original: '',
+          translatedKeyHash: hashNorm(matches[0].translated),
+          passthrough: false,
+          ambiguous: true,
+          at,
+        })
+      } else {
+        const item = matches[0]
+        removePendingInput(ctx, item)
+        s.inputs.set(e.uuid, {
+          original: item.original,
+          translatedKeyHash: hashNorm(item.translated),
+          passthrough: false,
+          ambiguous: false,
+          at,
+        })
+      }
+      scheduleSave($, ctx, s)
+      if (ctx.currentSid === s.sid) {
+        try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+      }
+    } else if (e.door === 'response' && e.message && e.message.type === 'assistant'
+               && (e.agentId === undefined || e.agentId === null) && ctx.activeTurn && e.uuid) {
+      const texts = textBlocks(e.message.content).filter(t => t && t.trim())
+      const hasTools = Array.isArray(e.message.content)
+        && e.message.content.some(block => block && block.type === 'tool_use')
+      const existing = ctx.activeTurn.rows.find(row => row.uuid === e.uuid)
+      if (existing) {
+        existing.texts = [...new Set([...existing.texts, ...texts])]
+        existing.hasTools = existing.hasTools || hasTools
+      } else if (texts.length || hasTools) {
+        ctx.activeTurn.rows.push({ uuid: e.uuid, texts, hasTools })
       }
     }
     return next(e)
   })
 
-  // 用户输入：成功译成英文并通过校验才进入会话；失败或残留中文一律阻止发送
-  on('prompt.submit', async ($, e, next) => {
-    if (!cfg.enabled || !cfg.translateInput) return next(e)
-    if (!isUserPrompt(e.origin)) return next(e)
-    if (e.command || e.isMeta) return next(e)
-    const text = typeof e.text === 'string' ? e.text : ''
-    if (!text.trim() || isCommandLike(text)) return next(e)
-    const built = buildTemplate(text)
-    const blocked = checkProtectedCjk(ctx, $, built)
-    if (blocked) return blocked
-    if (!built.hasCjkProse) return next(e)
-
-    let raw
-    try {
-      raw = await translateText($, cfg, { text: built.template, target: 'en', purpose: 'prompt' })
-    } catch {
-      return { drop: INPUT_FAILED }
-    }
-    let translated
-    try {
-      translated = restoreTemplate(raw, built, { requireEnglish: true })
-    } catch {
-      return { drop: INPUT_INVALID }
-    }
-    rememberInput(ctx, text, translated)
-    return next({ ...e, text: translated })
-  }).catch(($, e, next) => (next.called ? next(e) : { drop: INPUT_FAILED }))
-
-  // 用户消息行：实时会话里显示回原来的中文，模型历史和存储仍是英文
-  on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
-    if (!cfg.enabled || !cfg.translateInput) return next(e)
-    const origin = e.props?.origin
-    if (!isUserPrompt(origin)) return next(e)
-    const text = typeof e.props?.text === 'string' ? e.props.text : ''
-    const original = ctx.inputOriginals.get(text)
-    if (typeof original !== 'string') return next(e)
-    return next({ ...e, props: { ...e.props, text: original } })
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId !== undefined && e.agentId !== null) return next(e)
+    await ensureSession($, ctx)
+    ctx.activeTurn = { turnId: e.turnId, rows: [] }
+    return next(e)
   })
 
-  // 助手回复正文：只改显示，不碰 session.append / transcript；英文原文写缓存，成功后刷新 UI
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId !== undefined && e.agentId !== null) return next(e)
+    const s = await ensureSession($, ctx)
+    const turn = ctx.activeTurn && (!e.turnId || ctx.activeTurn.turnId === e.turnId)
+      ? ctx.activeTurn : null
+    if (turn) ctx.activeTurn = null
+    const result = await next(e)
+    if (!s || !ctx.cfg.enabled) return result
+    if (e.reason === 'refusal' || e.reason === 'error') return result
+    const answer = typeof e.answer === 'string' ? e.answer.trim() : ''
+    const isAborted = e.isAborted === true || e.reason === 'aborted'
+    if (!answer && !isAborted) return result
+    let timer = null
+    timer = $.clock.after(0, () => {
+      ctx.turnTimers.delete(timer)
+      void finishTurn($, ctx, s, turn, answer, isAborted)
+    })
+    ctx.turnTimers.add(timer)
+    return result
+  })
+
+  on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
+    if (!ctx.cfg.enabled) return next(e)
+    if (e.props?.isMeta) return next(e)
+    const origin = e.props?.origin
+    if (!isUserOrigin(origin, true)) return next(e)
+    const text = typeof e.props?.text === 'string' ? e.props.text : ''
+    if (!text || isCommandLike(text)) return next(e)
+    const s = await renderSession($, ctx)
+    if (!s || !s.loaded) return next(e)
+    const record = lookupInputRecord(s, e.requestId, hashNorm(text))
+    if (record) {
+      if (!record.passthrough && !record.ambiguous && record.original) {
+        return next({ ...e, props: { ...e.props, text: record.original } })
+      }
+      return next(e)
+    }
+    if (hasInputIdentity(s, e.requestId)) return next(e)
+    const pendingOriginal = lookupPendingOriginal(ctx, s, text)
+    if (pendingOriginal) return next({ ...e, props: { ...e.props, text: pendingOriginal } })
+    return next(e)
+  })
+
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
-    if (!cfg.enabled || !cfg.translateOutput) return next(e)
+    if (!ctx.cfg.enabled) return next(e)
     const text = typeof e.props?.text === 'string' ? e.props.text : ''
     if (!text.trim()) return next(e)
-    const built = buildTemplate(text)
-    if (!built.hasProse || !built.hasLatinProse) return next(e)
-    if (!cfg.translateHistory && ctx.activeTurns.size === 0 && !ctx.turnGrace) return next(e)
-
-    if (!ctx.outputCache.has(text)) scheduleOutput(ctx, $, text, built)
-    const entry = ctx.outputCache.get(text)
-    if (!entry || entry.state !== 'done') return next(e)
-    return next({ ...e, props: { ...e.props, text: entry.text } })
+    const s = await renderSession($, ctx)
+    if (!s || !s.loaded) return next(e)
+    const translation = lookupAssistantTranslation(s, e.requestId, hashNorm(text))
+    if (translation) return next({ ...e, props: { ...e.props, text: translation } })
+    return next(e)
   })
 
   on('session.end', async ($, e, next) => {
-    cancelOutputTimers(ctx)
-    if (ctx.turnGraceTimer) {
-      ctx.turnGraceTimer.cancel()
-      ctx.turnGraceTimer = null
+    ctx.activeTurn = null
+    ctx.pendingInputs = []
+    for (const timer of [...ctx.retryTimers]) cancelTimer(timer)
+    ctx.retryTimers.clear()
+    for (const timer of [...ctx.turnTimers]) cancelTimer(timer)
+    ctx.turnTimers.clear()
+    const sessions = [...ctx.sessions.values()]
+    for (const s of sessions) {
+      if (s.saveTimer) {
+        cancelTimer(s.saveTimer)
+        s.saveTimer = null
+      }
     }
-    ctx.activeTurns.clear()
+    for (const s of sessions) {
+      if (s.dirty) await flushSave($, ctx, s)
+      else await s.saving
+    }
     return next(e)
   })
 }

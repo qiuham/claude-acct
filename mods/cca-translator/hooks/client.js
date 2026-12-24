@@ -1,11 +1,17 @@
-// 翻译客户端。默认每次通过一次性子进程调用插件自带的 bridge 脚本，不需要常驻服务；
-// 也支持连接兼容的 HTTP JSON 服务。插件只知道文本协议，不读取 cca 的文件或环境。
+// 翻译客户端：固定一次性 command bridge，stdin/stdout JSON，不经过常驻服务。
+// proxy 放在 stdin JSON 中，不进入 argv/进程列表。
 
-const DEFAULT_ENDPOINT = 'http://127.0.0.1:18765/translate'
-const DEFAULT_TRANSPORT = 'command'
 const DEFAULT_TIMEOUT_MS = 20_000
-const MIN_TIMEOUT_MS = 1_000
-const MAX_TIMEOUT_MS = 60_000
+const BRIDGE_TIMEOUT_S = 18
+
+export class TranslateError extends Error {
+  constructor(code, status = 0) {
+    super(String(code || 'unknown'))
+    this.name = 'TranslateError'
+    this.code = String(code || 'unknown')
+    this.status = Number(status) || 0
+  }
+}
 
 function asBool(value, fallback) {
   if (value === true || value === 'true') return true
@@ -20,74 +26,106 @@ function asString(value, fallback) {
 }
 
 export function normalizeConfig(options = {}) {
-  const timeout = Number.parseInt(String(options.timeout_ms ?? DEFAULT_TIMEOUT_MS), 10)
-  const timeoutMs = Number.isFinite(timeout)
-    ? Math.min(MAX_TIMEOUT_MS, Math.max(MIN_TIMEOUT_MS, timeout))
-    : DEFAULT_TIMEOUT_MS
-  const transport = asString(options.transport, DEFAULT_TRANSPORT)
   return {
     enabled: asBool(options.enabled, true),
-    transport: transport === 'http' ? 'http' : 'command',
     keyFile: asString(options.key_file, ''),
-    translateInput: asBool(options.translate_input, true),
-    translateOutput: asBool(options.translate_output, true),
-    translateHistory: asBool(options.translate_history, false),
-    endpoint: asString(options.endpoint, DEFAULT_ENDPOINT),
-    socketPath: asString(options.socket_path, ''),
-    displayLanguage: asString(options.display_language, 'zh-Hans'),
-    protectedCjk: ['allow', 'warn', 'block'].includes(asString(options.protected_cjk, 'warn'))
-      ? asString(options.protected_cjk, 'warn') : 'warn',
-    timeoutMs,
+    proxy: asString(options.proxy, ''),
   }
 }
 
-function parseTranslation(stdout) {
+export function errorMessage(code, status, purpose) {
+  const prefix = purpose === 'prompt' ? '翻译失败' : '回复翻译失败'
+  const reason = {
+    timeout: '超时',
+    proxy: '代理不可达',
+    network: '网络错误',
+    auth: '认证失败',
+    rate_limit: '请求过于频繁',
+    http_status: status ? `HTTP ${status}` : '服务异常',
+    bad_response: '返回内容格式错误',
+    truncated: '返回内容被截断',
+    key_error: '缺少 DeepSeek key',
+    input_too_long: '文本过长',
+    validation: '译文校验失败',
+    command: '翻译进程失败',
+  }[code] || '翻译服务不可用'
+  return `${prefix}（${reason}）`
+}
+
+function parseBridgeError(stderr) {
+  const lines = String(stderr || '').trim().split(/\r?\n/).filter(Boolean)
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const data = JSON.parse(lines[i])
+      if (data && typeof data.code === 'string') {
+        return new TranslateError(data.code, data.status || 0)
+      }
+    } catch {
+      // 继续向前找
+    }
+  }
+  return new TranslateError('command', 0)
+}
+
+function parseResponse(stdout) {
   let data
   try {
     data = JSON.parse(stdout)
   } catch {
-    throw new Error('translator returned invalid JSON')
+    throw new TranslateError('bad_response', 0)
   }
-  if (!data || typeof data.text !== 'string' || !data.text.trim()) {
-    throw new Error('translator returned empty text')
+  if (!data || typeof data !== 'object') throw new TranslateError('bad_response', 0)
+  if (Array.isArray(data.segments)) {
+    if (data.protocol !== 1) throw new TranslateError('bad_response', 0)
+    for (const seg of data.segments) {
+      if (!seg || typeof seg.id !== 'string' || typeof seg.text !== 'string' || !seg.text.trim()) {
+        throw new TranslateError('bad_response', 0)
+      }
+    }
+    return data.segments
   }
-  return data.text
+  if (typeof data.text === 'string' && data.text.trim()) {
+    return [{ id: '', text: data.text }]
+  }
+  throw new TranslateError('bad_response', 0)
 }
 
-async function translateViaCommand($, cfg, { text, target, purpose }) {
+export async function translateSegments($, cfg, { segments, target, purpose, timeoutMs }) {
+  const remaining = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : DEFAULT_TIMEOUT_MS
+  if (remaining < 1200) throw new TranslateError('timeout', 0)
+  const processTimeout = Math.min(DEFAULT_TIMEOUT_MS, Math.max(1200, Math.floor(remaining)))
+  const bridgeTimeoutS = Math.max(1, Math.min(BRIDGE_TIMEOUT_S, Math.floor((processTimeout - 900) / 1000)))
   const script = `${$.plugin.root}/bridge/translator_bridge.py`
   const argv = ['python3', script, '--once']
   if (cfg.keyFile) argv.push('--key-file', cfg.keyFile)
-  const out = await $.process.run(argv, {
-    stdin: JSON.stringify({ text, target, purpose }),
-    timeoutMs: cfg.timeoutMs,
-  })
+  argv.push('--timeout', String(bridgeTimeoutS))
+  const request = {
+    protocol: 1,
+    target,
+    purpose,
+    proxy: cfg.proxy,
+    segments,
+  }
+  let out
+  try {
+    out = await $.process.run(argv, {
+      stdin: JSON.stringify(request),
+      timeoutMs: processTimeout,
+    })
+  } catch (err) {
+    const text = String(err?.message || '')
+    if (/timeout|timed out/i.test(text)) throw new TranslateError('timeout', 0)
+    throw new TranslateError('command', 0)
+  }
   if (!out || out.exitCode !== 0) {
-    throw new Error(`translator command failed (${out?.exitCode ?? '?'})`)
+    throw parseBridgeError(out?.stderr)
   }
-  return parseTranslation(out.stdout)
-}
-
-async function translateViaHttp($, cfg, { text, target, purpose }) {
-  const init = {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify({ text, target, purpose }),
-    timeoutMs: cfg.timeoutMs,
+  const got = parseResponse(out.stdout)
+  if (got.length !== segments.length) throw new TranslateError('bad_response', 0)
+  const result = []
+  for (let i = 0; i < segments.length; i++) {
+    if (got[i].id !== segments[i].id) throw new TranslateError('bad_response', 0)
+    result.push({ id: segments[i].id, text: got[i].text })
   }
-  if (cfg.socketPath) init.socketPath = cfg.socketPath
-  const res = await $.http.fetch(cfg.endpoint, init)
-  if (!res || !res.ok) throw new Error(`translator HTTP ${res?.status ?? '?'}`)
-  return parseTranslation(res.text)
-}
-
-/**
- * 调用翻译：
- *   默认 command：一次性运行打包的 bridge 脚本，stdin/stdout 传 JSON，不常驻；
- *   transport=http：POST <endpoint> { text, target, purpose } -> { text }
- * 服务/脚本实现方负责持有 DeepSeek key、选择模型和出网代理。
- */
-export async function translateText($, cfg, payload) {
-  if (cfg.transport === 'http') return translateViaHttp($, cfg, payload)
-  return translateViaCommand($, cfg, payload)
+  return result
 }

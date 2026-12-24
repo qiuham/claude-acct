@@ -1,18 +1,33 @@
 import { expect, mock, test } from 'claude-code/testing'
-import { buildTemplate, restoreTemplate, splitProtected } from '../hooks/text.js'
+import { buildTemplate, restoreTemplate, splitProtected, splitTextSegments, hashNorm, normalizeFullwidth, hasScriptCjk } from '../hooks/text.js'
 
-type Body = { text: string; target: string; purpose: string }
-type Reply = { status: number; text: string; ok?: boolean }
+type Body = {
+  protocol?: number
+  target: string
+  purpose: string
+  proxy?: string
+  segments?: { id: string; text: string; previousOutput?: string; reason?: string }[]
+}
 
-function mockHttp(on: any, calls: Body[], answer: (body: Body) => Reply | string) {
-  on('http.fetch', async (_$: any, e: any) => {
-    const body = JSON.parse(String(e.init?.body || '{}')) as Body
-    calls.push(body)
-    const got = answer(body)
-    const reply = typeof got === 'string'
-      ? { status: 200, ok: true, headers: {}, text: JSON.stringify({ text: got }) }
-      : { status: got.status, ok: got.ok ?? (got.status >= 200 && got.status < 300), headers: {}, text: got.text }
-    return { value: reply }
+function mockTranslate(on: any, calls: { argv: string[]; body: Body }[], answer: (body: Body, index: number) => { segments?: { id: string; text: string }[]; text?: string; code?: string; status?: number } | string) {
+  let index = 0
+  on('process.run', async (_$: any, e: any) => {
+    const body = JSON.parse(String(e.init?.stdin || '{}')) as Body
+    calls.push({ argv: [...e.argv], body })
+    const got = answer(body, index++)
+    if (typeof got === 'string') {
+      if (body.segments) {
+        return { value: { exitCode: 0, stdout: JSON.stringify({ protocol: 1, segments: body.segments.map(s => ({ id: s.id, text: got })) }), stderr: '' } }
+      }
+      return { value: { exitCode: 0, stdout: JSON.stringify({ text: got }), stderr: '' } }
+    }
+    if (got.code) {
+      return { value: { exitCode: 1, stdout: '', stderr: JSON.stringify({ code: got.code, status: got.status || 0 }) } }
+    }
+    if (body.segments) {
+      return { value: { exitCode: 0, stdout: JSON.stringify({ protocol: 1, segments: got.segments || [] }), stderr: '' } }
+    }
+    return { value: { exitCode: 0, stdout: JSON.stringify({ text: got.text || '' }), stderr: '' } }
   })
 }
 
@@ -31,253 +46,393 @@ function drawText(on: any) {
   }))
 }
 
-test('中文输入先翻成英文再提交，模型只收到英文', { options: { transport: 'http' } }, async ($, on) => {
-  const calls: Body[] = []
-  const submitted: string[] = []
-  mockHttp(on, calls, () => 'Please check the file')
-  capturePrompt(on, submitted)
-  const result: any = await $.prompt.submit({ text: '请检查文件', asUser: true })
-  expect(result.text).toBe('Please check the file')
-  expect(submitted).toEqual(['Please check the file'])
-  expect(calls).toEqual([{ text: '请检查文件', target: 'en', purpose: 'prompt' }])
-})
-
-test('已经是英文的输入不调用翻译，也不改文本', { options: { transport: 'http' } }, async ($, on) => {
-  const calls: Body[] = []
-  const submitted: string[] = []
-  mockHttp(on, calls, () => 'should not be called')
-  capturePrompt(on, submitted)
-  const result: any = await $.prompt.submit({ text: 'hello world', asUser: true })
-  expect(result.text).toBe('hello world')
-  expect(submitted).toEqual(['hello world'])
-  expect(calls.length).toBe(0)
-})
-
-test('代码、行内代码、路径和 URL 受保护，翻译后原样还原', { options: { transport: 'http' } }, async ($, on) => {
-  const calls: Body[] = []
-  const submitted: string[] = []
-  mockHttp(on, calls, (body) => {
-    const tokens = body.text.match(/\[\[CCA[^\]]+\]\]/g) || []
-    return `Please check ${tokens[0]} and ${tokens[1]} ${tokens[2]} ${tokens[3]}`
+async function appendUser($: any, uuid: string, text: string, origin: any = { kind: 'composer' }) {
+  return $.session.append({
+    message: { type: 'user', content: [{ type: 'text', text }] },
+    door: 'prompt',
+    origin,
+    uuid,
   })
-  capturePrompt(on, submitted)
-  const source = '请检查 `foo.py`、/tmp/demo 和 https://example.com/a\n```js\nconsole.log(1)\n```\n谢谢'
-  const result: any = await $.prompt.submit({ text: source, asUser: true })
-  expect(calls.length).toBe(1)
-  const sent = calls[0].text
-  expect(sent).not.toContain('foo.py')
-  expect(sent).not.toContain('/tmp/demo')
-  expect(sent).not.toContain('example.com')
-  expect(sent).not.toContain('console.log')
-  expect((sent.match(/\[\[CCA[^\]]+\]\]/g) || []).length).toBe(4)
-  expect(result.text).toContain('`foo.py`')
-  expect(result.text).toContain('/tmp/demo')
-  expect(result.text).toContain('https://example.com/a')
-  expect(result.text).toContain('```js\nconsole.log(1)\n```')
-  expect(submitted).toEqual([result.text])
-})
+}
 
-test('翻译服务失败时阻止发送，中文不会进模型', { options: { transport: 'http' } }, async ($, on) => {
-  const calls: Body[] = []
-  const submitted: string[] = []
-  mockHttp(on, calls, () => ({ status: 503, text: '{"error":"down"}' }))
-  capturePrompt(on, submitted)
-  const result: any = await $.prompt.submit({ text: '请检查文件', asUser: true })
-  expect(result.drop).toBeTruthy()
-  expect(result.text).toBeUndefined()
-  expect(submitted.length).toBe(0)
-})
+async function appendAssistant($: any, uuid: string, text: string) {
+  return $.session.append({
+    message: { type: 'assistant', content: [{ type: 'text', text }] },
+    door: 'response',
+    origin: { kind: 'model', model: 'test' },
+    uuid,
+  })
+}
 
-test('译文里仍残留中文时阻止发送', { options: { transport: 'http' } }, async ($, on) => {
-  const calls: Body[] = []
+test('中文输入翻译成英文并绑定 UUID，UserMessage 显示中文', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
   const submitted: string[] = []
-  mockHttp(on, calls, () => '请检查 the file')
-  capturePrompt(on, submitted)
-  const result: any = await $.prompt.submit({ text: '请检查文件', asUser: true })
-  expect(result.drop).toBeTruthy()
-  expect(submitted.length).toBe(0)
-})
-
-test('占位符被翻译模型损坏时阻止发送', { options: { transport: 'http' } }, async ($, on) => {
-  const calls: Body[] = []
-  const submitted: string[] = []
-  mockHttp(on, calls, () => 'Please check `broken`')
-  capturePrompt(on, submitted)
-  const result: any = await $.prompt.submit({ text: '请检查 `foo.py`', asUser: true })
-  expect(result.drop).toBeTruthy()
-  expect(submitted.length).toBe(0)
-})
-
-test('用户消息行按英文译文映射回中文原文显示', { options: { transport: 'http' } }, async ($, on) => {
-  const calls: Body[] = []
-  const submitted: string[] = []
-  mockHttp(on, calls, () => 'Please check the file')
+  mockTranslate(on, calls, (body) => ({ segments: body.segments?.map(s => ({ id: s.id, text: 'Please check the file' })) }))
   capturePrompt(on, submitted)
   drawText(on)
-  await $.prompt.submit({ text: '请检查文件', asUser: true })
+  const result: any = await $.prompt.submit({ text: '请检查文件', origin: { kind: 'composer' }, asUser: true })
+  expect(result.text).toBe('Please check the file')
+  expect(submitted).toEqual(['Please check the file'])
+  expect(calls.length).toBe(1)
+  expect(calls[0].argv).not.toContain('--proxy')
+  expect(calls[0].body.proxy).toBe('')
+  await appendUser($, 'u1', 'Please check the file')
   const ui = await $.ui.mount({
-    plugin: 'cca-translator',
-    surface: 'terminal',
-    component: 'UserMessage',
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'u1',
     props: { text: 'Please check the file', origin: { kind: 'composer' }, isExpanded: true },
   })
   expect(await ui.find({ type: 'Text', text: '请检查文件' })).toBeDefined()
 })
 
-test('助手回复只改显示为中文，不写回会话历史', { options: { transport: 'http',  translate_history: true } }, async ($, on) => {
-  const clock = mock.clock(on)
-  const session = mock.session(on)
-  const calls: Body[] = []
-  mockHttp(on, calls, () => '你好世界')
+test('proxy 通过 stdin JSON 传递，不进 argv', { options: { proxy: 'http://user:pass@host:7897' } }, async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({ segments: body.segments?.map(s => ({ id: s.id, text: 'OK' })) }))
+  capturePrompt(on, [])
+  await $.prompt.submit({ text: '你好', origin: { kind: 'composer' }, asUser: true })
+  expect(calls[0].argv.join(' ')).not.toContain('user:pass')
+  expect(calls[0].body.proxy).toBe('http://user:pass@host:7897')
+})
+
+test('同译文不同原文按 UUID 绑定，不串文', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({ segments: body.segments?.map(s => ({ id: s.id, text: 'Continue' })) }))
+  capturePrompt(on, [])
   drawText(on)
-  const ui = await $.ui.mount({
-    plugin: 'cca-translator',
-    surface: 'terminal',
-    component: 'AssistantMessage',
-    props: { text: 'Hello world', isFirstOfReply: true },
+  await $.prompt.submit({ text: '继续', origin: { kind: 'composer' }, asUser: true })
+  await appendUser($, 'u1', 'Continue')
+  await $.prompt.submit({ text: '接着做', origin: { kind: 'composer' }, asUser: true })
+  await appendUser($, 'u2', 'Continue')
+  const ui1 = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'u1',
+    props: { text: 'Continue', origin: { kind: 'composer' }, isExpanded: true },
   })
-  expect(await ui.find({ type: 'Text', text: 'Hello world' })).toBeDefined()
-  await clock.advance(700)
-  expect(await ui.find({ type: 'Text', text: '你好世界' })).toBeDefined()
-  expect(calls).toEqual([{ text: 'Hello world', target: 'zh-Hans', purpose: 'reply' }])
-  expect(session.appended()).toEqual([])
+  const ui2 = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'u2',
+    props: { text: 'Continue', origin: { kind: 'composer' }, isExpanded: true },
+  })
+  expect(await ui1.find({ type: 'Text', text: '继续' })).toBeDefined()
+  expect(await ui2.find({ type: 'Text', text: '接着做' })).toBeDefined()
 })
 
-test('助手回复翻译失败时保留英文原文显示', { options: { transport: 'http',  translate_history: true } }, async ($, on) => {
-  const clock = mock.clock(on)
-  const calls: Body[] = []
-  mockHttp(on, calls, () => ({ status: 500, text: '{"error":"down"}' }))
+test('纯英文直通记录 passthrough，不被之后的中文译文劫持', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({ segments: body.segments?.map(s => ({ id: s.id, text: 'Fix it.' })) }))
+  capturePrompt(on, [])
   drawText(on)
+  await $.prompt.submit({ text: 'Fix it.', origin: { kind: 'composer' }, asUser: true })
+  await appendUser($, 'u-en', 'Fix it.')
+  await $.prompt.submit({ text: '修一下', origin: { kind: 'composer' }, asUser: true })
+  await appendUser($, 'u-zh', 'Fix it.')
+  const en = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'u-en',
+    props: { text: 'Fix it.', origin: { kind: 'composer' }, isExpanded: true },
+  })
+  const zh = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'u-zh',
+    props: { text: 'Fix it.', origin: { kind: 'composer' }, isExpanded: true },
+  })
+  expect(await en.find({ type: 'Text', text: 'Fix it.' })).toBeDefined()
+  expect(await zh.find({ type: 'Text', text: '修一下' })).toBeDefined()
+})
+
+test('同译文并发 pending 不串绑（ambiguous 回退英文）', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({ segments: body.segments?.map(s => ({ id: s.id, text: 'Go' })) }))
+  capturePrompt(on, [])
+  drawText(on)
+  await $.prompt.submit({ text: '走', origin: { kind: 'composer' }, asUser: true })
+  await $.prompt.submit({ text: '前进', origin: { kind: 'composer' }, asUser: true })
+  await appendUser($, 'u1', 'Go')
   const ui = await $.ui.mount({
-    plugin: 'cca-translator',
-    surface: 'terminal',
-    component: 'AssistantMessage',
-    props: { text: 'Hello world', isFirstOfReply: true },
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'u1',
+    props: { text: 'Go', origin: { kind: 'composer' }, isExpanded: true },
   })
-  await clock.advance(700)
-  expect(await ui.find({ type: 'Text', text: 'Hello world' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'Go' })).toBeDefined()
 })
 
-test('配置 socket_path 时请求走 Unix socket', { options: { transport: 'http',  socket_path: '/tmp/cca-translator-test.sock' } }, async ($, on) => {
-  const seen: any[] = []
-  on('http.fetch', async (_$: any, e: any) => {
-    seen.push(e)
-    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ text: 'Translated' }) } }
-  })
-  on('prompt.submit', (_$: any, e: any) => ({ text: e.text }))
-  const result: any = await $.prompt.submit({ text: '你好', asUser: true })
-  expect(result.text).toBe('Translated')
-  expect(seen.length).toBe(1)
-  expect(seen[0].init.socketPath).toBe('/tmp/cca-translator-test.sock')
-})
-
-test('受保护代码里的 $ 和 $& 不会被 replace 展开', async () => {
-  const parts = splitProtected('代码 `echo $$ $&` 结束')
-  expect(parts.map((p: any) => p.text).join('')).toBe('代码 `echo $$ $&` 结束')
-  const built = buildTemplate('看 `echo $$ $&` 中文', 'DOLLAR')
-  expect(restoreTemplate('See [[DOLLAR_0]] English', built, { requireEnglish: true })).toBe('See `echo $$ $&` English')
-})
-
-test('译文残留全角中文标点时按 CJK 拦住', async () => {
-  const built = buildTemplate('请检查', 'PUNCT')
-  expect(() => restoreTemplate('Please check，done', built, { requireEnglish: true })).toThrow(/CJK/)
-})
-
-test('受保护内容有中文时默认只提示放行，可配 block 阻止发送', { options: { transport: 'http' } }, async ($, on) => {
-  const calls: Body[] = []
-  const submitted: string[] = []
-  mockHttp(on, calls, () => 'Please check')
-  capturePrompt(on, submitted)
-  await $.prompt.submit({ text: 'check\n```py\n# 中文注释\nprint(1)\n```', asUser: true })
-  expect(submitted.length).toBe(1)
-  expect(calls.length).toBe(0)
-})
-
-test('protected_cjk=block 时受保护内容里有中文就阻止发送', { options: { transport: 'http',  protected_cjk: 'block' } }, async ($, on) => {
-  const calls: Body[] = []
-  const submitted: string[] = []
-  mockHttp(on, calls, () => 'x')
-  capturePrompt(on, submitted)
-  const result: any = await $.prompt.submit({ text: '看 `/tmp/中文路径`', asUser: true })
-  expect(result.drop).toBeTruthy()
-  expect(submitted.length).toBe(0)
-  expect(calls.length).toBe(0)
-})
-
-test('占位符顺序被调换时按校验失败拦住', async () => {
-  const built = buildTemplate('先 `a` 再 `b` 中文', 'ORDER')
-  expect(() => restoreTemplate('First [[ORDER_1]] then [[ORDER_0]] English', built)).toThrow(/reordered/)
-})
-
-test('当前轮次进行中的回复会翻译显示', { options: { transport: 'http' } }, async ($, on) => {
+test('turn.complete 后翻译最终回复并显示中文，重绘 5 秒后仍中文', async ($, on) => {
   const clock = mock.clock(on)
-  const calls: Body[] = []
-  mockHttp(on, calls, () => '当前译文')
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({ segments: body.segments?.map(s => ({ id: s.id, text: '你好世界' })) }))
   drawText(on)
   on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
-  await $.turn.start({ text: 'hello', turnId: 'turn-1' })
+  await $.turn.start({ text: 'hello', turnId: 't1' })
+  await appendAssistant($, 'a1', 'Hello world')
+  await $.turn.complete({ answer: 'Hello world', durationMs: 10, isAborted: false, turnId: 't1', reason: 'answer' })
+  await clock.advance(0)
   const ui = await $.ui.mount({
-    plugin: 'cca-translator',
-    surface: 'terminal',
-    component: 'AssistantMessage',
-    props: { text: 'Live answer', isFirstOfReply: true },
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'a1',
+    props: { text: 'Hello world', isFirstOfReply: true },
   })
-  await clock.advance(700)
-  expect(calls.length).toBe(1)
-  expect(await ui.find({ type: 'Text', text: '当前译文' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '你好世界' })).toBeDefined()
+  await clock.advance(10000)
+  await ui.redraw({ text: 'Hello world', isFirstOfReply: true })
+  expect(await ui.find({ type: 'Text', text: '你好世界' })).toBeDefined()
 })
 
-test('默认不把历史/恢复的回复再次发给翻译服务', { options: { transport: 'http' } }, async ($, on) => {
+test('ESC aborted 最终正文也会翻译并缓存', async ($, on) => {
   const clock = mock.clock(on)
-  const calls: Body[] = []
-  mockHttp(on, calls, () => '历史译文')
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({ segments: body.segments?.map(s => ({ id: s.id, text: '部分中文' })) }))
   drawText(on)
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
+  await $.turn.start({ text: 'hello', turnId: 't2' })
+  await appendAssistant($, 'a2', 'Partial English')
+  await $.turn.complete({ answer: 'Partial English', durationMs: 10, isAborted: true, turnId: 't2', reason: 'aborted' })
+  await clock.advance(0)
   const ui = await $.ui.mount({
-    plugin: 'cca-translator',
-    surface: 'terminal',
-    component: 'AssistantMessage',
-    props: { text: 'Old answer', isFirstOfReply: true },
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'a2',
+    props: { text: 'Partial English', isFirstOfReply: true },
   })
-  await clock.advance(700)
-  expect(calls.length).toBe(0)
-  expect(await ui.find({ type: 'Text', text: 'Old answer' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '部分中文' })).toBeDefined()
 })
 
-test('受保护片段拆分和模板校验的边界', async () => {
-  const parts = splitProtected('看 `/a/b` 和 https://x.test/p，再跑 docker 命令')
-  expect(parts.filter((p: any) => p.protected).map((p: any) => p.text)).toEqual(['`/a/b`', 'https://x.test/p'])
-  const built = buildTemplate('看 `/a/b` 和中文', 'TEST')
-  expect(built.slots.map((s: any) => s.token)).toEqual(['[[TEST_0]]'])
-  expect(restoreTemplate('See [[TEST_0]] and English', built, { requireEnglish: true })).toBe('See `/a/b` and English')
-  expect(() => restoreTemplate('See [[TEST_0]] 中文', built, { requireEnglish: true })).toThrow(/CJK/)
-  expect(() => restoreTemplate('See no placeholder', built, { requireEnglish: true })).toThrow(/placeholder/)
+test('占位符乱序允许但未知 token 拒絕', async () => {
+  const parts = splitProtected('把 `a.py` 移到 `b.py`')
+  expect(parts.filter(p => p.protected).map(p => p.kind)).toEqual(['inline_code', 'inline_code'])
+  const built = buildTemplate('把 `a.py` 移到 `b.py`', 'X')
+  const [t0, t1] = built.slots.map(slot => slot.token)
+  expect(restoreTemplate(`Move ${t1} before ${t0}`, built)).toBe('Move `b.py` before `a.py`')
+  expect(() => restoreTemplate(`Move ${t1} before ${t0} [[CCA:v1:BAD:9]]`, built)).toThrow(/unknown placeholder/)
 })
 
-
-test('默认通过一次性命令调用插件自带的 bridge，不需要常驻服务', { options: { key_file: '/tmp/ds.key' } }, async ($, on) => {
-  const runs: any[] = []
-  on('process.run', async (_$: any, e: any) => {
-    runs.push(e)
-    return { value: { exitCode: 0, stdout: JSON.stringify({ text: 'Please check the file' }), stderr: '' } }
+test('翻译结果校验失败只 repair 失败片段，最终成功', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  capturePrompt(on, [])
+  mockTranslate(on, calls, (body, index) => {
+    const seg = body.segments![0]
+    const tokens = seg.text.match(/\[\[[^\]]+\]\]/g) || []
+    if (index === 0) return { segments: [{ id: seg.id, text: 'Please check' }] }
+    expect(seg.previousOutput).toBe('Please check')
+    expect(seg.reason).toContain('placeholder')
+    return { segments: [{ id: seg.id, text: `Please check ${tokens[0]}` }] }
   })
-  on('prompt.submit', (_$: any, e: any) => ({ text: e.text }))
-  const result: any = await $.prompt.submit({ text: '请检查文件', asUser: true })
-  expect(result.text).toBe('Please check the file')
-  expect(runs.length).toBe(1)
-  expect(runs[0].argv[0]).toBe('python3')
-  expect(runs[0].argv[1]).toMatch(/bridge\/translator_bridge\.py$/)
-  expect(runs[0].argv).toContain('--once')
-  expect(runs[0].argv).toContain('--key-file')
-  expect(runs[0].argv).toContain('/tmp/ds.key')
-  expect(JSON.parse(runs[0].init.stdin)).toEqual({ text: '请检查文件', target: 'en', purpose: 'prompt' })
+  const result: any = await $.prompt.submit({ text: '请检查 `a.py`', origin: { kind: 'composer' }, asUser: true })
+  expect(result.text).toBe('Please check `a.py`')
+  expect(calls.length).toBe(2)
 })
 
-test('一次性命令失败时阻止发送，中文不会进模型', { options: { key_file: '/tmp/ds.key' } }, async ($, on) => {
-  const submitted: string[] = []
-  on('process.run', async () => ({ value: { exitCode: 1, stdout: '', stderr: 'translator: failed' } }))
-  capturePrompt(on, submitted)
-  const result: any = await $.prompt.submit({ text: '请检查文件', asUser: true })
+test('受保护片段含中文固定阻止发送', async ($, on) => {
+  const result: any = await $.prompt.submit({ text: '看 `中文.py`', origin: { kind: 'composer' }, asUser: true })
   expect(result.drop).toBeTruthy()
-  expect(submitted.length).toBe(0)
+  expect(result.drop).toContain('行内代码')
+})
+
+test('全角标点归一化，英文门禁只拦真正 CJK', async ($, on) => {
+  expect(normalizeFullwidth('Please check，done（ok）')).toBe('Please check,done(ok)')
+  expect(hasScriptCjk('，。！？')).toBeFalsy()
+  expect(hasScriptCjk('中文')).toBeTruthy()
+  const built = buildTemplate('请检查', 'PUNCT')
+  expect(restoreTemplate('Please check，done', built, { requireEnglish: true })).toBe('Please check,done')
+  expect(() => restoreTemplate('Please check 中文', built, { requireEnglish: true })).toThrow(/CJK/)
+})
+
+test('长文本按段落分块，处理错误时回退英文', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  mockTranslate(on, [], (_body) => ({ code: 'timeout' }))
+  drawText(on)
+  const long = ('Long English paragraph. '.repeat(120)).trim()
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
+  await $.turn.start({ text: 'hello', turnId: 't3' })
+  await appendAssistant($, 'a3', long)
+  await $.turn.complete({ answer: long, durationMs: 10, isAborted: false, turnId: 't3', reason: 'answer' })
+  await clock.advance(0)
+  await clock.advance(1500)
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'a3',
+    props: { text: long, isFirstOfReply: true },
+  })
+  expect(await ui.find({ type: 'Text', text: long })).toBeDefined()
+})
+
+test('持久化恢复：重新加载后按 UUID 显示中文且不请求翻译', async ($, on) => {
+  let sid = ''
+  try { sid = await (($ as any).session?.id?.() ?? '') } catch { sid = '' }
+  const id = sid || 'default'
+  const store = {
+    [`session:${hashNorm(id)}`]: {
+      version: 1, hashAlgo: 'sha256-norm-v1', lang: 'zh-Hans', sessionId: id, updatedAt: Date.now(),
+      inputs: { u1: { original: '恢复中文', translatedKeyHash: hashNorm('Restore English'), passthrough: false, ambiguous: false, at: 1 } },
+      rows: { a1: { blocks: [{ sourceHash: hashNorm('Restore reply'), translation: '恢复回复', at: 1 }], at: 1 } },
+      fallbackOutputs: {},
+    },
+  }
+  mock.store(on, store)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, () => ({ code: 'bad_response' }))
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const user = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'u1',
+    props: { text: 'Restore English', origin: { kind: 'composer' }, isExpanded: true },
+  })
+  expect(await user.find({ type: 'Text', text: '恢复中文' })).toBeDefined()
+  const reply = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'a1',
+    props: { text: 'Restore reply', isFirstOfReply: true },
+  })
+  expect(await reply.find({ type: 'Text', text: '恢复回复' })).toBeDefined()
+  expect(calls.length).toBe(0)
+})
+
+test('文本保护与边界：路径、Markdown 链接、分段保原文', async () => {
+  const parts = splitProtected('看 [文档](https://example.com/a_(b)) 和 src/a.py、and/or、/etc/hosts')
+  const protectedTexts = parts.filter(p => p.protected).map(p => p.text)
+  expect(protectedTexts).toContain('https://example.com/a_(b)')
+  expect(protectedTexts).toContain('src/a.py')
+  expect(protectedTexts).toContain('/etc/hosts')
+  expect(protectedTexts).not.toContain('and/or')
+  const text = '段落一。\n\n段落二。\n\n```js\nconst x = 1\n```\n\n段落三。'
+  expect(splitTextSegments(text, 10).join('')).toBe(text)
+  expect(normalizeFullwidth('Please check。')).toBe('Please check.')
+  const adjacent = splitProtected('请检查src/a.py和[链接](https://example.com/a_(b))以及[x](https://example.com]')
+  expect(adjacent.filter(p => p.protected).map(p => p.text)).toEqual([
+    'src/a.py', 'https://example.com/a_(b)', 'https://example.com',
+  ])
+})
+
+test('多段翻译保留段落换行，不把空白 strip 掉', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  const submitted: string[] = []
+  capturePrompt(on, submitted)
+  mockTranslate(on, calls, (body) => ({
+    segments: (body.segments || []).map(s => ({ id: s.id, text: 'English ' + s.id })),
+  }))
+  const long = '请检查' + '甲'.repeat(1400) + '\n\n' + '请查看' + '乙'.repeat(1400)
+  const result: any = await $.prompt.submit({ text: long, origin: { kind: 'composer' }, asUser: true })
+  expect(calls.length).toBe(1)
+  expect(calls[0].body.segments!.length).toBe(2)
+  expect(result.text).toBe('English s0\n\nEnglish s1')
+})
+
+test('render 早于 session.append 时用唯一 pending 显示中文', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  const submitted: string[] = []
+  capturePrompt(on, submitted)
+  mockTranslate(on, calls, () => 'Please wait')
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: '请稍等', origin: { kind: 'composer' }, asUser: true })
+  const user = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'pending-id',
+    props: { text: 'Please wait', origin: { kind: 'composer' }, isExpanded: true },
+  })
+  expect(await user.find({ type: 'Text', text: '请稍等' })).toBeDefined()
+})
+
+test('UUID 精确命中但译文 hash 不匹配时不显示旧原文', async ($, on) => {
+  let sid = ''
+  try { sid = await (($ as any).session?.id?.() ?? '') } catch { sid = '' }
+  const id = sid || 'default'
+  mock.store(on, {
+    [`session:${hashNorm(id)}`]: {
+      version: 1, hashAlgo: 'sha256-norm-v1', lang: 'zh-Hans', sessionId: id, updatedAt: Date.now(),
+      inputs: { u1: { original: '旧中文', translatedKeyHash: hashNorm('Old English'), passthrough: false, ambiguous: false, at: Date.now() } },
+      rows: {}, fallbackOutputs: {},
+    },
+  })
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const user = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'u1',
+    props: { text: 'New English', origin: { kind: 'composer' }, isExpanded: true },
+  })
+  expect(await user.find({ type: 'Text', text: 'New English' })).toBeDefined()
+  expect(await user.find({ type: 'Text', text: '旧中文' })).toBeUndefined()
+})
+
+test('优先使用已绑定 UUID：hash 不匹配时不跌落到 pending', async ($, on) => {
+  let sid = ''
+  try { sid = await (($ as any).session?.id?.() ?? '') } catch { sid = '' }
+  const id = sid || 'default'
+  mock.store(on, {
+    [`session:${hashNorm(id)}`]: {
+      version: 1, hashAlgo: 'sha256-norm-v1', lang: 'zh-Hans', sessionId: id, updatedAt: Date.now(),
+      inputs: { u1: { original: '旧中文', translatedKeyHash: hashNorm('Old English'), passthrough: false, ambiguous: false, at: Date.now() } },
+      rows: {}, fallbackOutputs: {},
+    },
+  })
+  const calls: { argv: string[]; body: Body }[] = []
+  capturePrompt(on, [])
+  mockTranslate(on, calls, () => 'New English')
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: '新中文', origin: { kind: 'composer' }, asUser: true })
+  const user = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'u1',
+    props: { text: 'New English', origin: { kind: 'composer' }, isExpanded: true },
+  })
+  expect(await user.find({ type: 'Text', text: 'New English' })).toBeDefined()
+  expect(await user.find({ type: 'Text', text: '新中文' })).toBeUndefined()
+})
+
+test('ESC aborted 且 answer 为空时回退最后可见 row', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({ segments: body.segments?.map(s => ({ id: s.id, text: '中止中文' })) }))
+  drawText(on)
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
+  await $.turn.start({ text: 'hello', turnId: 't-empty' })
+  await appendAssistant($, 'a-empty', 'Partial English')
+  await $.turn.complete({ answer: '', durationMs: 10, isAborted: true, turnId: 't-empty', reason: 'aborted' })
+  await clock.advance(0)
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'a-empty',
+    props: { text: 'Partial English', isFirstOfReply: true },
+  })
+  expect(await ui.find({ type: 'Text', text: '中止中文' })).toBeDefined()
+})
+
+test('同一回复中重复文本块各自缓存，不被 inflight 去重漏译', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({ segments: body.segments?.map(s => ({ id: s.id, text: '重复中文' })) }))
+  drawText(on)
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
+  await $.turn.start({ text: 'hello', turnId: 't-dup' })
+  await appendAssistant($, 'dup-1', 'Same English')
+  await appendAssistant($, 'dup-2', 'Same English')
+  await $.turn.complete({ answer: 'Same English', durationMs: 10, isAborted: false, turnId: 't-dup', reason: 'answer' })
+  await clock.advance(0)
+  expect(calls.length).toBe(2)
+  for (const id of ['dup-1', 'dup-2']) {
+    const ui = await $.ui.mount({
+      plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: id,
+      props: { text: 'Same English', isFirstOfReply: true },
+    })
+    expect(await ui.find({ type: 'Text', text: '重复中文' })).toBeDefined()
+  }
+})
+
+test('缺少 origin 的 prompt 不翻译不拦截', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  const submitted: string[] = []
+  capturePrompt(on, submitted)
+  mockTranslate(on, calls, () => 'Should not run')
+  const result: any = await $.prompt.submit({ text: '请检查' })
+  expect(result.text).toBe('请检查')
+  expect(calls.length).toBe(0)
 })
