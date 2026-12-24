@@ -587,6 +587,33 @@ test('compaction summary 也会翻译并显示中文', async ($, on) => {
   expect(calls.length).toBe(1)
 })
 
+test('/cca btw 在 Pane 中翻译显示，不返回 transcript 文本', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  capturePrompt(on, [])
+  mockTranslate(on, calls, (body) => body.target === 'en' ? 'What is this?' : '这是答案')
+  const modelCalls: any[] = []
+  on('model.complete', (_$: any, e: any) => {
+    modelCalls.push(e)
+    return { value: { isAnswered: true, text: 'This is answer', usage: {} } }
+  })
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const result: any = await $.command.run({ command: 'cca', args: 'btw 这是什么' })
+  expect(result?.text).toBeUndefined()
+  await clock.advance(0)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(modelCalls.length).toBe(1)
+  expect(modelCalls[0].prompt).toContain('What is this?')
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'Pane', requestId: 'cca-btw',
+    props: { bodyColumns: 80, placement: 'inline', isFocused: true, title: 'btw' },
+  } as any)
+  expect(await ui.find({ type: 'Text', text: '这是答案' })).toBeDefined()
+})
+
 test('缺少 origin 的 prompt 不翻译不拦截', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []

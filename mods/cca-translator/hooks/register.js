@@ -31,6 +31,9 @@ const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const MAX_SESSION_BYTES = 512 * 1024
 const STORE_TARGET_BYTES = 3_500_000
 const TOTAL_TRANSLATION_BUDGET_MS = 20_000
+const BTW_PANE_ID = 'cca-btw'
+const BTW_MAX_HISTORY = 20
+const BTW_TIMEOUT_MS = 120_000
 const MAX_REPLY_ATTEMPTS = 2
 
 class ProtectedCjkError extends Error {
@@ -328,8 +331,8 @@ async function registerTranslateCommand($, ctx) {
   try {
     await $.command.register({
       name: 'cca',
-      description: 'cca：/cca translate on|off|en|zh|status|swap（翻译开关与原文/中文显示）',
-      argumentHint: 'translate on|off|en|zh|status|swap',
+      description: 'cca：translate 翻译开关/显示；btw 旁路提问',
+      argumentHint: 'translate on|off|en|zh|status|swap | btw <问题>',
       immediate: true,
     })
   } catch {
@@ -936,6 +939,141 @@ async function finishTurn($, ctx, s, turn, answer, isAborted) {
   }
 }
 
+function btwErrorText(err) {
+  if (err instanceof ProtectedCjkError) {
+    return `问题里的受保护内容（${kindLabel(err.kinds)}）含中文，已取消`
+  }
+  if (err instanceof TranslateError) return errorMessage(err.code, err.status, 'prompt')
+  const message = err && err.message ? String(err.message) : ''
+  return message ? `btw 失败：${message}` : 'btw 失败'
+}
+
+async function openBtwPane($) {
+  try {
+    await $.ui.open({
+      id: BTW_PANE_ID,
+      title: 'btw',
+      focus: true,
+      closeOnEscape: true,
+      rows: 22,
+      columns: 90,
+    })
+  } catch { /* 无界面/无 pane 时忽略 */ }
+}
+
+function renderBtwPane($, e, next, ctx) {
+  const st = ctx.btw
+  if (!st) return next(e)
+  const el = $.ui.resolve(e)
+  const { Box, Text, Button } = el
+  const width = Math.max(40, (Number(e.props?.bodyColumns) || 80) - 2)
+  const entry = st.history.length ? st.history[Math.max(0, Math.min(st.index, st.history.length - 1))] : null
+  const children = [Text({ bold: true, children: ['btw'] })]
+  if (entry) {
+    children.push(Text({ dimColor: true, wrap: 'wrap', children: [`问：${entry.questionOriginal}`] }))
+    if (entry.loading) children.push(Text({ dimColor: true, children: ['思考中…'] }))
+    if (entry.answerZh) children.push(Text({ wrap: 'wrap', children: [entry.answerZh] }))
+    else if (entry.answerEn) children.push(Text({ wrap: 'wrap', children: [entry.answerEn] }))
+    if (entry.error) children.push(Text({ color: 'warning', wrap: 'wrap', children: [entry.error] }))
+  } else {
+    children.push(Text({ dimColor: true, children: ['用法：/cca btw <问题>（只问当前会话上下文，不进入对话历史）'] }))
+  }
+  const controls = []
+  if (st.history.length > 1) {
+    controls.push(Button({
+      key: 'btw-prev', plain: true, hotkey: '[', label: '[',
+      onPress: () => {
+        if (st.index > 0) st.index -= 1
+        try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+      },
+    }))
+    controls.push(Text({ dimColor: true, children: [` ${Math.max(0, st.index) + 1}/${st.history.length} `] }))
+    controls.push(Button({
+      key: 'btw-next', plain: true, hotkey: ']', label: ']',
+      onPress: () => {
+        if (st.index < st.history.length - 1) st.index += 1
+        try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+      },
+    }))
+  }
+  controls.push(Text({ dimColor: true, children: ['Esc 关闭'] }))
+  children.push(Box({ flexDirection: 'row', children: controls }))
+  return Box({ flexDirection: 'column', width, children })
+}
+
+async function runBtwCommand($, ctx, questionText) {
+  const question = String(questionText || '').trim()
+  const st = ctx.btw
+  if (question.toLowerCase() === 'clear') {
+    if (st.abort) { try { st.abort.abort() } catch { /* 忽略 */ } }
+    st.history = []
+    st.index = -1
+    await openBtwPane($)
+    try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+    return
+  }
+  if (!question) {
+    await openBtwPane($)
+    try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+    return
+  }
+  if (st.abort) { try { st.abort.abort() } catch { /* 忽略 */ } }
+  for (const old of st.history) {
+    if (old.loading) { old.loading = false; old.error = '已取消' }
+  }
+  const seq = ++st.seq
+  let controller = null
+  try { controller = new AbortController() } catch { controller = null }
+  st.abort = controller
+  const entry = { questionOriginal: question, questionEnglish: '', answerEn: '', answerZh: '', error: '', loading: true }
+  st.history.push(entry)
+  if (st.history.length > BTW_MAX_HISTORY) st.history.shift()
+  st.index = st.history.length - 1
+  await openBtwPane($)
+  try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+  void (async () => {
+    try {
+      let questionEnglish = question
+      if (hasScriptCjk(question)) {
+        questionEnglish = await translateAll($, ctx, question, {
+          target: 'en', purpose: 'prompt', requireEnglish: true,
+        })
+      }
+      if (st.seq !== seq) return
+      entry.questionEnglish = questionEnglish
+      const result = await $.model.complete({
+        from: {},
+        prompt: `Side question (answer directly in plain text; do not use tools):\n${questionEnglish}`,
+        maxTokens: 2048,
+        timeoutMs: BTW_TIMEOUT_MS,
+      }, controller ? { signal: controller.signal } : undefined)
+      if (st.seq !== seq) return
+      if (!result || result.isAnswered !== true || !String(result.text || '').trim()) {
+        const reason = result && result.reason ? `${result.reason}${result.status ? ` ${result.status}` : ''}` : '模型没有返回文本'
+        throw new Error(`模型调用失败（${reason}）`)
+      }
+      entry.answerEn = String(result.text).trim()
+      try {
+        entry.answerZh = await translateAll($, ctx, entry.answerEn, {
+          target: 'zh-Hans', purpose: 'reply', requireEnglish: false,
+        })
+      } catch {
+        entry.error = '回复翻译失败，显示英文原文'
+      }
+      if (st.seq !== seq) return
+      entry.loading = false
+      try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+    } catch (err) {
+      if (st.seq !== seq) return
+      entry.loading = false
+      entry.error = (err && err.name === 'AbortError') ? '已取消' : btwErrorText(err)
+      try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+    } finally {
+      if (st.abort === controller) st.abort = null
+    }
+  })()
+}
+
 export function register(on, options = {}) {
   const ctx = {
     cfg: normalizeConfig(options),
@@ -960,6 +1098,7 @@ export function register(on, options = {}) {
     prefsLoaded: false,
     prefsLoading: null,
     commandRegistered: false,
+    btw: { history: [], index: -1, seq: 0, abort: null },
   }
 
   on('session.start', async ($, e, next) => {
@@ -972,6 +1111,10 @@ export function register(on, options = {}) {
   on('command.run', { command: 'cca' }, async ($, e, next) => {
     const rawArgs = String(e.args || '').trim()
     const parts = rawArgs ? rawArgs.split(/\s+/) : []
+    if (parts.length && parts[0].toLowerCase() === 'btw') {
+      await runBtwCommand($, ctx, rawArgs.replace(/^\S+\s*/, ''))
+      return { isTextDisplayOnly: true }
+    }
     if (!parts.length || parts[0].toLowerCase() !== 'translate') return next(e)
     const arg = parts.slice(1).join(' ').trim().toLowerCase()
     if (!arg || arg === 'status') {
@@ -1097,6 +1240,8 @@ export function register(on, options = {}) {
     try { $.ui.toast(enabled ? '翻译已开启' : '翻译已关闭') } catch { /* 无界面时忽略 */ }
     return {}
   })
+
+  on('ui.render', { component: 'Pane', requestId: BTW_PANE_ID }, ($, e, next) => renderBtwPane($, e, next, ctx))
 
   on('prompt.submit', async ($, e, next) => {
     if (!ctx.cfg.enabled) return next(e)

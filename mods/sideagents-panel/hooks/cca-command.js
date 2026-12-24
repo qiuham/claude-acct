@@ -28,6 +28,7 @@ export const SUBCOMMANDS = [
   { name: 'handoff', title: '换号', note: '马上把本会话换到别的号（选号，或自动按额度挑）' },
   { name: 'stay', title: '留下', note: '本会话留在这个号，额度到提醒点也不搬（撞墙照搬）' },
   { name: 'translate', title: '翻译', note: '翻译开关与显示：/cca translate on|off|en|zh|swap' },
+  { name: 'btw', title: '旁问', note: 'ask a side question without adding it to conversation: /cca btw <问题>' },
 ]
 
 // 换号 / 留下：交给 cca（它登记给常驻的 watchdog），把 cca 的回话原样显示
@@ -120,7 +121,10 @@ async function openSub($, name, args) {
       return true
     }
     case 'translate':
-      await $.ui.toast('用 /cca translate on|off|original|translated|status 控制翻译')
+      await $.ui.toast('用 /cca translate on|off|en|zh|swap 控制翻译')
+      return true
+    case 'btw':
+      await $.ui.toast('用 /cca btw <问题> 旁路提问（不进入对话历史）')
       return true
     default:
       return false
@@ -171,6 +175,13 @@ export async function runCca($, e, next) {
       if (result && result.text) return result
     }
     return { text: '翻译插件未启用（用 cca translator install --profile <号> 安装）' }
+  }
+  if (name === 'btw') {
+    if (typeof next === 'function') {
+      const result = await next(e)
+      if (result && (typeof result.text === 'string' || result.isTextDisplayOnly)) return result
+    }
+    return { text: 'btw 需要 cca-translator 插件（cca translator install --profile <号>）' }
   }
   if (name === 'handoff' && !rest.length) {
     await openHandoffPicker($)

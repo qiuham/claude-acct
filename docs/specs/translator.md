@@ -68,6 +68,8 @@ Claude Code 会话（Mods API）
 
 ## 会话内命令
 
+- `/cca btw <问题>`：旁路侧问副本（`$.model.complete({from:{}})` + 问题/回答翻译），显示在临时 Pane，不写 transcript、不返回 command 文本；`[`/`]` 翻最近 20 条，`Esc` 关闭，`/cca btw clear` 清空。
+
 - `/cca translate status`、`on|off`、`en`=原始英文、`zh`=中文显示、`swap`=在 en/zh 间切换；兼容 original/translated/display 全名；
 - `ui.key` 快捷键（Prompt 内）：`F2`/`Alt+Z` 切换显示、`F4`/`Alt+X` 开关翻译（同步更新内存/显示，配置与偏好后台持久化，带 toast）；
 - 与 sideagents-panel 的 `/cca` 合并（不额外注册 /cca-translate）；translator 通过 `command.run {command:"cca"}` 处理 `translate` 子命令，非 translate 交给下一个 hook；未装面板时才兜底注册 `/cca`；

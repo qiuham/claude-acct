@@ -55,6 +55,19 @@ proxy=<留空=跟随 CCA/Claude 环境代理；none=强制直连；URL=显式覆
 
 没装面板插件时 translator 会兜底注册 `/cca`；装了面板则由面板统一分发 `translate` 子命令。
 
+## 旁路提问 `/cca btw`
+
+```text
+/cca btw <问题>     读取当前会话上下文做一次无工具单轮回答，显示在 Pane 浮层中
+/cca btw            重开最近一次旁问
+/cca btw clear      清空旁问历史
+```
+
+- 中文问题先翻成英文再调 `$.model.complete({ from: {} })`，回答再翻成中文；
+- 只显示在临时 Pane 里，不写入 transcript、不返回 command 输出、不进入后续模型上下文；
+- `[` / `]` 翻看最近 20 条旁问记录，`Esc` 关闭 Pane；
+- 问题翻译失败会取消请求（不会把中文发给模型）；回答翻译失败时显示英文原文并提示。
+
 ## 翻译桥
 
 `bridge/translator_bridge.py` 是独立标准库脚本，不 import cca，只做一次性调用：
