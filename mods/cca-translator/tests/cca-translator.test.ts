@@ -288,6 +288,31 @@ test('持久化恢复：重新加载后按 UUID 显示中文且不请求翻译',
   expect(calls.length).toBe(0)
 })
 
+test('恢复会话未触发 session.start 时 render 等待 store 加载并直接显示中文', async ($, on) => {
+  let sid = ''
+  try { sid = await (($ as any).session?.id?.() ?? '') } catch { sid = '' }
+  const id = sid || 'default'
+  mock.store(on, {
+    [`session:${hashNorm(id)}`]: {
+      version: 1, hashAlgo: 'sha256-norm-v1', lang: 'zh-Hans', sessionId: id, updatedAt: Date.now(),
+      inputs: { u1: { original: '恢复输入', translatedKeyHash: hashNorm('Restored input'), passthrough: false, ambiguous: false, at: Date.now() } },
+      rows: { a1: { blocks: [{ sourceHash: hashNorm('Restored reply'), translation: '恢复回复', at: Date.now() }], at: Date.now() } },
+      fallbackOutputs: {},
+    },
+  })
+  drawText(on)
+  const user = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'u1',
+    props: { text: 'Restored input', origin: { kind: 'composer' }, isExpanded: true },
+  })
+  expect(await user.find({ type: 'Text', text: '恢复输入' })).toBeDefined()
+  const reply = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'a1',
+    props: { text: 'Restored reply', isFirstOfReply: true },
+  })
+  expect(await reply.find({ type: 'Text', text: '恢复回复' })).toBeDefined()
+})
+
 test('文本保护与边界：路径、Markdown 链接、分段保原文', async () => {
   const parts = splitProtected('看 [文档](https://example.com/a_(b)) 和 src/a.py、and/or、/etc/hosts')
   const protectedTexts = parts.filter(p => p.protected).map(p => p.text)
@@ -424,6 +449,52 @@ test('同一回复中重复文本块各自缓存，不被 inflight 去重漏译'
     })
     expect(await ui.find({ type: 'Text', text: '重复中文' })).toBeDefined()
   }
+})
+
+test('跨 session 的 store 记录可用于预览/恢复中文', async ($, on) => {
+  let sid = ''
+  try { sid = await (($ as any).session?.id?.() ?? '') } catch { sid = '' }
+  const id = sid || 'default'
+  const other = 'other-session-for-preview'
+  mock.store(on, {
+    [`session:${hashNorm(other)}`]: {
+      version: 1, hashAlgo: 'sha256-norm-v1', lang: 'zh-Hans', sessionId: other, updatedAt: Date.now(),
+      inputs: { 'preview-uuid': { original: '预览中文', translatedKeyHash: hashNorm('Preview English'), passthrough: false, ambiguous: false, at: Date.now() } },
+      rows: { 'preview-assistant': { blocks: [{ sourceHash: hashNorm('Preview reply'), translation: '预览回复', at: Date.now() }], at: Date.now() } },
+      fallbackOutputs: {},
+    },
+  })
+  drawText(on)
+  const user = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'preview-uuid',
+    props: { text: 'Preview English', origin: { kind: 'composer' }, isExpanded: true },
+  })
+  expect(await user.find({ type: 'Text', text: '预览中文' })).toBeDefined()
+  const reply = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'preview-assistant',
+    props: { text: 'Preview reply', isFirstOfReply: true },
+  })
+  expect(await reply.find({ type: 'Text', text: '预览回复' })).toBeDefined()
+})
+
+test('可见历史回复后台补译并持久化中文', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, () => '历史中文')
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'old-assistant',
+    props: { text: 'Old English reply', isFirstOfReply: true },
+  })
+  expect(calls.length).toBe(1)
+  await clock.advance(0)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await clock.advance(10)
+  expect(calls.length).toBe(1)
+  expect(await ui.find({ type: 'Text', text: '历史中文' })).toBeDefined()
 })
 
 test('缺少 origin 的 prompt 不翻译不拦截', async ($, on) => {

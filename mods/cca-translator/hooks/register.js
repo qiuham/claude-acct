@@ -283,9 +283,9 @@ function renderSession($, ctx) {
       ctx.activeTurn = null
     }
     const s = sessionState(ctx, sid)
-    if (!s.loaded && !s.loading) {
-      void loadSession($, ctx, s)
-    }
+    // 恢复会话/rewind 时历史消息可能在 session.start 之前就要渲染；
+    // 这里等待一次本地 store 读取，保证第一帧就是中文，而不是等 invalidate 重绘。
+    await loadSession($, ctx, s)
     return s
   })()
 }
@@ -507,8 +507,12 @@ function hasInputIdentity(s, requestId) {
 
 function lookupAssistantTranslation(s, requestId, sourceHash) {
   if (!s) return ''
+  return lookupAssistantInMaps(s.rows, s.fallbackOutputs, requestId, sourceHash)
+}
+
+function lookupAssistantInMaps(rows, fallbackOutputs, requestId, sourceHash) {
   const findRow = (uuid) => {
-    const row = s.rows.get(uuid)
+    const row = rows.get(uuid)
     if (!row) return undefined
     return row.blocks.find(b => b.sourceHash === sourceHash && b.translation)?.translation || ''
   }
@@ -517,7 +521,7 @@ function lookupAssistantTranslation(s, requestId, sourceHash) {
     if (exact) return exact
     const norm = firstBlockRenderId(requestId)
     const matches = []
-    for (const uuid of s.rows.keys()) {
+    for (const uuid of rows.keys()) {
       if (firstBlockRenderId(uuid) === norm) {
         const found = findRow(uuid)
         if (found) matches.push(found)
@@ -525,8 +529,92 @@ function lookupAssistantTranslation(s, requestId, sourceHash) {
     }
     if (matches.length === 1) return matches[0]
   }
-  const fallback = s.fallbackOutputs.get(sourceHash)
+  const fallback = fallbackOutputs.get(sourceHash)
   return fallback?.translation || ''
+}
+
+function hasAssistantIdentity(s, requestId, sourceHash) {
+  if (!s || !requestId) return false
+  if (s.rows.has(requestId)) return true
+  const norm = firstBlockRenderId(requestId)
+  for (const [uuid, row] of s.rows) {
+    if (firstBlockRenderId(uuid) === norm && row.blocks.some(b => b.sourceHash === sourceHash)) return true
+  }
+  return false
+}
+
+async function ensureCrossIndex($, ctx) {
+  if (ctx.crossLoaded) return
+  if (ctx.crossLoading) return ctx.crossLoading
+  ctx.crossLoading = (async () => {
+    try {
+      let keys = []
+      try { keys = await $.store.keys() } catch { keys = [] }
+      for (const key of Array.isArray(keys) ? keys : []) {
+        if (typeof key !== 'string' || !key.startsWith('session:')) continue
+        let held
+        try { held = await $.store.get(key, { isVersioned: true }) } catch { continue }
+        const value = held && typeof held === 'object' && 'value' in held ? held.value : held
+        if (!validStoreValue(value, value && value.sessionId)) continue
+        for (const [uuid, record] of Object.entries(value.inputs || {})) {
+          if (!record || typeof record !== 'object') continue
+          const incoming = normalizeInputRecord(record)
+          const existing = ctx.crossInputs.get(uuid)
+          ctx.crossInputs.set(uuid, existing ? mergeInputRecord(existing, incoming) : incoming)
+        }
+        for (const [uuid, row] of Object.entries(value.rows || {})) {
+          if (!row || !Array.isArray(row.blocks)) continue
+          const blocks = row.blocks.filter(b => b && typeof b.sourceHash === 'string'
+            && typeof b.translation === 'string' && b.translation.trim())
+            .map(b => ({ sourceHash: b.sourceHash, translation: b.translation, at: Number(b.at) || 0 }))
+          if (!blocks.length) continue
+          let local = ctx.crossRows.get(uuid)
+          if (!local) {
+            local = { blocks: [], at: 0 }
+            ctx.crossRows.set(uuid, local)
+          }
+          for (const block of blocks) {
+            if (!local.blocks.some(b => b.sourceHash === block.sourceHash)) local.blocks.push(block)
+          }
+          local.at = Math.max(local.at || 0, Number(row.at) || 0)
+        }
+        for (const [hash, item] of Object.entries(value.fallbackOutputs || {})) {
+          if (!item || typeof item.translation !== 'string' || ctx.crossFallback.has(hash)) continue
+          ctx.crossFallback.set(hash, { translation: item.translation, at: Number(item.at) || 0 })
+        }
+      }
+      ctx.crossLoaded = true
+    } finally {
+      ctx.crossLoading = null
+    }
+  })()
+  return ctx.crossLoading
+}
+
+function lookupCrossInput(ctx, requestId, keyHash) {
+  if (!requestId) return null
+  const matches = []
+  const consider = (record) => {
+    if (!record) return
+    if (record.translatedKeyHash === keyHash || record.passthrough || record.ambiguous) matches.push(record)
+  }
+  consider(ctx.crossInputs.get(requestId))
+  if (!matches.length) {
+    const norm = firstBlockRenderId(requestId)
+    for (const [uuid, record] of ctx.crossInputs) {
+      if (firstBlockRenderId(uuid) === norm) consider(record)
+    }
+  }
+  if (matches.length === 1) return matches[0]
+  if (matches.length > 1) {
+    const distinct = new Set(matches.map(r => `${r.ambiguous}|${r.passthrough}|${r.translatedKeyHash}|${r.original}`))
+    if (distinct.size === 1) return matches[0]
+  }
+  return null
+}
+
+function lookupCrossAssistant(ctx, requestId, sourceHash) {
+  return lookupAssistantInMaps(ctx.crossRows, ctx.crossFallback, requestId, sourceHash)
 }
 
 async function translateAll($, ctx, source, { target, purpose, requireEnglish }) {
@@ -639,7 +727,7 @@ function replyErrorRetryable(err) {
   return ['timeout', 'network', 'proxy', 'rate_limit', 'command', 'truncated'].includes(err.code)
 }
 
-async function translateReplyBlock($, ctx, s, block, attempt = 1) {
+async function translateReplyBlock($, ctx, s, block, attempt = 1, quiet = false) {
   if (!block.text || !block.text.trim()) return
   const built = buildTemplate(block.text)
   if (!built.hasProse || !built.hasLatinProse) return
@@ -684,7 +772,7 @@ async function translateReplyBlock($, ctx, s, block, attempt = 1) {
       ctx.retryTimers.add(timer)
       return
     }
-    if (!s.outputWarned) {
+    if (!quiet && !s.outputWarned) {
       s.outputWarned = true
       if (ctx.currentSid === s.sid) {
         try { $.ui.toast(err instanceof TranslateError ? errorMessage(err.code, err.status, 'reply') : OUTPUT_FAILED) } catch { /* 无界面时忽略 */ }
@@ -695,10 +783,61 @@ async function translateReplyBlock($, ctx, s, block, attempt = 1) {
   }
 }
 
+function scheduleHistoricalTranslation($, ctx, s, block) {
+  const uuid = block.uuid || ''
+  if (!uuid || !block.text) return
+  const sourceHash = hashNorm(block.text)
+  const key = `${s.sid}:${uuid}:${sourceHash}`
+  if (ctx.backfillTried.has(key)) return
+  const built = buildTemplate(block.text)
+  if (!built.hasProse || !built.hasLatinProse) return
+  ctx.backfillTried.add(key)
+  ctx.backfillQueue.push({ s, block: { uuid, text: block.text } })
+  if (!ctx.backfillRunning) {
+    ctx.backfillRunning = true
+    void (async () => {
+      try {
+        while (ctx.backfillQueue.length) {
+          const task = ctx.backfillQueue.shift()
+          if (!ctx.cfg.enabled || !task) continue
+          await translateReplyBlock($, ctx, task.s, task.block, MAX_REPLY_ATTEMPTS, true)
+        }
+      } finally {
+        ctx.backfillRunning = false
+      }
+    })()
+  }
+}
+
+async function findOriginalForTranslatedInput($, ctx, text) {
+  const keyHash = hashNorm(text)
+  const originals = new Set()
+  try {
+    const s = await ensureSession($, ctx)
+    if (s) {
+      for (const record of s.inputs.values()) {
+        if (!record.ambiguous && !record.passthrough && record.original
+            && record.translatedKeyHash === keyHash) originals.add(record.original)
+      }
+    }
+  } catch { /* 忽略加载失败 */ }
+  await ensureCrossIndex($, ctx)
+  for (const record of ctx.crossInputs.values()) {
+    if (!record.ambiguous && !record.passthrough && record.original
+        && record.translatedKeyHash === keyHash) originals.add(record.original)
+  }
+  return originals.size === 1 ? [...originals][0] : ''
+}
+
 async function finishTurn($, ctx, s, turn, answer, isAborted) {
   if (!s || !ctx.cfg.enabled) return
-  for (const block of selectFinalBlocks(turn, answer, isAborted)) {
-    await translateReplyBlock($, ctx, s, block)
+  ctx.turnFinishing += 1
+  try {
+    for (const block of selectFinalBlocks(turn, answer, isAborted)) {
+      await translateReplyBlock($, ctx, s, block)
+    }
+  } finally {
+    ctx.turnFinishing -= 1
   }
 }
 
@@ -712,10 +851,60 @@ export function register(on, options = {}) {
     replyInflight: new Set(),
     retryTimers: new Set(),
     turnTimers: new Set(),
+    crossLoaded: false,
+    crossLoading: null,
+    crossInputs: new Map(),
+    crossRows: new Map(),
+    crossFallback: new Map(),
+    backfillQueue: [],
+    backfillRunning: false,
+    backfillTried: new Set(),
+    rewindUntil: 0,
+    turnFinishing: 0,
   }
 
   on('session.start', async ($, e, next) => {
     await ensureSession($, ctx)
+    return next(e)
+  })
+
+  on('session.load', async ($, e, next) => {
+    if (Array.isArray(e.messages)) ctx.rewindUntil = Date.now() + 10_000
+    ctx.crossLoaded = false
+    ctx.crossInputs.clear()
+    ctx.crossRows.clear()
+    ctx.crossFallback.clear()
+    const result = await next(e)
+    try {
+      ctx.activeTurn = null
+      const s = await ensureSession($, ctx)
+      if (s) {
+        try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+      }
+    } catch {
+      // 恢复/rewind 已经完成，渲染失败时下一次 render 仍会按需加载 store
+    }
+    return result
+  }).catch(($, e, next) => next.called ? next(e) : { skip: 'no' })
+
+  on('prompt.change', async ($, e, next) => {
+    if (ctx.cfg.enabled && e.origin?.kind === 'engine' && e.text
+        && Date.now() <= ctx.rewindUntil) {
+      try {
+        const original = await findOriginalForTranslatedInput($, ctx, e.text)
+        if (original && original !== e.text) {
+          ctx.rewindUntil = 0
+          const text = original
+          try {
+            $.clock.after(0, () => {
+              try { void $.prompt.fill({ text, mode: 'replace' }).catch(() => {}) } catch { /* 无输入框时忽略 */ }
+            })
+          } catch { /* 无时钟/无界面时忽略 */ }
+        }
+      } catch {
+        // 找不到或加载失败时保留原输入
+      }
+    }
     return next(e)
   })
 
@@ -860,7 +1049,8 @@ export function register(on, options = {}) {
     if (!text || isCommandLike(text)) return next(e)
     const s = await renderSession($, ctx)
     if (!s || !s.loaded) return next(e)
-    const record = lookupInputRecord(s, e.requestId, hashNorm(text))
+    const keyHash = hashNorm(text)
+    const record = lookupInputRecord(s, e.requestId, keyHash)
     if (record) {
       if (!record.passthrough && !record.ambiguous && record.original) {
         return next({ ...e, props: { ...e.props, text: record.original } })
@@ -868,6 +1058,14 @@ export function register(on, options = {}) {
       return next(e)
     }
     if (hasInputIdentity(s, e.requestId)) return next(e)
+    await ensureCrossIndex($, ctx)
+    const cross = lookupCrossInput(ctx, e.requestId, keyHash)
+    if (cross) {
+      if (!cross.passthrough && !cross.ambiguous && cross.original) {
+        return next({ ...e, props: { ...e.props, text: cross.original } })
+      }
+      return next(e)
+    }
     const pendingOriginal = lookupPendingOriginal(ctx, s, text)
     if (pendingOriginal) return next({ ...e, props: { ...e.props, text: pendingOriginal } })
     return next(e)
@@ -879,8 +1077,17 @@ export function register(on, options = {}) {
     if (!text.trim()) return next(e)
     const s = await renderSession($, ctx)
     if (!s || !s.loaded) return next(e)
-    const translation = lookupAssistantTranslation(s, e.requestId, hashNorm(text))
+    const sourceHash = hashNorm(text)
+    let translation = lookupAssistantTranslation(s, e.requestId, sourceHash)
+    if (!translation && !hasAssistantIdentity(s, e.requestId, sourceHash)) {
+      await ensureCrossIndex($, ctx)
+      translation = lookupCrossAssistant(ctx, e.requestId, sourceHash)
+    }
     if (translation) return next({ ...e, props: { ...e.props, text: translation } })
+    if (!ctx.activeTurn && !ctx.turnFinishing && ctx.turnTimers.size === 0
+        && e.requestId && e.props?.onScreen !== null && e.props?.isSummary !== true) {
+      scheduleHistoricalTranslation($, ctx, s, { uuid: e.requestId, text })
+    }
     return next(e)
   })
 
