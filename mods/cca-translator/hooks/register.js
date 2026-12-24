@@ -899,6 +899,26 @@ async function findOriginalForTranslatedInput($, ctx, text) {
   return originals.size === 1 ? [...originals][0] : ''
 }
 
+async function maybeRestorePromptText($, ctx) {
+  if (!ctx.cfg.enabled) return false
+  let text = ''
+  try {
+    const box = await $.prompt.read()
+    text = typeof box?.text === 'string' ? box.text : ''
+  } catch {
+    return false
+  }
+  if (!text.trim()) return false
+  const original = await findOriginalForTranslatedInput($, ctx, text)
+  if (!original || original === text) return false
+  try {
+    const result = await $.prompt.fill({ text: original, mode: 'replace' })
+    return !(result && result.isFilled === false)
+  } catch {
+    return false
+  }
+}
+
 async function finishTurn($, ctx, s, turn, answer, isAborted) {
   if (!s || !ctx.cfg.enabled) return
   ctx.turnFinishing += 1
@@ -1002,6 +1022,10 @@ export function register(on, options = {}) {
       if (s) {
         try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
       }
+      try {
+        $.clock.after(0, () => { void maybeRestorePromptText($, ctx).catch(() => {}) })
+        $.clock.after(150, () => { void maybeRestorePromptText($, ctx).catch(() => {}) })
+      } catch { /* 无时钟/无界面时忽略 */ }
     } catch {
       // 恢复/rewind 已经完成，渲染失败时下一次 render 仍会按需加载 store
     }
@@ -1009,18 +1033,12 @@ export function register(on, options = {}) {
   }).catch(($, e, next) => next.called ? next(e) : { skip: 'no' })
 
   on('prompt.change', async ($, e, next) => {
-    if (ctx.cfg.enabled && e.origin?.kind === 'engine' && e.text
-        && Date.now() <= ctx.rewindUntil) {
+    if (ctx.cfg.enabled && e.text && (!e.origin || e.origin.kind === 'engine')) {
       try {
         const original = await findOriginalForTranslatedInput($, ctx, e.text)
         if (original && original !== e.text) {
           ctx.rewindUntil = 0
-          const text = original
-          try {
-            $.clock.after(0, () => {
-              try { void $.prompt.fill({ text, mode: 'replace' }).catch(() => {}) } catch { /* 无输入框时忽略 */ }
-            })
-          } catch { /* 无时钟/无界面时忽略 */ }
+          try { await $.prompt.fill({ text: original, mode: 'replace' }) } catch { /* 无输入框时忽略 */ }
         }
       } catch {
         // 找不到或加载失败时保留原输入
