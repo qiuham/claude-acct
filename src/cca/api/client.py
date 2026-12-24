@@ -138,12 +138,37 @@ def parse_catalog(payload) -> list:
         })
     return out
 
+class _ExplicitProxyHandler(urllib.request.ProxyHandler):
+    """显式配置的代理必须生效，不能因为进程里的 NO_PROXY（如 .example.com）被绕过。"""
+
+    def proxy_open(self, req, proxy, type):  # noqa: A002 - 与 urllib 接口一致
+        import base64  # noqa: PLC0415
+        from urllib.parse import unquote  # noqa: PLC0415
+
+        orig_type = req.type
+        proxy_type, user, password, hostport = urllib.request._parse_proxy(proxy)  # noqa: SLF001
+        if proxy_type is None:
+            proxy_type = orig_type
+        if user and password:
+            creds = base64.b64encode(f"{unquote(user)}:{unquote(password)}".encode()).decode("ascii")
+            req.add_header("Proxy-authorization", "Basic " + creds)
+        hostport = unquote(hostport)
+        req.set_proxy(hostport, proxy_type)
+        if orig_type == proxy_type or orig_type == "https":
+            return None
+        return self.parent.open(req, timeout=req.timeout)
+
+
+def _proxy_handler(proxy: str | None):
+    if proxy is None:
+        return urllib.request.ProxyHandler()
+    return _ExplicitProxyHandler({"http": proxy, "https": proxy})
+
+
 def fetch_model_catalog(url: str, *, proxy: str | None = None) -> list:
     """拉一次目录。网络/超时/坏 JSON 一律返回 []（由调用方决定回退）。"""
     request = urllib.request.Request(url, headers={"accept": "application/json"})  # noqa: S310 - 地址来自配置或环境
-    handler = (urllib.request.ProxyHandler() if proxy is None
-               else urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    opener = urllib.request.build_opener(handler)
+    opener = urllib.request.build_opener(_proxy_handler(proxy))
     try:
         with opener.open(request, timeout=8) as response:
             payload = json.loads(response.read().decode("utf-8", "replace"))
@@ -273,9 +298,7 @@ def extract_model_ids(data) -> list:
 def _fetch_endpoint_models(base: str, headers: dict, proxy) -> tuple:
     """发一次 GET /v1/models，返回 `(ids, 原因)`；网络错误不外抛。"""
     request = urllib.request.Request(f"{base}/v1/models", headers=headers)  # noqa: S310 - 地址来自该号清单
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler() if proxy is None else urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-    )
+    opener = urllib.request.build_opener(_proxy_handler(proxy))
     try:
         with opener.open(request, timeout=MODELS_TIMEOUT) as response:
             data = json.loads(response.read().decode("utf-8", "replace"))
@@ -377,9 +400,7 @@ def probe_endpoint(marker: dict, name: str = "", *, with_key: bool = False) -> t
         headers["x-api-key"] = secret
     request = urllib.request.Request(url, data=body, headers=headers)  # noqa: S310 - 地址来自该号清单
     proxy, _ = proxy_settings(marker, read_account_proxy(name))
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler() if proxy is None else urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-    )
+    opener = urllib.request.build_opener(_proxy_handler(proxy))
     try:
         with opener.open(request, timeout=8) as response:
             return True, f"HTTP {response.status}", "valid" if secret else "-"

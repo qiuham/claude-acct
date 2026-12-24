@@ -902,6 +902,20 @@ class CliTest(unittest.TestCase):
         self.assertIn(".example.com", env["NO_PROXY"])
         self.assertNotIn("api.deepseek.com", env["NO_PROXY"])
 
+    def test_api_env_proxy_keeps_endpoint_off_no_proxy(self):
+        # 端点本身在 .example.com 下时，不能让 NO_PROXY 后缀把它绕过代理
+        self.seed_api_profile("gw", base_url="https://gateway.example.com:8080",
+                              provider="generic", proxy="http://my-proxy:8080")
+        env = self.build_env_of("gw")
+        self.assertEqual(env["HTTPS_PROXY"], "http://my-proxy:8080")
+        self.assertNotIn(".example.com", env["NO_PROXY"])
+        self.assertIn("localhost", env["NO_PROXY"])
+        self.seed_api_profile("sub", base_url="https://sub.example.org",
+                              provider="generic", proxy="http://my-proxy:8080")
+        env2 = self.build_env_of("sub")
+        self.assertIn(".example.com", env2["NO_PROXY"])
+        self.assertNotIn("sub.example.org", env2["NO_PROXY"])
+
     def test_api_env_builtin_uses_global_proxy_for_endpoint(self):
         """单号空（builtin）继承 CCA_PROXY；端点也走代理，不再放进 NO_PROXY。"""
         self.seed_api_profile("002", proxy="")

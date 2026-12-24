@@ -444,6 +444,25 @@ def tui_mode() -> str:
         return "fullscreen"
 
 
+def _no_proxy_for_marker(marker: dict | None) -> str:
+    """生成该号使用的 NO_PROXY：账号自己的 API 端点不能被 NO_PROXY 的后缀留住而绕过代理。"""
+    if not marker:
+        return NO_PROXY_VALUE
+    host = (urllib.parse.urlsplit(str(marker.get("base_url") or "")).hostname or "").lower()
+    if not host:
+        return NO_PROXY_VALUE
+    kept = []
+    for entry in NO_PROXY_VALUE.split(","):
+        item = entry.strip()
+        low = item.lower()
+        # 只处理后缀匹配（.example.com 这类）；localhost/127.0.0.1 等精确项保持原样
+        if low.startswith(".") and (host == low[1:] or host.endswith(low)):
+            continue
+        if item:
+            kept.append(item)
+    return ",".join(kept) or NO_PROXY_VALUE
+
+
 def with_runtime_defaults(env: dict) -> dict:
     """所有 claude 进程共用的运行时默认值；调用方（镜像 ENV、shell）已经设了的不覆盖，空值当没设。"""
     if not (env.get("UV_THREADPOOL_SIZE") or "").strip():
@@ -491,7 +510,7 @@ def build_env(name: str, *, strict: bool = True) -> dict:
     if proxy is not None:
         for key in PROXY_KEYS:
             env[key] = proxy
-        no_proxy = NO_PROXY_VALUE
+        no_proxy = _no_proxy_for_marker(marker)
         env["NO_PROXY"] = no_proxy
         env["no_proxy"] = no_proxy
     # proxy is None（CCA_PROXY=none）：不注入内建代理，也不动继承来的代理变量 ——
