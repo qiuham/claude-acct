@@ -654,9 +654,9 @@ test('turn.step 流式翻译中文输出，同时 transcript 恢复英文', asyn
   on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
   on('turn.step', async function* ($: any, e: any) {
     yield { kind: 'text', index: 0, text: 'Hello' }
-    yield { kind: 'text', index: 0, text: ' world. ' }
+    yield { kind: 'text', index: 0, text: ' world, this is a long enough first sentence. ' }
     yield { kind: 'text', index: 0, text: 'Second sentence.' }
-    return { turnId: e.turnId, index: e.index, answer: 'Hello world. Second sentence.', toolUses: [], stopReason: 'end_turn', usage: null }
+    return { turnId: e.turnId, index: e.index, answer: 'Hello world, this is a long enough first sentence. Second sentence.', toolUses: [], stopReason: 'end_turn', usage: null }
   })
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
   await $.turn.start({ text: 'hi', turnId: 't-stream' })
@@ -664,21 +664,88 @@ test('turn.step 流式翻译中文输出，同时 transcript 恢复英文', asyn
   const chunks: any[] = []
   for await (const chunk of stream) chunks.push(chunk)
   const translated = chunks.filter(c => c && c.kind === 'text').map(c => c.text).join('')
-  expect(translated).toBe('你好世界。 第二句。')
+  expect(translated).toBe('你好世界。第二句。')
   const appended: any = await $.session.append({
     door: 'response',
     origin: { kind: 'model', model: 'test' },
     uuid: 'a-stream',
     message: { type: 'assistant', content: [{ type: 'text', text: translated }] },
   })
-  expect(appended.message.content[0].text).toBe('Hello world. Second sentence.')
+  expect(appended.message.content[0].text).toBe('Hello world, this is a long enough first sentence. Second sentence.')
   const countAfterStream = calls.length
   const ui = await $.ui.mount({
     plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'a-stream',
-    props: { text: 'Hello world. Second sentence.', isFirstOfReply: true },
+    props: { text: 'Hello world, this is a long enough first sentence. Second sentence.', isFirstOfReply: true },
   })
-  expect(await ui.find({ type: 'Text', text: '你好世界。 第二句。' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: '你好世界。第二句。' })).toBeDefined()
   expect(calls.length).toBe(countAfterStream)
+})
+
+test('流式后关闭翻译，session.append 仍还原英文原稿', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, () => '中文译文')
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.step', async function* ($: any, e: any) {
+    yield { kind: 'text', index: 0, text: 'Original English sentence for restoration.' }
+    return { turnId: e.turnId, index: e.index, answer: 'Original English sentence for restoration.', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't-off' })
+  const stream = $.turn.step({ turnId: 't-off', index: 0, model: 'test', messageCount: 1 })
+  let translated = ''
+  for await (const chunk of stream) if (chunk && chunk.kind === 'text') translated += chunk.text
+  expect(translated).toBe('中文译文')
+  await $.command.run({ command: 'cca', args: 'translate off' })
+  const appended: any = await $.session.append({
+    door: 'response',
+    origin: { kind: 'model', model: 'test' },
+    uuid: 'a-off',
+    message: { type: 'assistant', content: [{ type: 'text', text: translated }] },
+  })
+  expect(appended.message.content[0].text).toBe('Original English sentence for restoration.')
+})
+
+test('流式多 text block 按 index 顺序输出', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({
+    segments: body.segments?.map(s => ({ id: s.id, text: s.text.includes('Beta') ? '乙' : '甲' })),
+  }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.step', async function* ($: any, e: any) {
+    yield { kind: 'text', index: 0, text: 'Alpha' }
+    yield { kind: 'text', index: 1, text: 'Beta' }
+    return { turnId: e.turnId, index: e.index, answer: 'AlphaBeta', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't-multi' })
+  const stream = $.turn.step({ turnId: 't-multi', index: 0, model: 'test', messageCount: 1 })
+  const out: { index: number; text: string }[] = []
+  for await (const chunk of stream) {
+    if (chunk && chunk.kind === 'text') out.push({ index: chunk.index, text: chunk.text })
+  }
+  expect(out).toEqual([{ index: 0, text: '甲' }, { index: 1, text: '乙' }])
+})
+
+test('summary 行也会补译中文（isSummary 且无 requestId）', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, () => '摘要中文')
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage',
+    props: { text: 'All tests pass now and I will commit next.', isFirstOfReply: true, isSummary: true },
+  } as any)
+  await clock.advance(0)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  await clock.advance(10)
+  expect(await ui.find({ type: 'Text', text: '摘要中文' })).toBeDefined()
 })
 
 test('/cca btw 在 Pane 中翻译显示，不返回 transcript 文本', async ($, on) => {

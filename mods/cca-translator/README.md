@@ -1,8 +1,8 @@
 # cca-translator
 
-Claude Code Mod：**输入的中文先翻成英文再提交；Claude 的回复完成后只在界面显示中文，模型历史与 transcript 保持英文。**
+Claude Code Mod：**输入的中文先翻成英文再提交；Claude 的回复在生成过程中流式显示中文，模型历史与 transcript 保持英文。**
 
-当前只做「输入门禁 + 回复正文显示」，不翻译 thinking、工具调用/结果、`CLAUDE.md`、Skills、文件内容，也不做流式逐字翻译。仍在原输入框输入回车，不需要额外界面。
+当前做「输入门禁 + 回复正文流式显示 + 完成后兜底翻译」，不翻译 thinking、工具调用/结果、`CLAUDE.md`、Skills、文件内容。仍在原输入框输入回车，不需要额外界面。
 
 ## 安装（cca 一键开启）
 

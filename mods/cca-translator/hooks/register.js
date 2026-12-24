@@ -32,6 +32,9 @@ const MAX_SESSION_BYTES = 512 * 1024
 const STORE_TARGET_BYTES = 3_500_000
 const TOTAL_TRANSLATION_BUDGET_MS = 20_000
 const STREAM_SEGMENT_BUDGET_MS = 7000
+const STREAM_STEP_BUDGET_MS = 15_000
+const STREAM_MAX_CONSECUTIVE_FAILURES = 2
+const STREAM_MIN_SEGMENT_CHARS = 40
 const STREAM_TRANSLATE_CONCURRENCY = 2
 const STREAM_MAX_MAPPINGS = 100
 const STREAM_MAX_SEGMENT_CHARS = 600
@@ -694,7 +697,7 @@ function lookupCrossAssistant(ctx, requestId, sourceHash) {
   return lookupAssistantInMaps(ctx.crossRows, ctx.crossFallback, requestId, sourceHash)
 }
 
-async function translateAll($, ctx, source, { target, purpose, requireEnglish, budgetMs }) {
+async function translateAll($, ctx, source, { target, purpose, requireEnglish, budgetMs, noRepair }) {
   const deadlineAt = Date.now() + (budgetMs || TOTAL_TRANSLATION_BUDGET_MS)
   const chunks = splitTextSegments(source, MAX_SEGMENT_CHARS)
   const prepared = []
@@ -745,6 +748,11 @@ async function translateAll($, ctx, source, { target, purpose, requireEnglish, b
     }
   }
   if (failed.length) {
+    if (noRepair) {
+      const err = new Error('translation validation failed')
+      err.code = 'validation'
+      throw err
+    }
     const repaired = await send(failed.map(({ item, raw, err }) => ({
       id: item.id,
       text: item.built.template,
@@ -771,13 +779,61 @@ async function translateAll($, ctx, source, { target, purpose, requireEnglish, b
   return out
 }
 
+function hasOpenStreamCode(text) {
+  let fence = null
+  let inlineLen = 0
+  const lines = text.split('\n')
+  for (const line of lines) {
+    if (fence) {
+      const close = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+      if (close && close[1][0] === fence.char && close[1].length >= fence.len && /^\s*$/.test(close[2])) {
+        fence = null
+      }
+      continue
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+    if (open) {
+      fence = { char: open[1][0], len: open[1].length }
+      continue
+    }
+    let i = 0
+    while (i < line.length) {
+      if (line[i] !== '`') {
+        i += 1
+        continue
+      }
+      let j = i
+      while (j < line.length && line[j] === '`') j += 1
+      const runLen = j - i
+      if (inlineLen === 0) inlineLen = runLen
+      else if (inlineLen === runLen) inlineLen = 0
+      i = j
+    }
+  }
+  return fence !== null || inlineLen !== 0
+}
+
 function canCutStreamPrefix(text, end) {
   if (end <= 0) return false
   const prefix = text.slice(0, end)
-  const fences = (prefix.match(/```/g) || []).length + (prefix.match(/~~~/g) || []).length
-  if (fences % 2 !== 0) return false
-  if ((prefix.match(/`/g) || []).length % 2 !== 0) return false
+  if (hasOpenStreamCode(prefix)) return false
+  if ((prefix.match(/\*\*/g) || []).length % 2 !== 0) return false
+  if ((prefix.match(/__/g) || []).length % 2 !== 0) return false
+  // 未闭合的 Markdown 链接
+  const linkOpen = prefix.lastIndexOf('](')
+  if (linkOpen > prefix.lastIndexOf(')')) return false
   return true
+}
+
+function isAbbreviationPeriod(text, index) {
+  const before = text.slice(Math.max(0, index - 5), index + 1)
+  return /(?:\b(?:e\.g|i\.e|vs|etc|mr|mrs|ms|dr|prof|st|jr|sr|no))\.$/i.test(before)
+}
+
+function isListNumberPeriod(text, index) {
+  const lineStart = text.lastIndexOf('\n', index - 1) + 1
+  const prefix = text.slice(lineStart, index + 1)
+  return /^\s*(?:\d+|[A-Za-z])\.$/.test(prefix)
 }
 
 function splitStableStreamSegment(buffer, final) {
@@ -794,6 +850,9 @@ function splitStableStreamSegment(buffer, final) {
   let match
   while ((match = sentence.exec(buffer))) {
     const end = match.index + match[0].length
+    if (end < STREAM_MIN_SEGMENT_CHARS) continue
+    if (isAbbreviationPeriod(buffer, match.index)) continue
+    if (isListNumberPeriod(buffer, match.index)) continue
     if (canCutStreamPrefix(buffer, end)) return { segment: buffer.slice(0, end), rest: buffer.slice(end) }
   }
   if (buffer.length > STREAM_MAX_SEGMENT_CHARS) {
@@ -840,23 +899,45 @@ function createStreamQueue() {
   }
 }
 
-function createStreamTranslator($, ctx) {
+function createStreamTranslator($, ctx, deadlineAt) {
   let active = 0
+  let cancelled = false
+  let failures = 0
   const waiting = []
+  const jobs = new Set()
+  const settle = (job, result) => {
+    if (job.settled) return
+    job.resolve(result)
+  }
   const pump = () => {
-    while (active < STREAM_TRANSLATE_CONCURRENCY && waiting.length) {
+    while (!cancelled && active < STREAM_TRANSLATE_CONCURRENCY && waiting.length) {
       const job = waiting.shift()
+      if (Date.now() >= deadlineAt || failures >= STREAM_MAX_CONSECUTIVE_FAILURES) {
+        settle(job, { text: job.text, failed: true })
+        continue
+      }
       active += 1
+      jobs.add(job)
+      const remaining = deadlineAt - Date.now()
+      const budgetMs = Math.max(1200, Math.min(STREAM_SEGMENT_BUDGET_MS, remaining))
       translateAll($, ctx, job.text, {
         target: 'zh-Hans',
         purpose: 'reply',
         requireEnglish: false,
-        budgetMs: STREAM_SEGMENT_BUDGET_MS,
+        budgetMs,
+        noRepair: true,
       }).then(
-        text => job.resolve({ text, failed: false }),
-        () => job.resolve({ text: job.text, failed: true }),
+        text => {
+          failures = 0
+          settle(job, { text, failed: false })
+        },
+        () => {
+          failures += 1
+          settle(job, { text: job.text, failed: true })
+        },
       ).finally(() => {
         active -= 1
+        jobs.delete(job)
         pump()
       })
     }
@@ -864,9 +945,32 @@ function createStreamTranslator($, ctx) {
   return {
     translate(text) {
       return new Promise(resolve => {
-        waiting.push({ text, resolve })
+        const job = {
+          text,
+          settled: false,
+          resolve: (value) => {
+            if (job.settled) return
+            job.settled = true
+            resolve(value)
+          },
+        }
+        if (cancelled) {
+          job.resolve({ text, failed: true, cancelled: true })
+          return
+        }
+        waiting.push(job)
         pump()
       })
+    },
+    cancel() {
+      cancelled = true
+      while (waiting.length) {
+        const job = waiting.shift()
+        settle(job, { text: job.text, failed: true, cancelled: true })
+      }
+      for (const job of jobs) {
+        settle(job, { text: job.text, failed: true, cancelled: true })
+      }
     },
   }
 }
@@ -882,7 +986,45 @@ function findStreamMappingIndex(ctx, text) {
     const item = ctx.streamMappings[i]
     if (item && item.translated && normalizeStreamMappingText(item.translated) === wanted) return i
   }
+  const norm = normalizeForHash(wanted)
+  if (!norm) return -1
+  for (let i = 0; i < ctx.streamMappings.length; i++) {
+    const item = ctx.streamMappings[i]
+    if (item && item.translated && normalizeForHash(item.translated) === norm) return i
+  }
   return -1
+}
+
+function applyStreamMappings(ctx, e) {
+  const out = { event: e, cacheRows: [], failedRows: [], changed: false }
+  if (!e || e.door !== 'response' || !e.message || e.message.type !== 'assistant'
+      || (e.agentId !== undefined && e.agentId !== null)) return out
+  const content = e.message.content
+  const takeMapping = (text) => {
+    const index = findStreamMappingIndex(ctx, text)
+    if (index === -1) return null
+    const mapping = ctx.streamMappings.splice(index, 1)[0]
+    if (!mapping || !mapping.original) return null
+    out.changed = true
+    if (mapping.failed) out.failedRows.push({ original: mapping.original })
+    else if (mapping.original !== mapping.translated) {
+      out.cacheRows.push({ original: mapping.original, translated: mapping.translated })
+    }
+    return mapping.original
+  }
+  if (typeof content === 'string') {
+    const original = takeMapping(content)
+    if (original !== null) out.event = { ...e, message: { ...e.message, content: original } }
+    return out
+  }
+  if (!Array.isArray(content)) return out
+  const blocks = content.map(block => {
+    if (!block || block.type !== 'text' || typeof block.text !== 'string' || !block.text) return block
+    const original = takeMapping(block.text)
+    return original === null ? block : { ...block, text: original }
+  })
+  if (out.changed) out.event = { ...e, message: { ...e.message, content: blocks } }
+  return out
 }
 
 function selectFinalBlocks(turn, answer, isAborted) {
@@ -976,9 +1118,9 @@ async function translateReplyBlock($, ctx, s, block, attempt = 1, quiet = false)
 
 function scheduleHistoricalTranslation($, ctx, s, block) {
   const uuid = block.uuid || ''
-  if (!uuid || !block.text) return
+  if (!block || !block.text) return
   const sourceHash = hashNorm(block.text)
-  const key = `${s.sid}:${uuid}:${sourceHash}`
+  const key = `${s.sid}:${uuid || 'fallback'}:${sourceHash}`
   if (ctx.backfillTried.has(key)) return
   const built = buildTemplate(block.text)
   if (!built.hasProse || !built.hasLatinProse) return
@@ -1501,59 +1643,48 @@ export function register(on, options = {}) {
   })
 
   on('session.append', async ($, e, next) => {
-    if (!ctx.cfg.enabled) return next(e)
-    const s = await ensureSession($, ctx)
-    if (!s) return next(e)
-    if (isRecapNotice(e)) {
-      const rewritten = await translateRecapNotice($, ctx, e)
+    const hasMappings = ctx.streamMappings.length > 0
+    if (!ctx.cfg.enabled && !hasMappings) return next(e)
+    let s = null
+    try { s = await ensureSession($, ctx) } catch { s = null }
+    if (!s && !hasMappings) return next(e)
+    const mapped = applyStreamMappings(ctx, e)
+    const ev = mapped.event
+    if (!ctx.cfg.enabled) return next(ev)
+    if (!s) return next(ev)
+    if (isRecapNotice(ev)) {
+      const rewritten = await translateRecapNotice($, ctx, ev)
       if (rewritten) return next(rewritten)
     }
-    if (e.door === 'compaction' && e.message && e.uuid && typeof e.uuid === 'string') {
-      const texts = textBlocks(e.message.content).filter(t => t && t.trim())
+    if (ev.door === 'compaction' && ev.message && ev.uuid && typeof ev.uuid === 'string') {
+      const texts = textBlocks(ev.message.content).filter(t => t && t.trim())
       if (texts.length) {
         try { await ensureSession($, ctx) } catch { /* 忽略 */ }
-        if (ctx.cfg.enabled) scheduleHistoricalTranslation($, ctx, s, { uuid: e.uuid, text: texts.join('\n\n') })
+        if (ctx.cfg.enabled) scheduleHistoricalTranslation($, ctx, s, { uuid: ev.uuid, text: texts.join('\n\n') })
       }
     }
-    let ev = e
-    if (e.door === 'response' && e.message && e.message.type === 'assistant'
-        && (e.agentId === undefined || e.agentId === null) && e.uuid && Array.isArray(e.message.content)) {
-      const cacheRows = []
-      let changed = false
-      const content = e.message.content.map(block => {
-        if (!block || block.type !== 'text' || typeof block.text !== 'string' || !block.text) return block
-        const index = findStreamMappingIndex(ctx, block.text)
-        if (index === -1) return block
-        const mapping = ctx.streamMappings[index]
-        ctx.streamMappings.splice(index, 1)
-        if (!mapping || !mapping.original) return block
-        changed = true
-        if (!mapping.failed && mapping.original !== mapping.translated) {
-          cacheRows.push({ original: mapping.original, translated: mapping.translated })
-        }
-        return { ...block, text: mapping.original }
-      })
-      if (changed) {
-        ev = { ...e, message: { ...e.message, content } }
-        if (cacheRows.length) {
-          const at = Date.now()
-          let row = s.rows.get(e.uuid)
-          if (!row) {
-            row = { blocks: [], at }
-            s.rows.set(e.uuid, row)
-          }
-          for (const item of cacheRows) {
-            const sourceHash = hashNorm(item.original)
-            const found = row.blocks.find(b => b.sourceHash === sourceHash)
-            if (found) found.translation = item.translated
-            else row.blocks.push({ sourceHash, translation: item.translated, at })
-          }
-          row.at = at
-          scheduleSave($, ctx, s)
-          if (ctx.currentSid === s.sid) {
-            try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
-          }
-        }
+    if (ev.uuid && mapped.failedRows.length) {
+      for (const item of mapped.failedRows) {
+        scheduleHistoricalTranslation($, ctx, s, { uuid: ev.uuid, text: item.original })
+      }
+    }
+    if (mapped.cacheRows.length && ev.uuid) {
+      const at = Date.now()
+      let row = s.rows.get(ev.uuid)
+      if (!row) {
+        row = { blocks: [], at }
+        s.rows.set(ev.uuid, row)
+      }
+      for (const item of mapped.cacheRows) {
+        const sourceHash = hashNorm(item.original)
+        const found = row.blocks.find(b => b.sourceHash === sourceHash)
+        if (found) found.translation = item.translated
+        else row.blocks.push({ sourceHash, translation: item.translated, at })
+      }
+      row.at = at
+      scheduleSave($, ctx, s)
+      if (ctx.currentSid === s.sid) {
+        try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
       }
     }
     if (e.door === 'prompt' && e.message && e.message.type === 'user'
@@ -1612,11 +1743,22 @@ export function register(on, options = {}) {
     if (!ctx.cfg.enabled || (e.agentId !== undefined && e.agentId !== null)) return yield* next(e)
     await loadDisplayPref($, ctx)
     if (!ctx.cfg.enabled || ctx.displayMode === 'original') return yield* next(e)
+    const deadlineAt = Date.now() + STREAM_STEP_BUDGET_MS
     const queue = createStreamQueue()
-    const translator = createStreamTranslator($, ctx)
+    const translator = createStreamTranslator($, ctx, deadlineAt)
     const blocks = new Map()
+    const heldEngine = []
     const stepKey = `${e.turnId || ''}:${e.index}`
     let blockSeq = 0
+    let activeTextIndex = null
+    let cancelled = false
+    let completed = false
+    const stream = next(e)
+    let streamResult = null
+    try {
+      streamResult = Promise.resolve(stream.result)
+      streamResult.catch(() => {})
+    } catch { /* 无 result 的流 */ }
     const blockFor = (index) => {
       let block = blocks.get(index)
       if (!block) {
@@ -1644,12 +1786,29 @@ export function register(on, options = {}) {
         }
       }
     }
-    const stream = next(e)
+    const flushHeldEngine = () => {
+      while (heldEngine.length) queue.push({ kind: 'chunk', chunk: heldEngine.shift() })
+    }
+    const anyBuffered = () => {
+      for (const block of blocks.values()) if (block.buf) return true
+      return false
+    }
     let consumeError = null
     const consume = (async () => {
       try {
         for await (const chunk of stream) {
-          if (chunk && chunk.kind === 'text' && typeof chunk.text === 'string' && chunk.text) {
+          if (cancelled) break
+          if (chunk && chunk.kind === 'text') {
+            if (typeof chunk.text !== 'string' || !chunk.text) {
+              queue.push({ kind: 'chunk', chunk })
+              continue
+            }
+            if (activeTextIndex !== null && chunk.index !== activeTextIndex) {
+              flushBuffers()
+              flushHeldEngine()
+              activeTextIndex = null
+            }
+            activeTextIndex = chunk.index
             const block = blockFor(chunk.index)
             block.buf += chunk.text
             while (true) {
@@ -1658,20 +1817,44 @@ export function register(on, options = {}) {
               block.buf = cut.rest
               enqueueSegment(block, cut.segment)
             }
-          } else {
-            flushBuffers()
-            queue.push({ kind: 'chunk', chunk })
+            continue
           }
+          if (chunk && chunk.kind === 'engine') {
+            if (anyBuffered()) heldEngine.push(chunk)
+            else queue.push({ kind: 'chunk', chunk })
+            continue
+          }
+          flushBuffers()
+          flushHeldEngine()
+          activeTextIndex = null
+          queue.push({ kind: 'chunk', chunk })
         }
-        flushBuffers()
+        if (!cancelled) {
+          flushBuffers()
+          flushHeldEngine()
+        }
       } catch (err) {
         consumeError = err
       } finally {
         queue.close()
       }
     })()
+    const onAbort = () => {
+      cancelled = true
+      translator.cancel()
+      queue.close()
+      try {
+        const r = stream.return?.()
+        if (r && typeof r.catch === 'function') r.catch(() => {})
+      } catch { /* 流已关闭 */ }
+    }
+    const signal = next.signal
+    if (signal) {
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
     try {
-      while (true) {
+      while (!cancelled) {
         const item = await queue.next()
         if (!item) break
         if (item.kind === 'chunk') {
@@ -1680,7 +1863,9 @@ export function register(on, options = {}) {
         }
         if (item.kind !== 'segment') continue
         const result = await item.promise
-        const out = result && typeof result.text === 'string' && result.text ? result.text : item.original
+        if (cancelled) break
+        let out = result && typeof result.text === 'string' && result.text ? result.text : item.original
+        if (out && out !== item.original) out = out.replace(/([。！？；：，、])[ \t]+/g, '$1')
         const block = item.block
         if (!block.mapping) {
           blockSeq += 1
@@ -1700,11 +1885,25 @@ export function register(on, options = {}) {
         if (result && result.failed) block.mapping.failed = true
         yield { kind: 'text', index: item.index, text: out }
       }
+      if (cancelled) {
+        return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null }
+      }
       await consume
       if (consumeError) throw consumeError
-      return await stream.result
+      completed = true
+      return streamResult ? await streamResult : await stream.result
     } finally {
-      queue.close()
+      if (signal) signal.removeEventListener('abort', onAbort)
+      if (!completed) {
+        translator.cancel()
+        queue.close()
+        try {
+          if (!cancelled) {
+            const r = stream.return?.()
+            if (r && typeof r.catch === 'function') r.catch(() => {})
+          }
+        } catch { /* 流已关闭 */ }
+      }
     }
   })
 
@@ -1794,8 +1993,8 @@ export function register(on, options = {}) {
     }
     if (translation) return next({ ...e, props: { ...e.props, text: translation } })
     if (!ctx.activeTurn && !ctx.turnFinishing && ctx.turnTimers.size === 0
-        && e.requestId && e.props?.onScreen !== null && e.props?.isSummary !== true) {
-      scheduleHistoricalTranslation($, ctx, s, { uuid: e.requestId, text })
+        && e.props?.onScreen !== null) {
+      scheduleHistoricalTranslation($, ctx, s, { uuid: e.requestId || '', text })
     }
     return next(e)
   })
