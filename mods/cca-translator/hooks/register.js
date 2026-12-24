@@ -968,12 +968,14 @@ function renderBtwPane($, e, next, ctx) {
   const { Box, Text, Button } = el
   const width = Math.max(40, (Number(e.props?.bodyColumns) || 80) - 2)
   const entry = st.history.length ? st.history[Math.max(0, Math.min(st.index, st.history.length - 1))] : null
-  const children = [Text({ bold: true, children: ['btw'] })]
+  const showOriginal = ctx.displayMode === 'original'
+  const children = [Text({ bold: true, children: [showOriginal ? 'btw（原文）' : 'btw（译文）'] })]
   if (entry) {
-    children.push(Text({ dimColor: true, wrap: 'wrap', children: [`问：${entry.questionOriginal}`] }))
+    const questionShown = showOriginal ? (entry.questionEnglish || entry.questionOriginal) : entry.questionOriginal
+    children.push(Text({ dimColor: true, wrap: 'wrap', children: [`问：${questionShown}`] }))
     if (entry.loading) children.push(Text({ dimColor: true, children: ['思考中…'] }))
-    if (entry.answerZh) children.push(Text({ wrap: 'wrap', children: [entry.answerZh] }))
-    else if (entry.answerEn) children.push(Text({ wrap: 'wrap', children: [entry.answerEn] }))
+    const answerShown = showOriginal ? entry.answerEn : (entry.answerZh || entry.answerEn)
+    if (answerShown) children.push(Text({ wrap: 'wrap', children: [answerShown] }))
     if (entry.error) children.push(Text({ color: 'warning', wrap: 'wrap', children: [entry.error] }))
   } else {
     children.push(Text({ dimColor: true, children: ['用法：/cca btw <问题>（只问当前会话上下文，不进入对话历史）'] }))
@@ -996,7 +998,7 @@ function renderBtwPane($, e, next, ctx) {
       },
     }))
   }
-  controls.push(Text({ dimColor: true, children: ['Esc 关闭'] }))
+  controls.push(Text({ dimColor: true, children: ['F2/Alt+Z 原文/译文 · Esc 关闭'] }))
   children.push(Box({ flexDirection: 'row', children: controls }))
   return Box({ flexDirection: 'column', width, children })
 }
@@ -1256,6 +1258,38 @@ export function register(on, options = {}) {
     void $.config.set({ key: $.plugin.name + '.enabled', value: enabled }).catch(() => {})
     try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
     try { $.ui.toast(enabled ? '翻译已开启' : '翻译已关闭') } catch { /* 无界面时忽略 */ }
+    return {}
+  })
+
+  on('ui.key', { component: 'Pane', requestId: BTW_PANE_ID, key: 'f2' }, ($, _, next) => {
+    if (ctx.displayMode === 'translated') {
+      ctx.displayMode = 'original'
+      ctx.prefsLoaded = true
+      void $.store.set('pref:display', 'original').catch(() => {})
+      try { $.ui.toast('显示：原文（原始英文）') } catch { /* 无界面时忽略 */ }
+    } else {
+      ctx.displayMode = 'translated'
+      ctx.prefsLoaded = true
+      void $.store.set('pref:display', 'translated').catch(() => {})
+      try { $.ui.toast('显示：译文（中文）') } catch { /* 无界面时忽略 */ }
+    }
+    try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+    return {}
+  })
+
+  on('ui.key', { component: 'Pane', requestId: BTW_PANE_ID, key: 'z', meta: true }, ($, _, next) => {
+    if (ctx.displayMode === 'translated') {
+      ctx.displayMode = 'original'
+      ctx.prefsLoaded = true
+      void $.store.set('pref:display', 'original').catch(() => {})
+      try { $.ui.toast('显示：原文（原始英文）') } catch { /* 无界面时忽略 */ }
+    } else {
+      ctx.displayMode = 'translated'
+      ctx.prefsLoaded = true
+      void $.store.set('pref:display', 'translated').catch(() => {})
+      try { $.ui.toast('显示：译文（中文）') } catch { /* 无界面时忽略 */ }
+    }
+    try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
     return {}
   })
 

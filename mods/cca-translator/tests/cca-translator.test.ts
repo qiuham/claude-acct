@@ -612,6 +612,12 @@ test('/cca btw 在 Pane 中翻译显示，不返回 transcript 文本', async ($
     props: { bodyColumns: 80, placement: 'inline', isFocused: true, title: 'btw' },
   } as any)
   expect(await ui.find({ type: 'Text', text: '这是答案' })).toBeDefined()
+  await $.command.run({ command: 'cca', args: 'translate en' })
+  await ui.redraw({ bodyColumns: 80, placement: 'inline', isFocused: true, title: 'btw' } as any)
+  expect(await ui.find({ type: 'Text', text: 'This is answer' })).toBeDefined()
+  await $.command.run({ command: 'cca', args: 'translate zh' })
+  await ui.redraw({ bodyColumns: 80, placement: 'inline', isFocused: true, title: 'btw' } as any)
+  expect(await ui.find({ type: 'Text', text: '这是答案' })).toBeDefined()
 })
 
 test('缺少 origin 的 prompt 不翻译不拦截', async ($, on) => {
