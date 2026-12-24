@@ -92,7 +92,7 @@ HELP_SECTIONS = (
         ("cca stop-bg <号>|--all", "停掉后台会话（只停不删）；--all 换 workspace 前用，会记下清单"),
         ("cca resume-bg", "换 workspace 后照 stop-bg --all 的清单在原号续上"),
         ("cca trim <会话id>", "把超限会话的历史裁到窗口内（先备份）"),
-        ("cca refresh-id <会话id> | --all", "全量替换一条或全部会话的 session id（先停会话，默认备份）"),
+        ("cca reset-session-id <会话id> | --all", "替换一条或全部会话的 session id（同步插件缓存，默认备份）"),
     )),
     ("号", (
         ("cca add <号>", "建订阅号并登录"),
@@ -332,7 +332,7 @@ _LAZY_COMMANDS = {
     "plugin": ("cca.dispatch.api", "cmd_plugin"),
     "translator": ("cca.dispatch.api", "cmd_translator"),
     "trim": ("cca.session.trim", "cmd_trim"),
-    "refresh-id": ("cca.session.refresh_id", "cmd_refresh_id"),
+    "reset-session-id": ("cca.session.reset_session_id", "cmd_reset_session_id"),
     "stop-bg": ("cca.session.push", "cmd_stop_bg"),
     "resume-bg": ("cca.session.push", "cmd_resume_bg"),
     "sessions": ("cca.report", "cmd_sessions"),

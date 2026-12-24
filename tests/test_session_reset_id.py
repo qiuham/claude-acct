@@ -17,25 +17,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import isolate  # noqa: F401 - 先于 cca 导入：HOME 指到临时目录，测试不碰真实 ~/.claude-accounts
 
-from cca.session import refresh_id
+from cca.session import reset_session_id
 
 OLD = "11111111-2222-4333-8444-555555555555"
 OLD2 = "22222222-3333-4444-8555-666666666666"
 NEW = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 
 
-class RefreshIdTest(unittest.TestCase):
+class ResetSessionIdTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         self.accounts = root / ".claude-accounts"
-        self.projects = root / ".claude" / "projects"
+        self.shared = root / ".claude"
+        self.projects = self.shared / "projects"
         self.cca = root / ".cca"
         for patch in (
-            mock.patch.object(refresh_id, "accounts_root", return_value=self.accounts),
-            mock.patch.object(refresh_id, "shared_pool_root", return_value=self.projects),
-            mock.patch.object(refresh_id, "state_dir", return_value=self.cca),
+            mock.patch.object(reset_session_id, "accounts_root", return_value=self.accounts),
+            mock.patch.object(reset_session_id, "shared_dir", return_value=self.shared),
+            mock.patch.object(reset_session_id, "shared_pool_root", return_value=self.projects),
+            mock.patch.object(reset_session_id, "state_dir", return_value=self.cca),
             mock.patch("cca.session.transcript.session_live", return_value=False),
         ):
             patch.start()
@@ -85,12 +87,23 @@ class RefreshIdTest(unittest.TestCase):
         (self.cca / "sideagents" / "acc#123" / "events.jsonl").write_text(f"ev {OLD}\n", encoding="utf-8")
         (self.cca / "moves.jsonl").write_text(
             json.dumps({"session": OLD, "from": "acc", "to": "b"}) + "\n", encoding="utf-8")
+        self.store_dir = self.shared / "plugins" / "store"
+        self.store_dir.mkdir(parents=True)
+        self.store_file = self.store_dir / "cca-translator_mods-test.json"
+        self.store_file.write_text(json.dumps({
+            "session:" + reset_session_id._sid_hash(OLD): {
+                "version": 1, "hashAlgo": "sha256-norm-v1", "lang": "zh-Hans",
+                "sessionId": OLD, "updatedAt": 1,
+                "inputs": {"u1": {"original": "中文", "translatedKeyHash": "h"}},
+                "rows": {}, "fallbackOutputs": {},
+            }
+        }), encoding="utf-8")
 
     def run_cmd(self, *args):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             try:
-                code = refresh_id.cmd_refresh_id(list(args))
+                code = reset_session_id.cmd_reset_session_id(list(args))
             except SystemExit as exc:
                 code = exc.code
         return code, out.getvalue(), err.getvalue()
@@ -113,6 +126,12 @@ class RefreshIdTest(unittest.TestCase):
         self.assertIn(NEW, (side / "subagents" / "agent-a.jsonl").read_text(encoding="utf-8"))
         self.assertIn(OLD, (side / "tool-results" / "t.txt").read_text(encoding="utf-8"))   # 附件内容不改
         self.assertIn(OLD, self.other.read_text(encoding="utf-8"))   # 别的会话不动
+        store = json.loads(self.store_file.read_text(encoding="utf-8"))
+        new_key = "session:" + reset_session_id._sid_hash(NEW)
+        self.assertIn(new_key, store)
+        self.assertNotIn("session:" + reset_session_id._sid_hash(OLD), store)
+        self.assertEqual(store[new_key]["sessionId"], NEW)
+        self.assertIn("中文", json.dumps(store[new_key], ensure_ascii=False))
 
         self.assertFalse((self.profile / "session-env" / OLD).exists())
         self.assertTrue((self.profile / "session-env" / NEW / "starter").is_file())
@@ -134,12 +153,14 @@ class RefreshIdTest(unittest.TestCase):
 
     def test_dry_run_does_nothing(self):
         before = self.transcript.read_text(encoding="utf-8")
+        before_store = self.store_file.read_text(encoding="utf-8")
         code, out, _ = self.run_cmd(OLD, f"--to={NEW}", "--dry-run")
         self.assertEqual(code, 0)
         self.assertIn("--dry-run", out)
         self.assertTrue(self.transcript.is_file())
         self.assertFalse((self.project / f"{NEW}.jsonl").exists())
         self.assertEqual(self.transcript.read_text(encoding="utf-8"), before)
+        self.assertEqual(self.store_file.read_text(encoding="utf-8"), before_store)
 
     def test_random_id_prefix_and_backup(self):
         code, out, _ = self.run_cmd(OLD[:8])
@@ -184,7 +205,7 @@ class RefreshIdTest(unittest.TestCase):
 
     def test_session_keys_only(self):
         before = self.transcript.read_text(encoding="utf-8")
-        count = refresh_id.replace_session_keys(self.transcript, OLD.encode(), NEW.encode(), None)
+        count = reset_session_id.replace_session_keys(self.transcript, OLD.encode(), NEW.encode(), None)
         self.assertEqual(count, 2)   # 两行 sessionId；正文路径里的旧 id 不算
         after = self.transcript.read_text(encoding="utf-8")
         self.assertIn(NEW, after)
@@ -240,7 +261,7 @@ class RefreshIdTest(unittest.TestCase):
     def test_all_default_backup(self):
         code, out, err = self.run_cmd("--all")
         self.assertEqual(code, 0, err)
-        backups = list((self.accounts / "_session-backups").glob("refresh-id-all-*"))
+        backups = list((self.accounts / "_session-backups").glob("reset-session-id-all-*"))
         self.assertEqual(len(backups), 1)
         self.assertTrue(any(p.name == self.transcript.name for p in backups[0].rglob("*")))
         self.assertIn("备份:", out)
@@ -264,21 +285,43 @@ class RefreshIdTest(unittest.TestCase):
         self.assertIn("还有活着的", err)
         self.assertTrue(self.transcript.is_file())
 
+    def test_all_skip_live_only_changes_stopped_sessions(self):
+        second = self.project / f"{OLD2}.jsonl"
+        second.write_text(json.dumps({"type": "user", "sessionId": OLD2}) + "\n", encoding="utf-8")
+        self.store_file.write_text(json.dumps({
+            "session:" + reset_session_id._sid_hash(OLD): {"sessionId": OLD, "inputs": {}, "rows": {}},
+            "session:" + reset_session_id._sid_hash(OLD2): {"sessionId": OLD2, "inputs": {}, "rows": {}},
+        }), encoding="utf-8")
+        with mock.patch("cca.session.transcript.session_live", side_effect=lambda sid: sid == OLD):
+            code, out, err = self.run_cmd("--all", "--skip-live", "--no-backup")
+        self.assertEqual(code, 0, err)
+        self.assertIn("跳过 1 条", out)
+        self.assertTrue(self.transcript.is_file())
+        self.assertFalse(second.exists())
+        new_second = [p for p in self.project.glob("*.jsonl")
+                      if p.name not in ("other-session.jsonl", self.transcript.name)]
+        self.assertEqual(len(new_second), 1)
+        new_id = new_second[0].stem
+        store = json.loads(self.store_file.read_text(encoding="utf-8"))
+        self.assertIn("session:" + reset_session_id._sid_hash(OLD), store)
+        self.assertEqual(store["session:" + reset_session_id._sid_hash(OLD)]["sessionId"], OLD)
+        self.assertEqual(store["session:" + reset_session_id._sid_hash(new_id)]["sessionId"], new_id)
+
     def test_chunked_many_handles_boundaries(self):
         mapping = {OLD.encode(): NEW.encode(), OLD2.encode(): b"bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"}
-        pattern = refresh_id.re.compile(b"|".join(refresh_id.re.escape(k) for k in mapping))
+        pattern = reset_session_id.re.compile(b"|".join(reset_session_id.re.escape(k) for k in mapping))
         src = io.BytesIO(b"aa" + OLD.encode() + b"bb" + OLD2.encode() + b"cc")
         dst = io.BytesIO()
-        with mock.patch.object(refresh_id, "CHUNK_BYTES", 7):
-            count = refresh_id._copy_replaced_many(src, dst, mapping, pattern)
+        with mock.patch.object(reset_session_id, "CHUNK_BYTES", 7):
+            count = reset_session_id._copy_replaced_many(src, dst, mapping, pattern)
         self.assertEqual(count, 2)
         self.assertEqual(dst.getvalue(), b"aa" + NEW.encode() + b"bb" + mapping[OLD2.encode()] + b"cc")
 
     def test_chunked_replace_handles_boundaries(self):
         f = self.project / "chunk.txt"
         f.write_bytes(b"aa" + OLD.encode() + b"bb" + OLD.encode() + b"cc")
-        with mock.patch.object(refresh_id, "CHUNK_BYTES", 7):
-            count = refresh_id.replace_file(f, OLD.encode(), NEW.encode(), None)
+        with mock.patch.object(reset_session_id, "CHUNK_BYTES", 7):
+            count = reset_session_id.replace_file(f, OLD.encode(), NEW.encode(), None)
         self.assertEqual(count, 2)
         self.assertEqual(f.read_bytes(), b"aa" + NEW.encode() + b"bb" + NEW.encode() + b"cc")
 

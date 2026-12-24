@@ -36,7 +36,7 @@ SUBCOMMANDS = (
     "translator",
     "mcp",
     "trim",
-    "refresh-id",
+    "reset-session-id",
     "stop-bg",
     "resume-bg",
     "sessions",
@@ -439,7 +439,8 @@ cca set on <号>                        恢复
 
 TRIM_USAGE = "cca trim <会话id|前缀> [--keep=<tokens>] [--dry-run] [--force]"
 
-REFRESH_ID_USAGE = "cca refresh-id (<会话id|前缀> | --all) [--to=<新uuid>] [--dry-run] [--no-backup]"
+RESET_SESSION_ID_USAGE = ("cca reset-session-id (<会话id|前缀> | --all) [--to=<新uuid>] "
+                          "[--dry-run] [--no-backup] [--skip-live]")
 
 TRIM_KEEP_DEFAULT = 400_000
 
@@ -548,20 +549,24 @@ COMMAND_USAGE = {
   例: cca trim 4bd0a614 --dry-run         # 只看计划
       cca trim 4bd0a614 --keep=300000     # 裁到 30 万 tokens 以内
 """,
-    "refresh-id": """cca refresh-id (<会话id|前缀> | --all) [--to=<新uuid>] [--dry-run] [--no-backup] —— 全量替换 session id
+    "reset-session-id": """cca reset-session-id (<会话id|前缀> | --all) [--to=<新uuid>] [--dry-run] [--no-backup] [--skip-live] —— 替换 session id
 
   把已停会话的旧 session id 原地换成新 UUID：
   - transcript、子代理 JSONL、各号 history.jsonl/.claude.json：只改 JSON 的 sessionId/session_id 等字段，
     对话正文不改（改正文会改 prompt 前缀，缓存就不命中了）
   - 各号 session-env/<id>、file-history/<id> 目录改名；删掉进程已不在的旧 sessions 登记
   - cca 的 sessions/<id>.json、inbox/<id>/、sideagents/.sync-<id>.beat、sideagent 状态和缓存全量换
+  - 插件 store（~/.claude/plugins/store/*.json）中 session:<sha256> 键和 sessionId 同步迁移，
+    translator 的译文/中文原文缓存不会丢
   --all：给共享池和各号目录里找到的全部会话一次换新（每条一个新 UUID，不能配 --to）
-  有会话或它名下的 sideagent 还在跑时拒绝；默认改写前备份到 ~/.claude-accounts/_session-backups/。
-  例: cca refresh-id 4bd0a614 --dry-run
-      cca refresh-id 4bd0a614                 # 随机生成新 UUID
-      cca refresh-id 4bd0a614 --to=<uuid>     # 指定新 UUID
-      cca refresh-id --all --dry-run          # 看全部会话会换多少文件
-      cca refresh-id --all                    # 全部会话一次换新 session id
+  --skip-live：和 --all 一起用，跳过仍有活进程的会话，只换已停会话
+  有会话或它名下的 sideagent 还在跑时拒绝（未加 --skip-live）；默认改写前备份到 ~/.claude-accounts/_session-backups/。
+  例: cca reset-session-id 4bd0a614 --dry-run
+      cca reset-session-id 4bd0a614                 # 随机生成新 UUID
+      cca reset-session-id 4bd0a614 --to=<uuid>     # 指定新 UUID
+      cca reset-session-id --all --dry-run          # 看全部会话会换多少文件
+      cca reset-session-id --all --skip-live        # 只换已停会话
+      cca reset-session-id --all                    # 全部会话一次换新 session id
 """,
     "model": """cca model [<号>] [--main <slug>] [--sub <slug>] [--opus/--sonnet/--haiku/--fable <slug>]
                 [--effort low|medium|high|xhigh] [--all] [--json]
