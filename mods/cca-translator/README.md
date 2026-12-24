@@ -33,7 +33,7 @@ proxy=<留空=跟随 CCA/Claude 环境代理；none=强制直连；URL=显式覆
 - **身份绑定**：输入通过 `session.append` 的 `e.uuid`（`door=prompt`）绑定到实际提交消息；回复通过 `requestId` / `firstBlockRenderId` / 文本 hash 匹配。并发 pending 输入按 FIFO 匹配，歧义时保留英文，不猜。
 - **持久化**：翻译结果按会话写入插件私有 `$.store`（版本化 CAS + 短暂防抖合并），完全退出重开后可恢复中文显示（包括 ESC 后的消息，只要在退出前已完成翻译）。超大历史按上限裁剪。
 - **显示切换**：`original` 显示原始 transcript 英文对话（用户消息=实际发送的英文译文，助手消息=英文原文）；`translated` 显示中文界面（用户消息=中文原文，助手消息=中文译文）。
-- **可见范围**：仅处理主循环（`agentId == null`）的 `UserMessage` / `AssistantMessage` 正文；thinking、工具结果、子代理消息不翻译。
+- **可见范围**：仅处理主循环（`agentId == null`）的 `UserMessage` / `AssistantMessage` 正文与 compaction summary；thinking、工具结果、子代理消息、`/btw` 内置 overlay 不翻译（`/btw` 不走 hooks/ui.render）。
 - **历史补译**：恢复会话或 rewind 后，尚未翻译的旧助手回复在可见时后台补译并写入缓存；已缓存的直接显示中文。
 - **Rewind 输入回填**：rewind 后引擎把 transcript 中的英文 prompt 放回输入框时，插件按缓存映射恢复当时的中文原文。
 - **宿主限制**：`/resume` 选择列表和 /rewind 菜单本身由 Claude Code 直接绘制，不走 Mods 的 `ui.render`，插件无法改写这些列表文字；只处理进入会话后的消息与回填输入。

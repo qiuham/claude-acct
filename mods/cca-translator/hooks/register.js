@@ -899,6 +899,11 @@ async function findOriginalForTranslatedInput($, ctx, text) {
   return originals.size === 1 ? [...originals][0] : ''
 }
 
+function looksLikeCompactionSummary(text) {
+  const head = String(text || '').trimStart()
+  return /^(?:This session is being continued from a previous conversation|The following is a summary of the conversation|Summary of the conversation so far)/i.test(head)
+}
+
 async function maybeRestorePromptText($, ctx) {
   if (!ctx.cfg.enabled) return false
   let text = ''
@@ -1145,6 +1150,13 @@ export function register(on, options = {}) {
     if (!ctx.cfg.enabled) return next(e)
     const s = await ensureSession($, ctx)
     if (!s) return next(e)
+    if (e.door === 'compaction' && e.message && e.uuid && typeof e.uuid === 'string') {
+      const texts = textBlocks(e.message.content).filter(t => t && t.trim())
+      if (texts.length) {
+        try { await ensureSession($, ctx) } catch { /* 忽略 */ }
+        if (ctx.cfg.enabled) scheduleHistoricalTranslation($, ctx, s, { uuid: e.uuid, text: texts.join('\n\n') })
+      }
+    }
     if (e.door === 'prompt' && e.message && e.message.type === 'user'
         && !e.message.isMeta && !e.isMeta && isUserOrigin(e.origin)
         && typeof e.uuid === 'string' && e.uuid) {
@@ -1244,6 +1256,16 @@ export function register(on, options = {}) {
       return next(e)
     }
     if (hasInputIdentity(s, e.requestId)) return next(e)
+    const summaryTranslation = lookupAssistantTranslation(s, e.requestId, keyHash)
+      || (() => {
+        const row = e.requestId ? s.rows.get(e.requestId) : null
+        if (row && row.blocks.length === 1) return row.blocks[0].translation || ''
+        return ''
+      })()
+    if (summaryTranslation) return next({ ...e, props: { ...e.props, text: summaryTranslation } })
+    if (e.requestId && looksLikeCompactionSummary(text) && !ctx.activeTurn && !ctx.turnFinishing) {
+      scheduleHistoricalTranslation($, ctx, s, { uuid: e.requestId, text })
+    }
     await ensureCrossIndex($, ctx)
     const cross = lookupCrossInput(ctx, e.requestId, keyHash)
     if (cross) {

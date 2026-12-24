@@ -87,4 +87,4 @@ cca translator test    [--profile 号] [--key-file 路径] [--proxy 地址|none]
 
 - 流式输出期间显示英文，turn 完成后变中文；极端强退且翻译尚未完成时该条显示英文。
 - 单 session 512 KB / 30 天 TTL；接近宿主 `$.store` 4 MiB 总上限时按 `updatedAt` 淘汰最旧非当前 session；仍写失败时仅降级内存。
-- 不翻译 thinking/工具结果/子代理消息；不支持 AskUserQuestion 结构化回译。
+- 不翻译 thinking/工具结果/子代理消息；支持 compaction summary（`session.append door=compaction` 翻译缓存，UserMessage 渲染替换中文）；`/btw` overlay 不经过 hooks/ui.render，无法翻译。

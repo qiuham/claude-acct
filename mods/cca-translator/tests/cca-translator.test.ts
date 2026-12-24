@@ -561,6 +561,32 @@ test('/cca translate 支持 on/off 与 original/translated 切换', async ($, on
   expect(await user.find({ type: 'Text', text: '请检查' })).toBeDefined()
 })
 
+test('compaction summary 也会翻译并显示中文', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  capturePrompt(on, [])
+  mockTranslate(on, calls, () => '摘要中文')
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const summary = 'This session is being continued from a previous conversation. Summary of earlier work.'
+  await $.session.append({
+    door: 'compaction',
+    origin: { kind: 'unclassified' },
+    uuid: 'sum-1',
+    message: { type: 'user', content: [{ type: 'text', text: summary }] },
+  })
+  await clock.advance(0)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'sum-1',
+    props: { text: summary, origin: { kind: 'unclassified' }, isExpanded: true },
+  })
+  expect(await ui.find({ type: 'Text', text: '摘要中文' })).toBeDefined()
+  expect(calls.length).toBe(1)
+})
+
 test('缺少 origin 的 prompt 不翻译不拦截', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []
