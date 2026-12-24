@@ -506,6 +506,56 @@ test('可见历史回复后台补译并持久化中文', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: '历史中文' })).toBeDefined()
 })
 
+test('/cca translate 支持 on/off 与 original/translated 切换', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  const submitted: string[] = []
+  capturePrompt(on, submitted)
+  mockTranslate(on, calls, (body) => ({ segments: body.segments?.map(s => ({ id: s.id, text: 'Please check' })) }))
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+
+  const off: any = await $.command.run({ command: 'cca', args: 'translate off' })
+  expect(off.text).toContain('关闭')
+  await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
+  expect(submitted[0]).toBe('请检查')
+  expect(calls.length).toBe(0)
+
+  const onRes: any = await $.command.run({ command: 'cca', args: 'translate on' })
+  expect(onRes.text).toContain('开启')
+  await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
+  expect(submitted[1]).toBe('Please check')
+  expect(calls.length).toBe(1)
+  await appendUser($, 'u-cmd', 'Please check')
+  const user = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'UserMessage', requestId: 'u-cmd',
+    props: { text: 'Please check', origin: { kind: 'composer' }, isExpanded: true },
+  })
+  expect(await user.find({ type: 'Text', text: '请检查' })).toBeDefined()
+
+  await $.turn.start({ text: 'hi', turnId: 't-cmd' })
+  await appendAssistant($, 'a-cmd', 'Original English reply')
+  await $.turn.complete({ answer: 'Original English reply', durationMs: 1, isAborted: false, turnId: 't-cmd', reason: 'answer' })
+  await clock.advance(0)
+  const reply = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'a-cmd',
+    props: { text: 'Original English reply', isFirstOfReply: true },
+  })
+  expect(await reply.find({ type: 'Text', text: 'Please check' })).toBeDefined()
+
+  await $.command.run({ command: 'cca', args: 'translate original' })
+  await reply.redraw({ text: 'Original English reply', isFirstOfReply: true })
+  expect(await reply.find({ type: 'Text', text: 'Original English reply' })).toBeDefined()
+
+  await $.command.run({ command: 'cca', args: 'translate translated' })
+  await reply.redraw({ text: 'Original English reply', isFirstOfReply: true })
+  expect(await reply.find({ type: 'Text', text: 'Please check' })).toBeDefined()
+})
+
 test('缺少 origin 的 prompt 不翻译不拦截', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []

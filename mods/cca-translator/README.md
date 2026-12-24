@@ -37,6 +37,23 @@ proxy=<留空=跟随 CCA/Claude 环境代理；none=强制直连；URL=显式覆
 - **Rewind 输入回填**：rewind 后引擎把 transcript 中的英文 prompt 放回输入框时，插件按缓存映射恢复当时的中文原文。
 - **宿主限制**：`/resume` 选择列表和 /rewind 菜单本身由 Claude Code 直接绘制，不走 Mods 的 `ui.render`，插件无法改写这些列表文字；只处理进入会话后的消息与回填输入。
 
+## 会话内命令
+
+安装并与面板插件一起使用时，命令挂在现有 `/cca` 下：
+
+```text
+/cca translate                 查看当前状态
+/cca translate on              开启翻译（写回插件 enabled）
+/cca translate off             关闭翻译
+/cca translate original        助手回复显示英文原文
+/cca translate translated      助手回复显示中文译文
+/cca translate status          查看状态
+/cca translate toggle          切换开关
+/cca translate display         切换原文/译文显示
+```
+
+没装面板插件时 translator 会兜底注册 `/cca`；装了面板则由面板统一分发 `translate` 子命令。
+
 ## 翻译桥
 
 `bridge/translator_bridge.py` 是独立标准库脚本，不 import cca，只做一次性调用：

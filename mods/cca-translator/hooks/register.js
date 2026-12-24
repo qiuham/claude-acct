@@ -274,6 +274,75 @@ function ensureSession($, ctx) {
   })()
 }
 
+async function loadDisplayPref($, ctx) {
+  if (ctx.prefsLoaded) return
+  if (ctx.prefsLoading) return ctx.prefsLoading
+  ctx.prefsLoading = (async () => {
+    try {
+      if (ctx.cfg.enabled) {
+        const value = await $.store.get('pref:display')
+        if (value === 'original' || value === 'translated') ctx.displayMode = value
+      }
+    } catch {
+      // 读不到偏好时保持默认译文显示
+    } finally {
+      ctx.prefsLoaded = true
+      ctx.prefsLoading = null
+    }
+  })()
+  return ctx.prefsLoading
+}
+
+async function saveDisplayPref($, ctx, mode) {
+  ctx.displayMode = mode
+  ctx.prefsLoaded = true
+  try { await $.store.set('pref:display', mode) } catch { /* 偏好持久化失败不影响本次会话 */ }
+}
+
+async function setEnabledRuntime($, ctx, enabled) {
+  ctx.cfg.enabled = enabled
+  let persisted = true
+  let note = ''
+  try {
+    const result = await $.config.set({ key: $.plugin.name + '.enabled', value: enabled })
+    if (result && result.deny) {
+      persisted = false
+      note = String(result.deny)
+    }
+  } catch {
+    persisted = false
+  }
+  try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+  return { persisted, note }
+}
+
+async function registerTranslateCommand($, ctx) {
+  if (ctx.commandRegistered) return
+  ctx.commandRegistered = true
+  try {
+    const list = await $.command.list()
+    if (Array.isArray(list) && list.some(one => String(one && one.name || '').toLowerCase() === 'cca')) return
+  } catch {
+    // 查不到列表时按未注册处理，尝试兜底注册
+  }
+  try {
+    await $.command.register({
+      name: 'cca',
+      description: 'cca：/cca translate on|off|original|translated|status',
+      argumentHint: 'translate on|off|original|translated|status',
+      immediate: true,
+    })
+  } catch {
+    // 已由面板插件注册或宿主不支持；/cca translate 仍由 command.run 钩子处理
+  }
+}
+
+function commandStatusText(ctx) {
+  const enabledText = ctx.cfg.enabled ? '开启' : '关闭'
+  const displayText = ctx.displayMode === 'original' ? '原文（助手英文）' : '译文（助手中文）'
+  return `翻译：${enabledText}；显示：${displayText}。用法：/cca translate on|off|original|translated|status|toggle|display`
+}
+
 function renderSession($, ctx) {
   return (async () => {
     const sid = await getSessionId($, ctx.currentSid)
@@ -285,6 +354,7 @@ function renderSession($, ctx) {
     const s = sessionState(ctx, sid)
     // 恢复会话/rewind 时历史消息可能在 session.start 之前就要渲染；
     // 这里等待一次本地 store 读取，保证第一帧就是中文，而不是等 invalidate 重绘。
+    await loadDisplayPref($, ctx)
     await loadSession($, ctx, s)
     return s
   })()
@@ -861,11 +931,62 @@ export function register(on, options = {}) {
     backfillTried: new Set(),
     rewindUntil: 0,
     turnFinishing: 0,
+    displayMode: 'translated',
+    prefsLoaded: false,
+    prefsLoading: null,
+    commandRegistered: false,
   }
 
   on('session.start', async ($, e, next) => {
     await ensureSession($, ctx)
+    await loadDisplayPref($, ctx)
+    await registerTranslateCommand($, ctx)
     return next(e)
+  })
+
+  on('command.run', { command: 'cca' }, async ($, e, next) => {
+    const rawArgs = String(e.args || '').trim()
+    const parts = rawArgs ? rawArgs.split(/\s+/) : []
+    if (!parts.length || parts[0].toLowerCase() !== 'translate') return next(e)
+    const arg = parts.slice(1).join(' ').trim().toLowerCase()
+    if (!arg || arg === 'status') {
+      return { text: commandStatusText(ctx), isTextDisplayOnly: true }
+    }
+    if (arg === 'on' || arg === 'enable' || arg === 'toggle') {
+      const enabled = arg === 'toggle' ? !ctx.cfg.enabled : true
+      const result = await setEnabledRuntime($, ctx, enabled)
+      return {
+        text: `翻译已${enabled ? '开启' : '关闭'}。${result.persisted ? '' : '配置未写入 settings，本次会话仍生效。'}${result.note ? ' ' + result.note : ''}`,
+        isTextDisplayOnly: true,
+      }
+    }
+    if (arg === 'off' || arg === 'disable') {
+      const result = await setEnabledRuntime($, ctx, false)
+      return {
+        text: `翻译已关闭。${result.persisted ? '' : '配置未写入 settings，本次会话仍生效。'}${result.note ? ' ' + result.note : ''}`,
+        isTextDisplayOnly: true,
+      }
+    }
+    if (arg === 'original' || arg === 'source' || arg === 'raw' || arg === 'en') {
+      await saveDisplayPref($, ctx, 'original')
+      try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+      return { text: '已切换为显示原文（助手英文）。', isTextDisplayOnly: true }
+    }
+    if (arg === 'translated' || arg === 'translation' || arg === 'zh') {
+      await saveDisplayPref($, ctx, 'translated')
+      try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+      return { text: '已切换为显示译文（助手中文）。', isTextDisplayOnly: true }
+    }
+    if (arg === 'display' || arg === 'toggle-display') {
+      const mode = ctx.displayMode === 'original' ? 'translated' : 'original'
+      await saveDisplayPref($, ctx, mode)
+      try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+      return { text: `已切换为显示${mode === 'original' ? '原文（助手英文）' : '译文（助手中文）'}。`, isTextDisplayOnly: true }
+    }
+    if (arg === 'help' || arg === '?') {
+      return { text: commandStatusText(ctx), isTextDisplayOnly: true }
+    }
+    return { text: `未知参数：${arg}。${commandStatusText(ctx)}`, isTextDisplayOnly: true }
   })
 
   on('session.load', async ($, e, next) => {
@@ -1073,6 +1194,7 @@ export function register(on, options = {}) {
 
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     if (!ctx.cfg.enabled) return next(e)
+    if (ctx.displayMode === 'original') return next(e)
     const text = typeof e.props?.text === 'string' ? e.props.text : ''
     if (!text.trim()) return next(e)
     const s = await renderSession($, ctx)

@@ -2503,8 +2503,8 @@ export function register(on) {
     try {
       await $.command.register({
         name: CCA_COMMAND,
-        description: 'cca：attach 挂上会话、handoff 本会话换号、stay 留在本号；不带参数弹菜单',
-        argumentHint: 'attach [第一句话] | handoff [号] | stay',
+        description: 'cca：attach 挂上会话、handoff 换号、stay 留下、translate 翻译；不带参数弹菜单',
+        argumentHint: 'attach [第一句话] | handoff [号] | stay | translate on|off|original|translated',
         immediate: true,
       })
     } catch {
@@ -2584,7 +2584,7 @@ export function register(on) {
   })
 
   // /cca（菜单、挂上）的列表面板
-  on('command.run', { command: CCA_COMMAND }, ($, e) => runCca($, e))
+  on('command.run', { command: CCA_COMMAND }, ($, e, next) => runCca($, e, next))
   // 敲 /cca a… 时补全列表里给出 attach
   on('prompt.autocomplete', async ($, e, next) => {
     const mine = ccaCompletions(e)

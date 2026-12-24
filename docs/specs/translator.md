@@ -66,6 +66,12 @@ Claude Code 会话（Mods API）
 - 总预算：插件子进程 20s，bridge 18s（SIGALRM 端到端 + 每段剩余时间）；不跟随重定向；`finish_reason` 非 stop/end_turn 视为 truncated；请求上限 24 段 / 60k 字符 / 4 MiB body；响应上限 4 MiB。
 - proxy 由 stdin JSON 传入，不进入 argv；默认 `inherit` 继承宿主/CCA 的 HTTP(S)_PROXY，`none` 显式直连，URL 显式代理。
 
+## 会话内命令
+
+- `/cca translate [status]`、`on|off|toggle`、`original|translated|display`；
+- 与 sideagents-panel 的 `/cca` 合并（不额外注册 /cca-translate）；translator 通过 `command.run {command:"cca"}` 处理 `translate` 子命令，非 translate 交给下一个 hook；未装面板时才兜底注册 `/cca`；
+- `on/off` 尝试通过 `$.config.set(<plugin>.enabled)` 写回设置，失败仍本次会话生效；`original/translated` 存到 `$.store` 的 `pref:display`，只影响助手回复（原文英文/译文中文），用户消息仍显示当时的中文原文。
+
 ## CLI
 
 ```bash

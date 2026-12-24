@@ -3,6 +3,7 @@
 //   /cca attach [--all] [第一句话]   挂上挑选框；后面跟的话在接上后作为第一句话发给它
 //   /cca handoff [号]   马上把本会话换号；不写号弹挑选框（第一行「自动」= 按额度挑）
 //   /cca stay           本会话留在本号
+//   /cca translate ...  交给 translator 插件处理开关和显示模式
 // 搬别的会话、看门狗不在面板里做，在终端用 cca handoff、cca watchdog。
 // 每个子命令的面板自己管自己（attach-picker.js），这里只分发。
 
@@ -26,6 +27,7 @@ export const SUBCOMMANDS = [
   { name: 'attach', title: '挂上', note: '把本机别的会话挂到这里的 sideagent 面板上' },
   { name: 'handoff', title: '换号', note: '马上把本会话换到别的号（选号，或自动按额度挑）' },
   { name: 'stay', title: '留下', note: '本会话留在这个号，额度到提醒点也不搬（撞墙照搬）' },
+  { name: 'translate', title: '翻译', note: '开关中英翻译，切换显示原文/译文（on|off|original|translated）' },
 ]
 
 // 换号 / 留下：交给 cca（它登记给常驻的 watchdog），把 cca 的回话原样显示
@@ -117,6 +119,9 @@ async function openSub($, name, args) {
       await openPicker($, { firstWords: args.trim() })
       return true
     }
+    case 'translate':
+      await $.ui.toast('用 /cca translate on|off|original|translated|status 控制翻译')
+      return true
     default:
       return false
   }
@@ -152,12 +157,20 @@ export async function openMenu($) {
 }
 
 // command.run 的入口：第一个词是子命令，其余原样交给它
-export async function runCca($, e) {
+export async function runCca($, e, next) {
   const args = String(e.args || '').trim()
   const [name, ...rest] = args.split(/\s+/)
   if (!name) {
     await openMenu($)
     return {}
+  }
+  if (name === 'translate') {
+    // 由 cca-translator 插件的 command.run 钩子接手；未安装时给提示
+    if (typeof next === 'function') {
+      const result = await next(e)
+      if (result && result.text) return result
+    }
+    return { text: '翻译插件未启用（用 cca translator install --profile <号> 安装）' }
   }
   if (name === 'handoff' && !rest.length) {
     await openHandoffPicker($)
