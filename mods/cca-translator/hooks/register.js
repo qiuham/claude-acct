@@ -340,7 +340,7 @@ async function registerTranslateCommand($, ctx) {
 function commandStatusText(ctx) {
   const enabledText = ctx.cfg.enabled ? '开启' : '关闭'
   const displayText = ctx.displayMode === 'original' ? '原文（原始英文对话）' : '译文（中文显示）'
-  return `翻译：${enabledText}；显示：${displayText}。用法：/cca translate on|off|en|zh|status|swap；快捷键：Ctrl+X T 切换显示，Ctrl+X O 开关翻译`
+  return `翻译：${enabledText}；显示：${displayText}。用法：/cca translate on|off|en|zh|status|swap；快捷键：F2/Alt+Z 切换显示，F4/Alt+X 开关翻译`
 }
 
 function renderSession($, ctx) {
@@ -1029,9 +1029,9 @@ export function register(on, options = {}) {
     return next(e)
   })
 
-  on('ui.key', { component: 'Prompt', key: 'ctrl+x t' }, ($, _, next) => {
+  on('ui.key', { component: 'Prompt', key: 'f2' }, ($, _, next) => {
     if (!ctx.cfg.enabled) {
-      try { $.ui.toast('翻译已关闭（Ctrl+X O 开启）') } catch { /* 无界面时忽略 */ }
+      try { $.ui.toast('翻译已关闭（F4 / Alt+X 开启）') } catch { /* 无界面时忽略 */ }
       return {}
     }
     const mode = ctx.displayMode === 'original' ? 'translated' : 'original'
@@ -1043,7 +1043,30 @@ export function register(on, options = {}) {
     return {}
   })
 
-  on('ui.key', { component: 'Prompt', key: 'ctrl+x o' }, ($, _, next) => {
+  on('ui.key', { component: 'Prompt', key: 'z', meta: true }, ($, _, next) => {
+    if (!ctx.cfg.enabled) {
+      try { $.ui.toast('翻译已关闭（F4 / Alt+X 开启）') } catch { /* 无界面时忽略 */ }
+      return {}
+    }
+    const mode = ctx.displayMode === 'original' ? 'translated' : 'original'
+    ctx.displayMode = mode
+    ctx.prefsLoaded = true
+    void $.store.set('pref:display', mode).catch(() => {})
+    try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+    try { $.ui.toast(mode === 'original' ? '显示：原文（原始英文）' : '显示：译文（中文）') } catch { /* 无界面时忽略 */ }
+    return {}
+  })
+
+  on('ui.key', { component: 'Prompt', key: 'f4' }, ($, _, next) => {
+    const enabled = !ctx.cfg.enabled
+    ctx.cfg.enabled = enabled
+    void $.config.set({ key: $.plugin.name + '.enabled', value: enabled }).catch(() => {})
+    try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+    try { $.ui.toast(enabled ? '翻译已开启' : '翻译已关闭') } catch { /* 无界面时忽略 */ }
+    return {}
+  })
+
+  on('ui.key', { component: 'Prompt', key: 'x', meta: true }, ($, _, next) => {
     const enabled = !ctx.cfg.enabled
     ctx.cfg.enabled = enabled
     void $.config.set({ key: $.plugin.name + '.enabled', value: enabled }).catch(() => {})
