@@ -2005,8 +2005,9 @@ export function register(on, options = {}) {
       translation = lookupCrossAssistant(ctx, e.requestId, sourceHash)
     }
     if (translation) return next({ ...e, props: { ...e.props, text: translation } })
-    if (!ctx.activeTurn && !ctx.turnFinishing && ctx.turnTimers.size === 0
-        && e.props?.onScreen !== null) {
+    const isSummary = e.props?.isSummary === true
+    if (e.props?.onScreen !== null && (isSummary
+        || (!ctx.activeTurn && !ctx.turnFinishing && ctx.turnTimers.size === 0))) {
       scheduleHistoricalTranslation($, ctx, s, { uuid: e.requestId || '', text })
     }
     return next(e)

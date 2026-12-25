@@ -767,7 +767,9 @@ test('summary 行也会补译中文（isSummary 且无 requestId）', async ($, 
   mockTranslate(on, calls, () => '摘要中文')
   drawText(on)
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't-summary' })
   const ui = await $.ui.mount({
     plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage',
     props: { text: 'All tests pass now and I will commit next.', isFirstOfReply: true, isSummary: true },

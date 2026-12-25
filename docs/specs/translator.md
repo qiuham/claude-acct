@@ -95,7 +95,7 @@ cca translator test    [--profile 号] [--key-file 路径] [--proxy 地址|none]
 ## 已知限制
 
 - 流式翻译按段（段落/句末标点）提交，首个中文有句界 + 翻译延迟；长回复的翻译并发/总耗时仍受 hook 预算限制，失败段回退英文并在 turn 完成后补译。极端强退且翻译尚未完成时该条显示英文。
-- `AssistantMessage` 的 `isSummary` 行（含无 requestId）也在可见时走历史补译并缓存到 `fallbackOutputs`。
+- `AssistantMessage` 的 `isSummary` 行（含无 requestId）在可见时立即走历史补译（不等待 turn 结束）并缓存到 `fallbackOutputs`。
 - 单 session 512 KB / 30 天 TTL；接近宿主 `$.store` 4 MiB 总上限时按 `updatedAt` 淘汰最旧非当前 session；仍写失败时仅降级内存。
 - 不翻译 thinking/工具结果/子代理消息；支持 compaction summary（`session.append door=compaction` 翻译缓存，UserMessage 渲染替换中文）；`/btw` overlay 不经过 hooks/ui.render，无法翻译。
 - 自动 `away_summary` recap 没有宿主 `ui.render` 组件（参见 anthropics/claude-code #102794、#115144）：可在写入时翻译，但已生成行的原文/译文不能动态切换；`/recap` 命令输出是 `CommandOutput`，可正常动态切换。
