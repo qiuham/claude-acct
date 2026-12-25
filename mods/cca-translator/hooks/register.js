@@ -34,7 +34,8 @@ const TOTAL_TRANSLATION_BUDGET_MS = 20_000
 const STREAM_SEGMENT_BUDGET_MS = 7000
 const STREAM_STEP_BUDGET_MS = 15_000
 const STREAM_MAX_CONSECUTIVE_FAILURES = 2
-const STREAM_MIN_SEGMENT_CHARS = 40
+const STREAM_FIRST_MIN_SEGMENT_CHARS = 20
+const STREAM_FOLLOWUP_MIN_SEGMENT_CHARS = 160
 const STREAM_TRANSLATE_CONCURRENCY = 2
 const STREAM_MAX_MAPPINGS = 100
 const STREAM_MAX_SEGMENT_CHARS = 600
@@ -354,6 +355,10 @@ function commandStatusText(ctx) {
 }
 
 function renderSession($, ctx) {
+  if (ctx.currentSid && ctx.prefsLoaded) {
+    const cached = ctx.sessions.get(ctx.currentSid)
+    if (cached && cached.loaded) return Promise.resolve(cached)
+  }
   return (async () => {
     const sid = await getSessionId($, ctx.currentSid)
     if (!sid) return null
@@ -841,7 +846,7 @@ function isListNumberPeriod(text, index) {
   return /^\s*(?:\d+|[A-Za-z])\.$/.test(prefix)
 }
 
-function splitStableStreamSegment(buffer, final) {
+function splitStableStreamSegment(buffer, final, minSentenceChars = STREAM_FIRST_MIN_SEGMENT_CHARS) {
   if (!buffer) return null
   // 先按段落分隔，其次按句末标点；代码围栏/行内代码未闭合时不切。
   let search = buffer.indexOf('\n\n')
@@ -855,7 +860,7 @@ function splitStableStreamSegment(buffer, final) {
   let match
   while ((match = sentence.exec(buffer))) {
     const end = match.index + match[0].length
-    if (end < STREAM_MIN_SEGMENT_CHARS) continue
+    if (end < minSentenceChars) continue
     if (isAbbreviationPeriod(buffer, match.index)) continue
     if (isListNumberPeriod(buffer, match.index)) continue
     if (canCutStreamPrefix(buffer, end)) return { segment: buffer.slice(0, end), rest: buffer.slice(end) }
@@ -909,23 +914,25 @@ function createStreamTranslator($, ctx) {
   let cancelled = false
   let failures = 0
   let usedMs = 0
+  let activeSince = 0
   const waiting = []
   const jobs = new Set()
   const settle = (job, result) => {
     if (job.settled) return
     job.resolve(result)
   }
+  const elapsedMs = () => usedMs + (activeSince ? Date.now() - activeSince : 0)
   const pump = () => {
     while (!cancelled && active < STREAM_TRANSLATE_CONCURRENCY && waiting.length) {
       const job = waiting.shift()
-      const remainingBudget = STREAM_STEP_BUDGET_MS - usedMs
+      const remainingBudget = STREAM_STEP_BUDGET_MS - elapsedMs()
       if (remainingBudget < 1200 || failures >= STREAM_MAX_CONSECUTIVE_FAILURES) {
         settle(job, { text: job.text, failed: true })
         continue
       }
+      if (active === 0) activeSince = Date.now()
       active += 1
       jobs.add(job)
-      const startedAt = Date.now()
       const budgetMs = Math.min(STREAM_SEGMENT_BUDGET_MS, remainingBudget)
       translateAll($, ctx, job.text, {
         target: 'zh-Hans',
@@ -935,17 +942,19 @@ function createStreamTranslator($, ctx) {
         noRepair: true,
       }).then(
         text => {
-          usedMs += Date.now() - startedAt
           failures = 0
           settle(job, { text, failed: false })
         },
         () => {
-          usedMs += Date.now() - startedAt
           failures += 1
           settle(job, { text: job.text, failed: true })
         },
       ).finally(() => {
         active -= 1
+        if (active === 0 && activeSince) {
+          usedMs += Date.now() - activeSince
+          activeSince = 0
+        }
         jobs.delete(job)
         pump()
       })
@@ -953,6 +962,10 @@ function createStreamTranslator($, ctx) {
   }
   return {
     translate(text) {
+      const built = buildTemplate(text)
+      if (!built.hasProse || !built.hasLatinProse) {
+        return Promise.resolve({ text, failed: false })
+      }
       return new Promise(resolve => {
         const job = {
           text,
@@ -1002,6 +1015,18 @@ function findStreamMappingIndex(ctx, text) {
     if (item && item.translated && normalizeForHash(item.translated) === norm) return i
   }
   return -1
+}
+
+function lookupStreamTranslation(ctx, text) {
+  if (!ctx || !Array.isArray(ctx.streamMappings) || !ctx.streamMappings.length || !text) return ''
+  const norm = normalizeForHash(text)
+  for (let i = ctx.streamMappings.length - 1; i >= 0; i--) {
+    const item = ctx.streamMappings[i]
+    if (!item || !item.translated) continue
+    if (item.original === text) return item.translated
+    if (norm && normalizeForHash(item.original) === norm) return item.translated
+  }
+  return ''
 }
 
 function applyStreamMappings(ctx, e) {
@@ -1771,13 +1796,14 @@ export function register(on, options = {}) {
     const blockFor = (index) => {
       let block = blocks.get(index)
       if (!block) {
-        block = { index, buf: '', mapping: null }
+        block = { index, buf: '', mapping: null, emitted: false }
         blocks.set(index, block)
       }
       return block
     }
     const enqueueSegment = (block, text) => {
       if (!text) return
+      block.emitted = true
       queue.push({
         kind: 'segment',
         index: block.index,
@@ -1821,7 +1847,8 @@ export function register(on, options = {}) {
             const block = blockFor(chunk.index)
             block.buf += chunk.text
             while (true) {
-              const cut = splitStableStreamSegment(block.buf, false)
+              const minChars = block.emitted ? STREAM_FOLLOWUP_MIN_SEGMENT_CHARS : STREAM_FIRST_MIN_SEGMENT_CHARS
+              const cut = splitStableStreamSegment(block.buf, false, minChars)
               if (!cut) break
               block.buf = cut.rest
               enqueueSegment(block, cut.segment)
@@ -2000,6 +2027,7 @@ export function register(on, options = {}) {
     if (!s || !s.loaded) return next(e)
     const sourceHash = hashNorm(text)
     let translation = lookupAssistantTranslation(s, e.requestId, sourceHash)
+    if (!translation) translation = lookupStreamTranslation(ctx, text)
     if (!translation && !hasAssistantIdentity(s, e.requestId, sourceHash)) {
       await ensureCrossIndex($, ctx)
       translation = lookupCrossAssistant(ctx, e.requestId, sourceHash)

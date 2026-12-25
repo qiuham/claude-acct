@@ -23,6 +23,7 @@ import json
 import os
 import signal
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -272,6 +273,66 @@ def _parse_segments(body: dict) -> list[dict]:
     return parsed
 
 
+def _translate_segments(segments, *, target, key, upstream, model, opener_proxy, proxy_configured, deadline):
+    """Translate multiple segments preserving order, up to 3 in parallel."""
+    results = [None] * len(segments)
+    errors = [None] * len(segments)
+    lock = threading.Lock()
+    next_index = 0
+    stop = False
+
+    def worker():
+        nonlocal next_index, stop
+        while True:
+            with lock:
+                if stop or next_index >= len(segments):
+                    return
+                index = next_index
+                next_index += 1
+            seg = segments[index]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                errors[index] = BridgeError("timeout")
+                with lock:
+                    stop = True
+                return
+            try:
+                opener = make_opener(opener_proxy)
+                results[index] = translate(
+                    seg["text"],
+                    target,
+                    key=key,
+                    upstream=upstream,
+                    model=model,
+                    opener=opener,
+                    timeout=remaining,
+                    previous_output=seg.get("previousOutput"),
+                    reason=seg.get("reason"),
+                    proxy_configured=proxy_configured,
+                )
+            except BaseException as exc:  # noqa: BLE001 - 交给主线程按原顺序抛出
+                errors[index] = exc
+                with lock:
+                    stop = True
+                return
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(3, len(segments)))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            thread.join(timeout=remaining)
+    if any(thread.is_alive() for thread in threads):
+        raise BridgeError("timeout")
+    for exc in errors:
+        if exc is not None:
+            if isinstance(exc, BridgeError):
+                raise exc
+            raise BridgeError("network")
+    return [{"id": segments[index]["id"], "text": results[index]} for index in range(len(segments))]
+
+
 def run_once(args: argparse.Namespace) -> int:
     """一次性模式：stdin JSON -> stdout JSON；不监听端口。"""
     try:
@@ -316,24 +377,17 @@ def run_once(args: argparse.Namespace) -> int:
     try:
         if "segments" in body:
             segments = _parse_segments(body)
-            results = []
-            for seg in segments:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0.05:
-                    raise BridgeError("timeout")
-                out = translate(
-                    seg["text"],
-                    target,
-                    key=key,
-                    upstream=args.upstream,
-                    model=args.model,
-                    opener=opener,
-                    timeout=remaining,
-                    previous_output=seg["previousOutput"],
-                    reason=seg["reason"],
-                    proxy_configured=proxy_configured,
-                )
-                results.append({"id": seg["id"], "text": out})
+            opener_proxy = proxy if proxy == "inherit" else (proxy or None)
+            results = _translate_segments(
+                segments,
+                target=target,
+                key=key,
+                upstream=args.upstream,
+                model=args.model,
+                opener_proxy=opener_proxy,
+                proxy_configured=proxy_configured,
+                deadline=deadline,
+            )
             output = json.dumps({"protocol": 1, "segments": results}, ensure_ascii=False) + "\n"
         else:
             text = body.get("text")

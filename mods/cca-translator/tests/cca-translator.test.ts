@@ -665,6 +665,12 @@ test('turn.step 流式翻译中文输出，同时 transcript 恢复英文', asyn
   for await (const chunk of stream) chunks.push(chunk)
   const translated = chunks.filter(c => c && c.kind === 'text').map(c => c.text).join('')
   expect(translated).toBe('你好世界。第二句。')
+  const preview = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'a-stream',
+    props: { text: 'Hello world, this is a long enough first sentence. Second sentence.', isFirstOfReply: true },
+  })
+  expect(await preview.find({ type: 'Text', text: '你好世界。第二句。' })).toBeDefined()
+  await preview.unmount()
   const appended: any = await $.session.append({
     door: 'response',
     origin: { kind: 'model', model: 'test' },
