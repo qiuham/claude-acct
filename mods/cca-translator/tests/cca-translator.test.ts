@@ -1105,6 +1105,47 @@ test('文件读取卡住时超时跳过上下文', async ($, on) => {
   expect(calls[0].body.instructions).toBeUndefined()
 })
 
+test('每轮回复翻译也读取最新 recap 与 AGENTS', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  const files = new Map<string, string>([
+    ['.claude/translator/AGENTS.md', 'Prompt instruction.'],
+    ['.claude/translator/recap.md', 'Round one recap.'],
+  ])
+  mockTranslate(on, calls, (body) => ({
+    segments: body.segments?.map(s => ({ id: s.id, text: body.target === 'en' ? 'Please check.' : '请检查。' })),
+  }))
+  capturePrompt(on, [])
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_$: any, e: any) => ({ text: e.answer }))
+  const normPath = (p: any) => {
+    const text = String(p || '')
+    const index = text.lastIndexOf('.claude/translator/')
+    return index >= 0 ? text.slice(index) : text
+  }
+  on('fs.read', (_$: any, e: any) => ({ value: files.get(normPath(e.path)) || '' }))
+  on('fs.write', (_$: any, e: any) => {
+    files.set(normPath(e.path), e.text)
+    return { value: undefined }
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
+  files.set('.claude/translator/AGENTS.md', 'Reply instruction.')
+  files.set('.claude/translator/recap.md', 'Round two recap.')
+  await $.turn.start({ text: 'hi', turnId: 't-reply' })
+  await appendAssistant($, 'a-reply', 'Reply text')
+  await $.turn.complete({ answer: 'Reply text', durationMs: 10, isAborted: false, turnId: 't-reply', reason: 'answer' })
+  await clock.advance(0)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const replyCall = calls.find(call => call.body.target === 'zh-Hans')
+  expect(replyCall).toBeDefined()
+  expect(replyCall?.body.context).toEqual(['Round two recap.'])
+  expect(replyCall?.body.instructions).toBe('Reply instruction.')
+})
+
 test('每次流式翻译都重新读取文件上下文', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []
