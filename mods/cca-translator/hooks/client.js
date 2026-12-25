@@ -116,7 +116,7 @@ export async function translateSegments($, cfg, { segments, target, purpose, tim
     segments,
   }
   if (!hasRepair && Array.isArray(context) && context.length) request.context = context
-  if (typeof instructions === 'string' && instructions.trim()) request.instructions = instructions
+  if (!hasRepair && typeof instructions === 'string' && instructions.trim()) request.instructions = instructions
   let out
   try {
     out = await $.process.run(argv, {

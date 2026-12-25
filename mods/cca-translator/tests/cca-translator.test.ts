@@ -905,6 +905,9 @@ test('recap 文件作为有界上下文每次翻译读取，repair 不携带 con
     },
   })
   expect(files.get('.claude/translator/recap.md')).toBe('Project uses the streaming hook in register.js.\n')
+  expect(calls.length).toBeGreaterThanOrEqual(1)
+  expect(calls[0].body.context).toBeUndefined()
+  expect(calls[0].body.instructions).toBe('Use concise engineering terminology.')
   calls.length = 0
   readPaths.length = 0
   const submitted: any = await $.prompt.submit({
@@ -919,6 +922,7 @@ test('recap 文件作为有界上下文每次翻译读取，repair 不携带 con
   expect(readPaths.length).toBeGreaterThanOrEqual(2)
   expect(calls[1].body.segments?.[0]?.previousOutput).toBeDefined()
   expect(calls[1].body.context).toBeUndefined()
+  expect(calls[1].body.instructions).toBeUndefined()
   await $.session.end({} as any)
   calls.length = 0
   readPaths.length = 0
@@ -928,6 +932,94 @@ test('recap 文件作为有界上下文每次翻译读取，repair 不携带 con
   expect(calls[0].body.instructions).toBe('Use concise engineering terminology.')
   expect(readPaths).toContain('.claude/translator/AGENTS.md')
   expect(readPaths).toContain('.claude/translator/recap.md')
+})
+
+test('文件上下文每次翻译重新读取，修改后立即生效', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  const files = new Map<string, string>([
+    ['.claude/translator/AGENTS.md', 'First instruction.'],
+    ['.claude/translator/recap.md', 'First recap.'],
+  ])
+  mockTranslate(on, calls, () => ({ segments: [{ id: 's0', text: 'Please check.' }] }))
+  capturePrompt(on, [])
+  const normPath = (p: any) => {
+    const text = String(p || '')
+    const index = text.lastIndexOf('.claude/translator/')
+    return index >= 0 ? text.slice(index) : text
+  }
+  on('fs.read', (_$: any, e: any) => ({ value: files.get(normPath(e.path)) || '' }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: '请检查一', origin: { kind: 'composer' }, asUser: true })
+  files.set('.claude/translator/AGENTS.md', 'Second instruction.')
+  files.set('.claude/translator/recap.md', 'Second recap.')
+  await $.prompt.submit({ text: '请检查二', origin: { kind: 'composer' }, asUser: true })
+  expect(calls.length).toBe(2)
+  expect(calls[0].body.instructions).toBe('First instruction.')
+  expect(calls[0].body.context).toEqual(['First recap.'])
+  expect(calls[1].body.instructions).toBe('Second instruction.')
+  expect(calls[1].body.context).toEqual(['Second recap.'])
+})
+
+test('上下文导致 bad_response 时去掉 context 和 instructions 重试一次', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  const files = new Map<string, string>([
+    ['.claude/translator/AGENTS.md', 'Use concise terms.'],
+    ['.claude/translator/recap.md', 'Rolling recap.'],
+  ])
+  mockTranslate(on, calls, (_body, index) => index === 0
+    ? { code: 'bad_response' }
+    : { segments: [{ id: 's0', text: 'Please check.' }] })
+  capturePrompt(on, [])
+  const normPath = (p: any) => {
+    const text = String(p || '')
+    const index = text.lastIndexOf('.claude/translator/')
+    return index >= 0 ? text.slice(index) : text
+  }
+  on('fs.read', (_$: any, e: any) => ({ value: files.get(normPath(e.path)) || '' }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const result: any = await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
+  expect(result.text).toBe('Please check.')
+  expect(calls.length).toBe(2)
+  expect(calls[0].body.context).toEqual(['Rolling recap.'])
+  expect(calls[0].body.instructions).toBe('Use concise terms.')
+  expect(calls[1].body.context).toBeUndefined()
+  expect(calls[1].body.instructions).toBeUndefined()
+})
+
+test('翻译关闭时 away_summary 仍写入滚动 recap 文件', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  const files = new Map<string, string>()
+  mockTranslate(on, calls, () => ({ code: 'bad_response' }))
+  const normPath = (p: any) => {
+    const text = String(p || '')
+    const index = text.lastIndexOf('.claude/translator/')
+    return index >= 0 ? text.slice(index) : text
+  }
+  on('fs.read', (_$: any, e: any) => ({ value: files.get(normPath(e.path)) || '' }))
+  on('fs.write', (_$: any, e: any) => {
+    files.set(normPath(e.path), e.text)
+    return { value: undefined }
+  })
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'cca', args: 'translate off' })
+  await $.session.append({
+    door: 'notice',
+    origin: { kind: 'engine' },
+    uuid: 'recap-off',
+    message: {
+      type: 'system',
+      name: 'away_summary',
+      content: [{ type: 'text', text: 'Recap written while translation is disabled.' }],
+    },
+  })
+  expect(files.get('.claude/translator/recap.md')).toBe('Recap written while translation is disabled.\n')
+  expect(calls.length).toBe(0)
 })
 
 test('每次流式翻译都读取文件上下文', async ($, on) => {

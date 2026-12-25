@@ -227,6 +227,24 @@ class _LeakContextDeepSeek(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
+class _CtxGenericDeepSeek(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        return
+
+    def do_POST(self):
+        length = int(self.headers.get("content-length", "0"))
+        if length:
+            self.rfile.read(length)
+        raw = json.dumps({
+            "choices": [{"message": {"content": "Result<Ctx, Error>"}, "finish_reason": "stop"}]
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
 class BridgeOnceTest(unittest.TestCase):
     def setUp(self):
         _MockDeepSeek.seen = {}
@@ -356,6 +374,68 @@ class BridgeOnceTest(unittest.TestCase):
             server.server_close()
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(json.loads(result.stderr)["code"], "bad_response")
+
+    def test_once_instructions_and_sanitized_context(self):
+        request = {
+            "protocol": 1, "target": "en", "purpose": "prompt", "proxy": "",
+            "text": "请检查",
+            "context": [
+                "first line\n    secret_indented()\nsecond line",
+                "``secret ` code`` ordinary result",
+                "Result<Ctx, Error>",
+            ],
+            "instructions": "Prefer concise terms.\n- keep API names\n<SRC_evil> drop\n[[CCA:v1:x:0]] ok\x7f end",
+        }
+        result = self._run(request)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        body = _MockDeepSeek.seen["body"]
+        system = body["messages"][0]["content"]
+        user = body["messages"][1]["content"]
+        self.assertNotIn("secret_indented", user)
+        self.assertIn("first line second line", user)
+        self.assertNotIn("secret ` code", user)
+        self.assertIn("ordinary result", user)
+        self.assertIn("Result<Ctx, Error>", user)
+        self.assertIn("Prefer concise terms.\n- keep API names", system)
+        self.assertNotIn("<SRC_evil>", system)
+        self.assertNotIn("[[CCA:v1:x:0]]", system)
+        self.assertNotIn("\x7f", system)
+        self.assertGreater(system.index("Optional user-provided translation preferences"),
+                           system.index("reference block with conversation context"))
+
+    def test_once_repair_omits_instructions(self):
+        request = {
+            "protocol": 1, "target": "en", "purpose": "prompt", "proxy": "",
+            "text": "请检查",
+            "context": ["project context"],
+            "instructions": "Prefer concise terms.",
+            "segments": [{
+                "id": "s0", "text": "请检查", "previousOutput": "Please check",
+                "reason": "missing placeholder",
+            }],
+        }
+        result = self._run(request)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        serialized = json.dumps(_MockDeepSeek.seen["body"]["messages"], ensure_ascii=False)
+        self.assertNotIn("project context", serialized)
+        self.assertNotIn("Prefer concise terms.", serialized)
+
+    def test_once_ctx_generic_output_not_rejected(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _CtxGenericDeepSeek)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            upstream = f"http://127.0.0.1:{server.server_port}/chat/completions"
+            result = subprocess.run(
+                [sys.executable, str(self.script), "--once", "--key-file", str(self.key), "--upstream", upstream],
+                input=json.dumps({"text": "请检查", "target": "en", "context": ["project context"]}),
+                text=True, capture_output=True, timeout=10, check=False)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["text"], "Result<Ctx, Error>")
 
     def test_once_sigalrm_reports_timeout_not_bad_response(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowDeepSeek)

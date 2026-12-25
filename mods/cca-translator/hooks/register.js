@@ -102,22 +102,27 @@ function textBlocks(content) {
 }
 
 function sanitizeRecapContextText(text, maxChars) {
-  let value = String(text || '')
-  value = value.replace(/```[\s\S]*?(?:```|$)/g, ' ').replace(/~~~[\s\S]*?(?:~~~|$)/g, ' ')
-  value = value.replace(/`[^`\n]*`/g, ' ')
+  let value = String(text || '').replace(/\r\n?/g, '\n')
+  value = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+  value = value.replace(/(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\1[`~]*|(?![\s\S]))/g, ' ')
+  value = value.replace(/(`+)(?:(?!\1)[^\n])*?\1/g, ' ')
   value = value.replace(/^(?: {4}|\t).*$/gm, ' ')
   value = value.replace(/\[\[CCA[^\]]*\]\]/gi, ' ')
-  value = value.replace(/<\/?(?:SRC|CTX)[^>\n]{0,120}>/gi, ' ')
-  value = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+  value = value.replace(/<\/?(?:SRC|CTX)(?:_[^>\n]{0,120}|[0-9A-Fa-f]{1,120})>/gi, ' ')
+  if (/\[\[CCA|<\/?(?:SRC|CTX)(?:_|[0-9A-Fa-f])/i.test(value)) return ''
   value = value.replace(/\s+/g, ' ').trim()
   if (maxChars > 0 && value.length > maxChars) value = value.slice(0, maxChars).trim()
   return value
 }
 
 function sanitizeInstructionsText(text) {
-  let value = String(text || '')
+  let value = String(text || '').replace(/\r\n?/g, '\n')
   value = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
-  value = value.replace(/\s+/g, ' ').trim()
+  value = value.replace(/\[\[CCA[^\]]*\]\]/gi, ' ')
+  value = value.replace(/<\/?(?:SRC|CTX)(?:_[^>\n]{0,120}|[0-9A-Fa-f]{1,120})>/gi, ' ')
+  value = value.replace(/\[\[CCA[^\n]*|<\/?(?:SRC|CTX)(?:_|[0-9A-Fa-f])[^\n]*/gi, ' ')
+  value = value.split('\n').map(line => line.replace(/[ \t]+/g, ' ').trim()).join('\n')
+  value = value.replace(/\n{3,}/g, '\n\n').trim()
   if (value.length > TRANSLATOR_INSTRUCTIONS_MAX_CHARS) value = value.slice(0, TRANSLATOR_INSTRUCTIONS_MAX_CHARS).trim()
   return value
 }
@@ -167,7 +172,6 @@ function emptySession(sid) {
     inputs: new Map(),
     rows: new Map(),
     fallbackOutputs: new Map(),
-    recentRecap: '',
     saveTimer: null,
     saving: Promise.resolve(),
     dirty: false,
@@ -766,13 +770,6 @@ function lookupCrossAssistant(ctx, requestId, sourceHash) {
 }
 
 async function translateAll($, ctx, source, { target, purpose, requireEnglish, budgetMs, noRepair, context, instructions }) {
-  let fileInstructions = instructions
-  let fileContext = context
-  if (fileInstructions === undefined && fileContext === undefined) {
-    const loaded = await loadTranslationFileContext($, purpose, source)
-    fileInstructions = loaded.instructions
-    fileContext = loaded.context
-  }
   const deadlineAt = Date.now() + (budgetMs || TOTAL_TRANSLATION_BUDGET_MS)
   const chunks = splitTextSegments(source, MAX_SEGMENT_CHARS)
   const prepared = []
@@ -802,17 +799,26 @@ async function translateAll($, ctx, source, { target, purpose, requireEnglish, b
   const toTranslate = prepared.filter(p => p.kind === 'trans')
   if (!toTranslate.length) return requireEnglish ? normalizeFullwidth(source) : source
 
-  const send = (segments, useContext = true) => {
+  let fileInstructions = instructions
+  let fileContext = context
+  if (fileInstructions === undefined || fileContext === undefined) {
+    const loaded = await loadTranslationFileContext($, purpose, source)
+    if (fileInstructions === undefined) fileInstructions = loaded.instructions
+    if (fileContext === undefined) fileContext = loaded.context
+  }
+
+  const send = (segments, useExtras = true) => {
     const timeoutMs = deadlineAt - Date.now()
     if (timeoutMs < 1200) return Promise.reject(new TranslateError('timeout', 0))
     const hasRepair = Array.isArray(segments) && segments.some(seg => seg && seg.previousOutput !== undefined)
+    const allowExtras = !hasRepair && useExtras
     return translateSegments($, ctx.cfg, {
       segments,
       target,
       purpose,
       timeoutMs,
-      context: hasRepair || !useContext ? undefined : fileContext,
-      instructions: fileInstructions,
+      context: allowExtras ? fileContext : undefined,
+      instructions: allowExtras ? fileInstructions : undefined,
     })
   }
 
@@ -821,7 +827,8 @@ async function translateAll($, ctx, source, { target, purpose, requireEnglish, b
   try {
     first = await send(toTranslate.map(item => ({ id: item.id, text: item.built.template })))
   } catch (err) {
-    if (fileContext && fileContext.length && err instanceof TranslateError && err.code === 'bad_response') {
+    const hasExtras = (fileContext && fileContext.length) || fileInstructions
+    if (hasExtras && err instanceof TranslateError && err.code === 'bad_response') {
       first = await send(toTranslate.map(item => ({ id: item.id, text: item.built.template })), false)
     } else {
       throw err
@@ -1301,6 +1308,7 @@ function looksLikeCompactionSummary(text) {
 
 function isRecapNotice(e) {
   if (!e || !e.message || e.message.type !== 'system') return false
+  if (e.agentId !== undefined && e.agentId !== null) return false
   const name = e.message.name || e.message.subtype || ''
   return name === 'away_summary' || name === 'post_turn_summary'
 }
@@ -1319,6 +1327,7 @@ async function translateRecapNotice($, ctx, e) {
           target: 'zh-Hans',
           purpose: 'reply',
           requireEnglish: false,
+          context: [],
         })
         if (translated && translated.trim() && translated !== block.text) {
           content.push({ ...block, text: translated })
@@ -1610,7 +1619,6 @@ export function register(on, options = {}) {
   on('session.load', async ($, e, next) => {
     ctx.currentSid = ''
     ctx.partialPreviews.clear()
-    for (const sess of ctx.sessions.values()) sess.recentRecap = ''
     if (Array.isArray(e.messages)) ctx.rewindUntil = Date.now() + 10_000
     ctx.streamMappings = []
     ctx.crossLoaded = false
@@ -1779,6 +1787,10 @@ export function register(on, options = {}) {
   })
 
   on('session.append', async ($, e, next) => {
+    if (isRecapNotice(e)) {
+      const recapTexts = textBlocks(e.message.content).filter(t => t && t.trim())
+      if (recapTexts.length) await writeRollingRecap($, recapTexts.join('\n'))
+    }
     const hasMappings = ctx.streamMappings.length > 0
     if (!ctx.cfg.enabled && !hasMappings) return next(e)
     let s = null
@@ -1789,8 +1801,6 @@ export function register(on, options = {}) {
     if (!ctx.cfg.enabled) return next(ev)
     if (!s) return next(ev)
     if (isRecapNotice(ev)) {
-      const texts = textBlocks(ev.message.content).filter(t => t && t.trim())
-      if (texts.length) await writeRollingRecap($, texts.join('\n'))
       const rewritten = await translateRecapNotice($, ctx, ev)
       if (rewritten) return next(rewritten)
     }
@@ -2185,7 +2195,6 @@ export function register(on, options = {}) {
   on('session.end', async ($, e, next) => {
     ctx.currentSid = ''
     ctx.partialPreviews.clear()
-    for (const sess of ctx.sessions.values()) sess.recentRecap = ''
     ctx.streamMappings = []
     ctx.activeTurn = null
     ctx.pendingInputs = []
