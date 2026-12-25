@@ -7,6 +7,7 @@ type Body = {
   purpose: string
   proxy?: string
   context?: string[]
+  instructions?: string
   segments?: { id: string; text: string; previousOutput?: string; reason?: string }[]
 }
 
@@ -858,10 +859,12 @@ test('session.end 后 renderSession 重新读取新 session id', async ($, on) =
   await ui2.unmount()
 })
 
-test('recap 作为有界上下文注入翻译，repair/session.end 不携带', async ($, on) => {
+test('recap 文件作为有界上下文每次翻译读取，repair 不携带 context', async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []
+  const files = new Map<string, string>()
+  const readPaths: string[] = []
   mockTranslate(on, calls, (body, index) => {
     const text = body.segments?.[0]?.text || ''
     if (text.includes('Project uses')) return '项目摘要'
@@ -874,8 +877,23 @@ test('recap 作为有界上下文注入翻译，repair/session.end 不携带', a
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   on('session.end', () => ({ sessionId: 's-ctx' }))
   on('session.id', () => ({ value: 's-ctx' }))
+  const normPath = (p: any) => {
+    const text = String(p || '')
+    const index = text.lastIndexOf('.claude/translator/')
+    return index >= 0 ? text.slice(index) : text
+  }
+  on('fs.read', (_$: any, e: any) => {
+    const key = normPath(e.path)
+    readPaths.push(key)
+    return { value: files.get(key) || '' }
+  })
+  on('fs.write', (_$: any, e: any) => {
+    files.set(normPath(e.path), e.text)
+    return { value: undefined }
+  })
   capturePrompt(on, [])
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  files.set('.claude/translator/AGENTS.md', 'Use concise engineering terminology.')
   await $.session.append({
     door: 'notice',
     origin: { kind: 'engine' },
@@ -886,7 +904,9 @@ test('recap 作为有界上下文注入翻译，repair/session.end 不携带', a
       content: [{ type: 'text', text: 'Project uses the streaming hook in register.js. ```js\nsecret()\n``` [[CCA:v1:abc:0]]' }],
     },
   })
+  expect(files.get('.claude/translator/recap.md')).toBe('Project uses the streaming hook in register.js.\n')
   calls.length = 0
+  readPaths.length = 0
   const submitted: any = await $.prompt.submit({
     text: '请检查 /tmp/a.py',
     origin: { kind: 'composer' },
@@ -895,13 +915,61 @@ test('recap 作为有界上下文注入翻译，repair/session.end 不携带', a
   expect(submitted.text).toBe('Please check /tmp/a.py')
   expect(calls.length).toBe(2)
   expect(calls[0].body.context).toEqual(['Project uses the streaming hook in register.js.'])
+  expect(calls[0].body.instructions).toBe('Use concise engineering terminology.')
+  expect(readPaths.length).toBeGreaterThanOrEqual(2)
   expect(calls[1].body.segments?.[0]?.previousOutput).toBeDefined()
   expect(calls[1].body.context).toBeUndefined()
   await $.session.end({} as any)
   calls.length = 0
+  readPaths.length = 0
   await $.prompt.submit({ text: '再检查', origin: { kind: 'composer' }, asUser: true })
   expect(calls.length).toBeGreaterThan(0)
-  expect((calls[0].body as any).context).toBeUndefined()
+  expect(calls[0].body.context).toEqual(['Project uses the streaming hook in register.js.'])
+  expect(calls[0].body.instructions).toBe('Use concise engineering terminology.')
+  expect(readPaths).toContain('.claude/translator/AGENTS.md')
+  expect(readPaths).toContain('.claude/translator/recap.md')
+})
+
+test('每次流式翻译都读取文件上下文', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  const files = new Map<string, string>([
+    ['.claude/translator/AGENTS.md', 'Keep API names in English.'],
+    ['.claude/translator/recap.md', 'Current rolling recap: refactoring the streaming hook.'],
+  ])
+  const readPaths: string[] = []
+  mockTranslate(on, calls, (body) => ({
+    segments: body.segments?.map(s => ({ id: s.id, text: s.text.includes('Second') ? '第二句。' : '第一句中文。' })),
+  }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  const normPath = (p: any) => {
+    const text = String(p || '')
+    const index = text.lastIndexOf('.claude/translator/')
+    return index >= 0 ? text.slice(index) : text
+  }
+  on('fs.read', (_$: any, e: any) => {
+    const key = normPath(e.path)
+    readPaths.push(key)
+    return { value: files.get(key) || '' }
+  })
+  on('turn.step', async function* ($: any, e: any) {
+    yield { kind: 'text', index: 0, text: 'First long sentence that should be translated on its own. ' }
+    yield { kind: 'text', index: 0, text: 'Second sentence that should also be translated. ' }
+    yield { kind: 'text', index: 0, text: 'Third final sentence for the stream test.' }
+    return { turnId: e.turnId, index: e.index, answer: 'done', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't-file' })
+  const stream = $.turn.step({ turnId: 't-file', index: 0, model: 'test', messageCount: 1 })
+  for await (const _chunk of stream) { /* drain */ }
+  expect(calls.length).toBeGreaterThanOrEqual(2)
+  for (const call of calls) {
+    expect(call.body.instructions).toBe('Keep API names in English.')
+    expect(call.body.context).toEqual(['Current rolling recap: refactoring the streaming hook.'])
+  }
+  expect(readPaths.filter(p => p === '.claude/translator/AGENTS.md').length).toBeGreaterThanOrEqual(calls.length)
+  expect(readPaths.filter(p => p === '.claude/translator/recap.md').length).toBeGreaterThanOrEqual(calls.length)
 })
 
 test('/cca btw 在 Pane 中翻译显示，不返回 transcript 文本', async ($, on) => {

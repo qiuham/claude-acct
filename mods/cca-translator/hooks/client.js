@@ -98,7 +98,7 @@ function parseResponse(stdout) {
   throw new TranslateError('bad_response', 0)
 }
 
-export async function translateSegments($, cfg, { segments, target, purpose, timeoutMs, context }) {
+export async function translateSegments($, cfg, { segments, target, purpose, timeoutMs, context, instructions }) {
   const remaining = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : DEFAULT_TIMEOUT_MS
   if (remaining < 1200) throw new TranslateError('timeout', 0)
   const processTimeout = Math.min(DEFAULT_TIMEOUT_MS, Math.max(1200, Math.floor(remaining)))
@@ -116,6 +116,7 @@ export async function translateSegments($, cfg, { segments, target, purpose, tim
     segments,
   }
   if (!hasRepair && Array.isArray(context) && context.length) request.context = context
+  if (typeof instructions === 'string' && instructions.trim()) request.instructions = instructions
   let out
   try {
     out = await $.process.run(argv, {

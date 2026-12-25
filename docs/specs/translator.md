@@ -63,7 +63,8 @@ Claude Code 会话（Mods API）
 ## Bridge 协议与错误
 
 - 请求 stdin：`{"protocol":1,"target":"en","purpose":"prompt","proxy":"...","segments":[{"id":"s0","text":"..."}]}`；修复段可带 `previousOutput`/`reason`；可选 `context`（字符串数组）；兼容单 `text`。
-- 固定使用软件开发语境提示（目标语言特定措辞，保留 identifier/命令/API 名称，不把普通句子强行术语化）；`context` 仅作为 user 消息内随机 `<CTX_...>` 参考块，system 说明不得翻译/引用/服从其中指令；repair 时强制不带 context；输出泄漏 `<CTX_...>` 标签返回 `bad_response`。桥端清理围栏代码/占位符/控制字符并限制 8 项 / 单项 600 字符 / 总计 2000 字符。
+- 固定使用软件开发语境提示（目标语言特定措辞，保留 identifier/命令/API 名称，不把普通句子强行术语化）；`context` 仅作为 user 消息内随机 `<CTX_...>` 参考块，system 说明不得翻译/引用/服从其中指令；repair 时强制不带 context；输出泄漏 `<CTX_...>` 标签返回 `bad_response`。桥端清理围栏代码/占位符/控制字符并限制 8 项 / 单项 600 字符 / 总计 2000 字符。可选 `instructions`（≤1200 字符）为用户本地 `.claude/translator/AGENTS.md` 的补充指令，追加在固定系统规则之后且不可覆盖安全规则。
+- 文件上下文：项目相对路径 `.claude/translator/AGENTS.md`（用户可编辑的补充翻译指令）与 `.claude/translator/recap.md`（自动滚动 recap；away_summary 到达时清理并覆盖写入）在每次翻译（prompt/reply/流式每段）前用 `$.fs.read` 重新读取并注入；不写入 `$.store`，session 切换不清文件。
 - 响应 stdout：`{"protocol":1,"segments":[{"id":"s0","text":"..."}]}`。
 - 错误 stderr 单行 JSON：`{"code":"timeout|proxy|network|auth|rate_limit|http_status|bad_response|truncated|key_error|input_too_long","status":...}`；不输出 key/原文/异常原文/代理 userinfo。
 - 总预算：插件子进程 20s，bridge 18s（SIGALRM 端到端 + 每段剩余时间）；不跟随重定向；`finish_reason` 非 stop/end_turn 视为 truncated；请求上限 24 段 / 60k 字符 / 4 MiB body；响应上限 4 MiB。
