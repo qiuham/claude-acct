@@ -278,56 +278,62 @@ def _translate_segments(segments, *, target, key, upstream, model, opener_proxy,
     results = [None] * len(segments)
     errors = [None] * len(segments)
     lock = threading.Lock()
-    error_event = threading.Event()
+    wake = threading.Event()
     next_index = 0
     stop = False
+    worker_count = min(3, len(segments))
+    active_workers = [worker_count]
 
     def worker():
         nonlocal next_index, stop
-        while True:
-            with lock:
-                if stop or next_index >= len(segments):
+        try:
+            while True:
+                with lock:
+                    if stop or next_index >= len(segments):
+                        return
+                    index = next_index
+                    next_index += 1
+                seg = segments[index]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.05:
+                    errors[index] = BridgeError("timeout")
+                    with lock:
+                        stop = True
+                    wake.set()
                     return
-                index = next_index
-                next_index += 1
-            seg = segments[index]
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.05:
-                errors[index] = BridgeError("timeout")
-                with lock:
-                    stop = True
-                error_event.set()
-                return
-            try:
-                opener = make_opener(opener_proxy)
-                results[index] = translate(
-                    seg["text"],
-                    target,
-                    key=key,
-                    upstream=upstream,
-                    model=model,
-                    opener=opener,
-                    timeout=remaining,
-                    previous_output=seg.get("previousOutput"),
-                    reason=seg.get("reason"),
-                    proxy_configured=proxy_configured,
-                )
-            except BaseException as exc:  # noqa: BLE001 - 交给主线程按原顺序抛出
-                errors[index] = exc
-                with lock:
-                    stop = True
-                error_event.set()
-                return
+                try:
+                    opener = make_opener(opener_proxy)
+                    results[index] = translate(
+                        seg["text"],
+                        target,
+                        key=key,
+                        upstream=upstream,
+                        model=model,
+                        opener=opener,
+                        timeout=remaining,
+                        previous_output=seg.get("previousOutput"),
+                        reason=seg.get("reason"),
+                        proxy_configured=proxy_configured,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - 交给主线程按原顺序抛出
+                    errors[index] = exc
+                    with lock:
+                        stop = True
+                    wake.set()
+                    return
+        finally:
+            with lock:
+                active_workers[0] -= 1
+                if active_workers[0] <= 0:
+                    wake.set()
 
-    threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(3, len(segments)))]
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(worker_count)]
     for thread in threads:
         thread.start()
     while time.monotonic() < deadline:
-        if error_event.is_set():
+        if any(exc is not None for exc in errors) or active_workers[0] <= 0:
             break
-        if all(not thread.is_alive() for thread in threads):
-            break
-        error_event.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
+        wake.wait(timeout=max(0.0, deadline - time.monotonic()))
     for exc in errors:
         if exc is not None:
             if isinstance(exc, BridgeError):
