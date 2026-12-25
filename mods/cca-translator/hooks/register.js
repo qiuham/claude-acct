@@ -365,12 +365,11 @@ function ensureSession($, ctx) {
 async function loadDisplayPref($, ctx) {
   if (ctx.prefsLoaded) return
   if (ctx.prefsLoading) return ctx.prefsLoading
+  if (!ctx.cfg.enabled) return
   ctx.prefsLoading = (async () => {
     try {
-      if (ctx.cfg.enabled) {
-        const value = await $.store.get('pref:display')
-        if (value === 'original' || value === 'translated') ctx.displayMode = value
-      }
+      const value = await $.store.get('pref:display')
+      if (value === 'original' || value === 'translated') ctx.displayMode = value
     } catch {
       // 读不到偏好时保持默认译文显示
     } finally {

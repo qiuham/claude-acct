@@ -1029,7 +1029,7 @@ test('翻译关闭时 away_summary 仍更新内存 recap，重新开启后注入
   expect(calls[0].body.context).toEqual(['Recap updated while translation is disabled.'])
 })
 
-test('翻译关闭期间收到 away_summary 后开启仍能加载已持久化缓存', async ($, on) => {
+test('翻译关闭期间收到 away_summary 后开启仍能加载已持久化缓存', { options: { enabled: false } }, async ($, on) => {
   let sid = ''
   try { sid = await (($ as any).session?.id?.() ?? '') } catch { sid = '' }
   const id = sid || 'default'
@@ -1047,7 +1047,6 @@ test('翻译关闭期间收到 away_summary 后开启仍能加载已持久化缓
   drawText(on)
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
-  await $.command.run({ command: 'cca', args: 'translate off' })
   await $.session.append({
     door: 'notice', origin: { kind: 'engine' }, uuid: 'recap-disabled',
     message: { type: 'system', name: 'away_summary', content: [{ type: 'text', text: 'Disabled recap.' }] },
