@@ -40,7 +40,6 @@ const STREAM_TRANSLATE_CONCURRENCY = 2
 const RECAP_CONTEXT_MAX_CHARS = 600
 const RECAP_CONTEXT_PROMPT_MAX_CHARS = 400
 const TRANSLATOR_AGENTS_PATH = '.claude/translator/AGENTS.md'
-const TRANSLATOR_RECAP_PATH = '.claude/translator/recap.md'
 const TRANSLATOR_INSTRUCTIONS_MAX_CHARS = 1200
 const TRANSLATOR_FILE_READ_MAX_CHARS = 16000
 const TRANSLATOR_FILE_READ_TIMEOUT_MS = 1200
@@ -151,28 +150,27 @@ async function readOptionalTextFile($, path) {
   }
 }
 
-async function loadTranslationFileContext($, purpose, sourceText) {
-  const [agentsRaw, recapRaw] = await Promise.all([
-    readOptionalTextFile($, TRANSLATOR_AGENTS_PATH),
-    readOptionalTextFile($, TRANSLATOR_RECAP_PATH),
-  ])
-  const instructions = sanitizeInstructionsText(agentsRaw)
-  const maxChars = purpose === 'prompt' ? RECAP_CONTEXT_PROMPT_MAX_CHARS : RECAP_CONTEXT_MAX_CHARS
-  const recap = sanitizeRecapContextText(recapRaw, maxChars)
-  let context
-  if (recap) {
-    const sourceClean = sourceText ? sanitizeRecapContextText(sourceText, maxChars) : ''
-    if (!sourceClean || normalizeForHash(recap) !== normalizeForHash(sourceClean)) context = [recap]
-  }
-  return { instructions: instructions || undefined, context }
+function rememberRecapText(s, text) {
+  if (!s) return ''
+  const clean = sanitizeRecapContextText(text, RECAP_CONTEXT_MAX_CHARS)
+  s.recentRecap = clean
+  return clean
 }
 
-async function writeRollingRecap($, text) {
-  const clean = sanitizeRecapContextText(text, RECAP_CONTEXT_MAX_CHARS)
-  try {
-    await $.fs.write(TRANSLATOR_RECAP_PATH, clean ? clean + '\n' : '')
-  } catch { /* 无 fs 或目录不可写时忽略 */ }
-  return clean
+function recapContextFor(s, purpose, sourceText) {
+  if (!s || !s.recentRecap) return undefined
+  const maxChars = purpose === 'prompt' ? RECAP_CONTEXT_PROMPT_MAX_CHARS : RECAP_CONTEXT_MAX_CHARS
+  const clean = sanitizeRecapContextText(s.recentRecap, maxChars)
+  if (!clean) return undefined
+  const sourceClean = sourceText ? sanitizeRecapContextText(sourceText, maxChars) : ''
+  if (sourceClean && normalizeForHash(clean) === normalizeForHash(sourceClean)) return undefined
+  return [clean]
+}
+
+async function loadTranslationFileContext($) {
+  const agentsRaw = await readOptionalTextFile($, TRANSLATOR_AGENTS_PATH)
+  const instructions = sanitizeInstructionsText(agentsRaw)
+  return { instructions: instructions || undefined }
 }
 
 function emptySession(sid) {
@@ -184,6 +182,7 @@ function emptySession(sid) {
     inputs: new Map(),
     rows: new Map(),
     fallbackOutputs: new Map(),
+    recentRecap: '',
     saveTimer: null,
     saving: Promise.resolve(),
     dirty: false,
@@ -812,11 +811,10 @@ async function translateAll($, ctx, source, { target, purpose, requireEnglish, b
   if (!toTranslate.length) return requireEnglish ? normalizeFullwidth(source) : source
 
   let fileInstructions = instructions
-  let fileContext = context
-  if (fileInstructions === undefined || fileContext === undefined) {
-    const loaded = await loadTranslationFileContext($, purpose, source)
-    if (fileInstructions === undefined) fileInstructions = loaded.instructions
-    if (fileContext === undefined) fileContext = loaded.context
+  const fileContext = context
+  if (fileInstructions === undefined) {
+    const loaded = await loadTranslationFileContext($)
+    fileInstructions = loaded.instructions
   }
 
   const send = (segments, useExtras = true) => {
@@ -1046,6 +1044,7 @@ function createStreamTranslator($, ctx) {
         requireEnglish: false,
         budgetMs,
         noRepair: true,
+        context: recapContextFor(ctx.sessions.get(ctx.currentSid), 'reply', job.text),
       }).then(
         text => {
           failures = 0
@@ -1224,6 +1223,7 @@ async function translateReplyBlock($, ctx, s, block, attempt = 1, quiet = false)
       target: 'zh-Hans',
       purpose: 'reply',
       requireEnglish: false,
+      context: recapContextFor(s, 'reply', block.text),
     })
     if (!translation || !translation.trim()) throw new Error('empty reply translation')
     const at = Date.now()
@@ -1496,6 +1496,7 @@ async function runBtwCommand($, ctx, questionText) {
       if (hasScriptCjk(question)) {
         questionEnglish = await translateAll($, ctx, question, {
           target: 'en', purpose: 'prompt', requireEnglish: true,
+          context: recapContextFor(ctx.sessions.get(ctx.currentSid), 'prompt', question),
         })
       }
       if (st.seq !== seq) return
@@ -1533,6 +1534,7 @@ async function runBtwCommand($, ctx, questionText) {
       try {
         entry.answerZh = await translateAll($, ctx, entry.answerEn, {
           target: 'zh-Hans', purpose: 'reply', requireEnglish: false,
+          context: recapContextFor(ctx.sessions.get(ctx.currentSid), 'reply', entry.answerEn),
         })
       } catch {
         entry.error = '回复翻译失败，显示英文原文'
@@ -1639,6 +1641,7 @@ export function register(on, options = {}) {
   on('session.load', async ($, e, next) => {
     ctx.currentSid = ''
     ctx.partialPreviews.clear()
+    for (const sess of ctx.sessions.values()) sess.recentRecap = ''
     if (Array.isArray(e.messages)) ctx.rewindUntil = Date.now() + 10_000
     ctx.streamMappings = []
     ctx.crossLoaded = false
@@ -1772,6 +1775,7 @@ export function register(on, options = {}) {
         target: 'en',
         purpose: 'prompt',
         requireEnglish: true,
+        context: recapContextFor(preSession, 'prompt', text),
       })
     } catch (err) {
       if (err instanceof ProtectedCjkError) {
@@ -1808,8 +1812,11 @@ export function register(on, options = {}) {
 
   on('session.append', async ($, e, next) => {
     if (isRollingRecapNotice(e)) {
-      const recapTexts = textBlocks(e.message.content).filter(t => t && t.trim())
-      await writeRollingRecap($, recapTexts.join('\n'))
+      try {
+        const recapSession = await ensureSession($, ctx)
+        const recapTexts = textBlocks(e.message.content).filter(t => t && t.trim())
+        rememberRecapText(recapSession, recapTexts.join('\n'))
+      } catch { /* 无 session 时忽略 */ }
     }
     const hasMappings = ctx.streamMappings.length > 0
     if (!ctx.cfg.enabled && !hasMappings) return next(e)
@@ -2215,6 +2222,7 @@ export function register(on, options = {}) {
   on('session.end', async ($, e, next) => {
     ctx.currentSid = ''
     ctx.partialPreviews.clear()
+    for (const sess of ctx.sessions.values()) sess.recentRecap = ''
     ctx.streamMappings = []
     ctx.activeTurn = null
     ctx.pendingInputs = []

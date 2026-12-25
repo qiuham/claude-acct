@@ -859,13 +859,14 @@ test('session.end 后 renderSession 重新读取新 session id', async ($, on) =
   await ui2.unmount()
 })
 
-test('recap 文件作为有界上下文每次翻译读取，repair 不携带 context', async ($, on) => {
+test('recap 内存滚动上下文每次翻译注入，repair 不携带 context', async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []
   const files = new Map<string, string>()
   const readPaths: string[] = []
-  mockTranslate(on, calls, (body, index) => {
+  const writePaths: string[] = []
+  mockTranslate(on, calls, (body) => {
     const text = body.segments?.[0]?.text || ''
     if (text.includes('Project uses')) return '项目摘要'
     if (body.segments?.[0]?.previousOutput !== undefined) {
@@ -888,6 +889,7 @@ test('recap 文件作为有界上下文每次翻译读取，repair 不携带 con
     return { value: files.get(key) || '' }
   })
   on('fs.write', (_$: any, e: any) => {
+    writePaths.push(normPath(e.path))
     files.set(normPath(e.path), e.text)
     return { value: undefined }
   })
@@ -904,7 +906,7 @@ test('recap 文件作为有界上下文每次翻译读取，repair 不携带 con
       content: [{ type: 'text', text: 'Project uses the streaming hook in register.js. ```js\nsecret()\n``` [[CCA:v1:abc:0]]' }],
     },
   })
-  expect(files.get('.claude/translator/recap.md')).toBe('Project uses the streaming hook in register.js.\n')
+  expect(writePaths).toEqual([])
   expect(calls.length).toBeGreaterThanOrEqual(1)
   expect(calls[0].body.context).toBeUndefined()
   expect(calls[0].body.instructions).toBe('Use concise engineering terminology.')
@@ -919,7 +921,8 @@ test('recap 文件作为有界上下文每次翻译读取，repair 不携带 con
   expect(calls.length).toBe(2)
   expect(calls[0].body.context).toEqual(['Project uses the streaming hook in register.js.'])
   expect(calls[0].body.instructions).toBe('Use concise engineering terminology.')
-  expect(readPaths.length).toBeGreaterThanOrEqual(2)
+  expect(readPaths.filter(p => p === '.claude/translator/AGENTS.md').length).toBeGreaterThanOrEqual(1)
+  expect(readPaths).not.toContain('.claude/translator/recap.md')
   expect(calls[1].body.segments?.[0]?.previousOutput).toBeDefined()
   expect(calls[1].body.context).toBeUndefined()
   expect(calls[1].body.instructions).toBeUndefined()
@@ -928,20 +931,20 @@ test('recap 文件作为有界上下文每次翻译读取，repair 不携带 con
   readPaths.length = 0
   await $.prompt.submit({ text: '再检查', origin: { kind: 'composer' }, asUser: true })
   expect(calls.length).toBeGreaterThan(0)
-  expect(calls[0].body.context).toEqual(['Project uses the streaming hook in register.js.'])
+  expect(calls[0].body.context).toBeUndefined()
   expect(calls[0].body.instructions).toBe('Use concise engineering terminology.')
   expect(readPaths).toContain('.claude/translator/AGENTS.md')
-  expect(readPaths).toContain('.claude/translator/recap.md')
 })
 
-test('文件上下文每次翻译重新读取，修改后立即生效', async ($, on) => {
+test('AGENTS.md 每次翻译重新读取，recap 随 away_summary 更新', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []
   const files = new Map<string, string>([
     ['.claude/translator/AGENTS.md', 'First instruction.'],
-    ['.claude/translator/recap.md', 'First recap.'],
   ])
-  mockTranslate(on, calls, () => ({ segments: [{ id: 's0', text: 'Please check.' }] }))
+  mockTranslate(on, calls, (body) => ({
+    segments: body.segments?.map(s => ({ id: s.id, text: body.target === 'en' ? 'Please check.' : '摘要中文。' })),
+  }))
   capturePrompt(on, [])
   const normPath = (p: any) => {
     const text = String(p || '')
@@ -951,15 +954,25 @@ test('文件上下文每次翻译重新读取，修改后立即生效', async ($
   on('fs.read', (_$: any, e: any) => ({ value: files.get(normPath(e.path)) || '' }))
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const recap = (text: string) => $.session.append({
+    door: 'notice', origin: { kind: 'engine' }, uuid: `recap-${text}`,
+    message: { type: 'system', name: 'away_summary', content: [{ type: 'text', text }] },
+  })
+  await recap('First recap.')
+  calls.length = 0
   await $.prompt.submit({ text: '请检查一', origin: { kind: 'composer' }, asUser: true })
+  const firstPrompts = calls.filter(call => call.body.target === 'en')
+  expect(firstPrompts.length).toBe(1)
+  expect(firstPrompts[0].body.instructions).toBe('First instruction.')
+  expect(firstPrompts[0].body.context).toEqual(['First recap.'])
   files.set('.claude/translator/AGENTS.md', 'Second instruction.')
-  files.set('.claude/translator/recap.md', 'Second recap.')
+  await recap('Second recap.')
+  calls.length = 0
   await $.prompt.submit({ text: '请检查二', origin: { kind: 'composer' }, asUser: true })
-  expect(calls.length).toBe(2)
-  expect(calls[0].body.instructions).toBe('First instruction.')
-  expect(calls[0].body.context).toEqual(['First recap.'])
-  expect(calls[1].body.instructions).toBe('Second instruction.')
-  expect(calls[1].body.context).toEqual(['Second recap.'])
+  const prompts = calls.filter(call => call.body.target === 'en')
+  expect(prompts.length).toBe(1)
+  expect(prompts[0].body.instructions).toBe('Second instruction.')
+  expect(prompts[0].body.context).toEqual(['Second recap.'])
 })
 
 test('上下文导致 bad_response 时去掉 context 和 instructions 重试一次', async ($, on) => {
@@ -967,11 +980,12 @@ test('上下文导致 bad_response 时去掉 context 和 instructions 重试一�
   const calls: { argv: string[]; body: Body }[] = []
   const files = new Map<string, string>([
     ['.claude/translator/AGENTS.md', 'Use concise terms.'],
-    ['.claude/translator/recap.md', 'Rolling recap.'],
   ])
-  mockTranslate(on, calls, (_body, index) => index === 0
-    ? { code: 'bad_response' }
-    : { segments: [{ id: 's0', text: 'Please check.' }] })
+  let enCalls = 0
+  mockTranslate(on, calls, (body) => {
+    if (body.target === 'en' && enCalls++ === 0) return { code: 'bad_response' }
+    return { segments: body.segments?.map(s => ({ id: s.id, text: body.target === 'en' ? 'Please check.' : '摘要。' })) }
+  })
   capturePrompt(on, [])
   const normPath = (p: any) => {
     const text = String(p || '')
@@ -981,109 +995,82 @@ test('上下文导致 bad_response 时去掉 context 和 instructions 重试一�
   on('fs.read', (_$: any, e: any) => ({ value: files.get(normPath(e.path)) || '' }))
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.session.append({
+    door: 'notice', origin: { kind: 'engine' }, uuid: 'recap-retry',
+    message: { type: 'system', name: 'away_summary', content: [{ type: 'text', text: 'Rolling recap.' }] },
+  })
+  calls.length = 0
   const result: any = await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
   expect(result.text).toBe('Please check.')
-  expect(calls.length).toBe(2)
-  expect(calls[0].body.context).toEqual(['Rolling recap.'])
-  expect(calls[0].body.instructions).toBe('Use concise terms.')
-  expect(calls[1].body.context).toBeUndefined()
-  expect(calls[1].body.instructions).toBeUndefined()
+  const attempts = calls.filter(call => call.body.target === 'en')
+  expect(attempts.length).toBe(2)
+  expect(attempts[0].body.context).toEqual(['Rolling recap.'])
+  expect(attempts[0].body.instructions).toBe('Use concise terms.')
+  expect(attempts[1].body.context).toBeUndefined()
+  expect(attempts[1].body.instructions).toBeUndefined()
 })
 
-test('翻译关闭时 away_summary 仍写入滚动 recap 文件', async ($, on) => {
+test('翻译关闭时 away_summary 仍更新内存 recap，重新开启后注入', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []
-  const files = new Map<string, string>()
-  mockTranslate(on, calls, () => ({ code: 'bad_response' }))
-  const normPath = (p: any) => {
-    const text = String(p || '')
-    const index = text.lastIndexOf('.claude/translator/')
-    return index >= 0 ? text.slice(index) : text
-  }
-  on('fs.read', (_$: any, e: any) => ({ value: files.get(normPath(e.path)) || '' }))
-  on('fs.write', (_$: any, e: any) => {
-    files.set(normPath(e.path), e.text)
-    return { value: undefined }
-  })
+  mockTranslate(on, calls, (body) => ({ segments: body.segments?.map(s => ({ id: s.id, text: 'Please check.' })) }))
+  capturePrompt(on, [])
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
   await $.command.run({ command: 'cca', args: 'translate off' })
   await $.session.append({
-    door: 'notice',
-    origin: { kind: 'engine' },
-    uuid: 'recap-off',
-    message: {
-      type: 'system',
-      name: 'away_summary',
-      content: [{ type: 'text', text: 'Recap written while translation is disabled.' }],
-    },
+    door: 'notice', origin: { kind: 'engine' }, uuid: 'recap-off',
+    message: { type: 'system', name: 'away_summary', content: [{ type: 'text', text: 'Recap updated while translation is disabled.' }] },
   })
-  expect(files.get('.claude/translator/recap.md')).toBe('Recap written while translation is disabled.\n')
   expect(calls.length).toBe(0)
+  await $.command.run({ command: 'cca', args: 'translate on' })
+  await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
+  expect(calls.length).toBe(1)
+  expect(calls[0].body.context).toEqual(['Recap updated while translation is disabled.'])
 })
 
-test('away_summary 清理后为空时清空旧滚动 recap 文件', async ($, on) => {
+test('away_summary 清理后为空时清空旧内存 recap', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []
-  const files = new Map<string, string>([
-    ['.claude/translator/recap.md', 'stale old recap\n'],
-  ])
-  mockTranslate(on, calls, () => ({ code: 'bad_response' }))
-  const normPath = (p: any) => {
-    const text = String(p || '')
-    const index = text.lastIndexOf('.claude/translator/')
-    return index >= 0 ? text.slice(index) : text
-  }
-  on('fs.read', (_$: any, e: any) => ({ value: files.get(normPath(e.path)) || '' }))
-  on('fs.write', (_$: any, e: any) => {
-    files.set(normPath(e.path), e.text)
-    return { value: undefined }
+  mockTranslate(on, calls, (body) => ({
+    segments: body.segments?.map(s => ({ id: s.id, text: body.target === 'en' ? 'Please check.' : '摘要。' })),
+  }))
+  capturePrompt(on, [])
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const recap = (text: string) => $.session.append({
+    door: 'notice', origin: { kind: 'engine' }, uuid: `recap-${text}`,
+    message: { type: 'system', name: 'away_summary', content: [{ type: 'text', text }] },
   })
+  await recap('old recap')
+  await recap('```js\nonlyCode()\n``` [[CCA:v1:abc:0]]')
+  calls.length = 0
+  await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
+  expect(calls.length).toBe(1)
+  expect(calls[0].body.context).toBeUndefined()
+})
+
+test('post_turn_summary 不覆盖内存回顾上下文', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({
+    segments: body.segments?.map(s => ({ id: s.id, text: body.target === 'en' ? 'Please check.' : '摘要。' })),
+  }))
+  capturePrompt(on, [])
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
   await $.session.append({
-    door: 'notice',
-    origin: { kind: 'engine' },
-    uuid: 'recap-empty',
-    message: {
-      type: 'system',
-      name: 'away_summary',
-      content: [{ type: 'text', text: '```js\nonlyCode()\n``` [[CCA:v1:abc:0]]' }],
-    },
+    door: 'notice', origin: { kind: 'engine' }, uuid: 'recap-away',
+    message: { type: 'system', name: 'away_summary', content: [{ type: 'text', text: 'away summary recap' }] },
   })
-  expect(files.get('.claude/translator/recap.md')).toBe('')
-})
-
-test('post_turn_summary 不覆盖滚动 recap 文件', async ($, on) => {
-  mock.store(on)
-  const calls: { argv: string[]; body: Body }[] = []
-  const files = new Map<string, string>([
-    ['.claude/translator/recap.md', 'away summary recap\n'],
-  ])
-  mockTranslate(on, calls, () => ({ code: 'bad_response' }))
-  const normPath = (p: any) => {
-    const text = String(p || '')
-    const index = text.lastIndexOf('.claude/translator/')
-    return index >= 0 ? text.slice(index) : text
-  }
-  on('fs.read', (_$: any, e: any) => ({ value: files.get(normPath(e.path)) || '' }))
-  on('fs.write', (_$: any, e: any) => {
-    files.set(normPath(e.path), e.text)
-    return { value: undefined }
-  })
-  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
-  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
   await $.session.append({
-    door: 'notice',
-    origin: { kind: 'engine' },
-    uuid: 'post-turn',
-    message: {
-      type: 'system',
-      name: 'post_turn_summary',
-      content: [{ type: 'text', text: 'Per-turn summary should not replace away_summary recap.' }],
-    },
+    door: 'notice', origin: { kind: 'engine' }, uuid: 'recap-post',
+    message: { type: 'system', name: 'post_turn_summary', content: [{ type: 'text', text: 'Per-turn summary should not replace recap.' }] },
   })
-  expect(files.get('.claude/translator/recap.md')).toBe('away summary recap\n')
+  calls.length = 0
+  await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
+  expect(calls.length).toBe(1)
+  expect(calls[0].body.context).toEqual(['away summary recap'])
 })
 
 test('文件读取卡住时超时跳过上下文', async ($, on) => {
@@ -1111,7 +1098,6 @@ test('每轮回复翻译也读取最新 recap 与 AGENTS', async ($, on) => {
   const calls: { argv: string[]; body: Body }[] = []
   const files = new Map<string, string>([
     ['.claude/translator/AGENTS.md', 'Prompt instruction.'],
-    ['.claude/translator/recap.md', 'Round one recap.'],
   ])
   mockTranslate(on, calls, (body) => ({
     segments: body.segments?.map(s => ({ id: s.id, text: body.target === 'en' ? 'Please check.' : '请检查。' })),
@@ -1127,14 +1113,21 @@ test('每轮回复翻译也读取最新 recap 与 AGENTS', async ($, on) => {
     return index >= 0 ? text.slice(index) : text
   }
   on('fs.read', (_$: any, e: any) => ({ value: files.get(normPath(e.path)) || '' }))
-  on('fs.write', (_$: any, e: any) => {
-    files.set(normPath(e.path), e.text)
-    return { value: undefined }
-  })
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.session.append({
+    door: 'notice', origin: { kind: 'engine' }, uuid: 'recap-r1',
+    message: { type: 'system', name: 'away_summary', content: [{ type: 'text', text: 'Round one recap.' }] },
+  })
+  calls.length = 0
   await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
+  expect(calls[0].body.context).toEqual(['Round one recap.'])
+  expect(calls[0].body.instructions).toBe('Prompt instruction.')
   files.set('.claude/translator/AGENTS.md', 'Reply instruction.')
-  files.set('.claude/translator/recap.md', 'Round two recap.')
+  await $.session.append({
+    door: 'notice', origin: { kind: 'engine' }, uuid: 'recap-r2',
+    message: { type: 'system', name: 'away_summary', content: [{ type: 'text', text: 'Round two recap.' }] },
+  })
+  calls.length = 0
   await $.turn.start({ text: 'hi', turnId: 't-reply' })
   await appendAssistant($, 'a-reply', 'Reply text')
   await $.turn.complete({ answer: 'Reply text', durationMs: 10, isAborted: false, turnId: 't-reply', reason: 'answer' })
@@ -1146,12 +1139,11 @@ test('每轮回复翻译也读取最新 recap 与 AGENTS', async ($, on) => {
   expect(replyCall?.body.instructions).toBe('Reply instruction.')
 })
 
-test('每次流式翻译都重新读取文件上下文', async ($, on) => {
+test('每次流式翻译都重新读取 AGENTS.md 并带上内存 recap', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []
   const readPaths: string[] = []
   let agentsReads = 0
-  let recapReads = 0
   mockTranslate(on, calls, (body) => ({
     segments: body.segments?.map(s => ({ id: s.id, text: s.text.includes('Second') ? '第二句。' : '第一句中文。' })),
   }))
@@ -1169,10 +1161,6 @@ test('每次流式翻译都重新读取文件上下文', async ($, on) => {
       agentsReads += 1
       return { value: `Instruction version ${agentsReads}.` }
     }
-    if (key === '.claude/translator/recap.md') {
-      recapReads += 1
-      return { value: `Recap version ${recapReads}.` }
-    }
     return { value: '' }
   })
   on('turn.step', async function* ($: any, e: any) {
@@ -1182,18 +1170,23 @@ test('每次流式翻译都重新读取文件上下文', async ($, on) => {
     return { turnId: e.turnId, index: e.index, answer: 'done', toolUses: [], stopReason: 'end_turn', usage: null }
   })
   await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.session.append({
+    door: 'notice', origin: { kind: 'engine' }, uuid: 'recap-stream',
+    message: { type: 'system', name: 'away_summary', content: [{ type: 'text', text: 'Streaming recap.' }] },
+  })
+  calls.length = 0
+  readPaths.length = 0
   await $.turn.start({ text: 'hi', turnId: 't-file' })
   const stream = $.turn.step({ turnId: 't-file', index: 0, model: 'test', messageCount: 1 })
   for await (const _chunk of stream) { /* drain */ }
   expect(calls.length).toBeGreaterThanOrEqual(2)
   for (const call of calls) {
     expect(call.body.instructions).toMatch(/^Instruction version \d+\.$/)
-    expect(call.body.context?.[0]).toMatch(/^Recap version \d+\.$/)
+    expect(call.body.context).toEqual(['Streaming recap.'])
   }
   expect(new Set(calls.map(c => c.body.instructions)).size).toBeGreaterThan(1)
-  expect(new Set(calls.map(c => c.body.context?.[0])).size).toBeGreaterThan(1)
   expect(readPaths.filter(p => p === '.claude/translator/AGENTS.md').length).toBeGreaterThanOrEqual(calls.length)
-  expect(readPaths.filter(p => p === '.claude/translator/recap.md').length).toBeGreaterThanOrEqual(calls.length)
+  expect(readPaths).not.toContain('.claude/translator/recap.md')
 })
 
 test('/cca btw 在 Pane 中翻译显示，不返回 transcript 文本', async ($, on) => {
