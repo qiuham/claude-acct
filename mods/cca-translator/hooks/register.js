@@ -1017,7 +1017,7 @@ function findStreamMappingIndex(ctx, text) {
   return -1
 }
 
-function lookupStreamTranslation(ctx, text) {
+function lookupStreamTranslation(ctx, text, sourceHash) {
   if (!ctx || !text) return ''
   const norm = normalizeForHash(text)
   if (Array.isArray(ctx.streamMappings) && ctx.streamMappings.length) {
@@ -1028,8 +1028,9 @@ function lookupStreamTranslation(ctx, text) {
       if (norm && normalizeForHash(item.original) === norm) return item.translated
     }
   }
-  if (norm && ctx.partialPreviews && ctx.partialPreviews.has(norm)) {
-    return ctx.partialPreviews.get(norm) || ''
+  const key = sourceHash || hashNorm(text)
+  if (key && ctx.partialPreviews && ctx.partialPreviews.has(key)) {
+    return ctx.partialPreviews.get(key) || ''
   }
   return ''
 }
@@ -2056,7 +2057,7 @@ export function register(on, options = {}) {
     if (!s || !s.loaded) return next(e)
     const sourceHash = hashNorm(text)
     let translation = lookupAssistantTranslation(s, e.requestId, sourceHash)
-    if (!translation) translation = lookupStreamTranslation(ctx, text)
+    if (!translation) translation = lookupStreamTranslation(ctx, text, sourceHash)
     if (!translation && !hasAssistantIdentity(s, e.requestId, sourceHash)) {
       await ensureCrossIndex($, ctx)
       translation = lookupCrossAssistant(ctx, e.requestId, sourceHash)

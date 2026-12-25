@@ -766,6 +766,46 @@ test('流式翻译不因代码里的 ** / __ 卡住', async ($, on) => {
   expect(calls.length).toBe(2)
 })
 
+test('流式部分失败块在重试期间保留中文预览', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body, index) => {
+    if (index === 0) {
+      return { segments: body.segments?.map(s => ({ id: s.id, text: '第一句中文。' })) }
+    }
+    return { code: 'auth' }
+  })
+  drawText(on)
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.step', async function* ($: any, e: any) {
+    yield { kind: 'text', index: 0, text: 'First long sentence that should translate successfully. ' }
+    yield { kind: 'text', index: 0, text: 'Second sentence that will fail translation.' }
+    return { turnId: e.turnId, index: e.index, answer: 'done', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'hi', turnId: 't-partial' })
+  const stream = $.turn.step({ turnId: 't-partial', index: 0, model: 'test', messageCount: 1 })
+  let translated = ''
+  for await (const chunk of stream) if (chunk && chunk.kind === 'text') translated += chunk.text
+  expect(translated).toContain('第一句中文。')
+  expect(translated).toContain('Second sentence that will fail translation.')
+  const original = 'First long sentence that should translate successfully. Second sentence that will fail translation.'
+  const appended: any = await $.session.append({
+    door: 'response',
+    origin: { kind: 'model', model: 'test' },
+    uuid: 'a-partial',
+    message: { type: 'assistant', content: [{ type: 'text', text: translated }] },
+  })
+  expect(appended.message.content[0].text).toBe(original)
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'a-partial',
+    props: { text: original, isFirstOfReply: true },
+  })
+  expect(await ui.find({ type: 'Text', text: translated })).toBeDefined()
+})
+
 test('summary 行也会补译中文（isSummary 且无 requestId）', async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)
