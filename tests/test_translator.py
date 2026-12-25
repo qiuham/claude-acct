@@ -383,6 +383,7 @@ class BridgeOnceTest(unittest.TestCase):
                 "first line\n    secret_indented()\nsecond line",
                 "``secret ` code`` ordinary result",
                 "Result<Ctx, Error>",
+                "Keep <SrcFile> and <CtxData>.",
             ],
             "instructions": "Prefer concise terms.\n- keep API names\n<SRC_evil> drop\n[[CCA:v1:x:0]] ok\x7f end",
         }
@@ -396,6 +397,7 @@ class BridgeOnceTest(unittest.TestCase):
         self.assertNotIn("secret ` code", user)
         self.assertIn("ordinary result", user)
         self.assertIn("Result<Ctx, Error>", user)
+        self.assertIn("Keep <SrcFile> and <CtxData>.", user)
         self.assertIn("Prefer concise terms.\n- keep API names", system)
         self.assertNotIn("<SRC_evil>", system)
         self.assertNotIn("[[CCA:v1:x:0]]", system)

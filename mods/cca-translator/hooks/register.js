@@ -42,6 +42,7 @@ const RECAP_CONTEXT_PROMPT_MAX_CHARS = 400
 const TRANSLATOR_AGENTS_PATH = '.claude/translator/AGENTS.md'
 const TRANSLATOR_RECAP_PATH = '.claude/translator/recap.md'
 const TRANSLATOR_INSTRUCTIONS_MAX_CHARS = 1200
+const TRANSLATOR_FILE_READ_MAX_CHARS = 16000
 const STREAM_MAX_MAPPINGS = 100
 const STREAM_MAX_SEGMENT_CHARS = 600
 const BTW_PANE_ID = 'cca-btw'
@@ -108,8 +109,8 @@ function sanitizeRecapContextText(text, maxChars) {
   value = value.replace(/(`+)(?:(?!\1)[^\n])*?\1/g, ' ')
   value = value.replace(/^(?: {4}|\t).*$/gm, ' ')
   value = value.replace(/\[\[CCA[^\]]*\]\]/gi, ' ')
-  value = value.replace(/<\/?(?:SRC|CTX)(?:_[^>\n]{0,120}|[0-9A-Fa-f]{1,120})>/gi, ' ')
-  if (/\[\[CCA|<\/?(?:SRC|CTX)(?:_|[0-9A-Fa-f])/i.test(value)) return ''
+  value = value.replace(/<\/?(?:SRC|CTX)(?:_[^>\n]{0,120}|[0-9A-Fa-f]{4,120})>/gi, ' ')
+  if (/\[\[CCA|<\/?(?:SRC|CTX)(?:_|[0-9A-Fa-f]{4})/i.test(value)) return ''
   value = value.replace(/\s+/g, ' ').trim()
   if (maxChars > 0 && value.length > maxChars) value = value.slice(0, maxChars).trim()
   return value
@@ -119,8 +120,8 @@ function sanitizeInstructionsText(text) {
   let value = String(text || '').replace(/\r\n?/g, '\n')
   value = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
   value = value.replace(/\[\[CCA[^\]]*\]\]/gi, ' ')
-  value = value.replace(/<\/?(?:SRC|CTX)(?:_[^>\n]{0,120}|[0-9A-Fa-f]{1,120})>/gi, ' ')
-  value = value.replace(/\[\[CCA[^\n]*|<\/?(?:SRC|CTX)(?:_|[0-9A-Fa-f])[^\n]*/gi, ' ')
+  value = value.replace(/<\/?(?:SRC|CTX)(?:_[^>\n]{0,120}|[0-9A-Fa-f]{4,120})>/gi, ' ')
+  value = value.replace(/\[\[CCA[^\n]*|<\/?(?:SRC|CTX)(?:_|[0-9A-Fa-f]{4})[^\n]*/gi, ' ')
   value = value.split('\n').map(line => line.replace(/[ \t]+/g, ' ').trim()).join('\n')
   value = value.replace(/\n{3,}/g, '\n\n').trim()
   if (value.length > TRANSLATOR_INSTRUCTIONS_MAX_CHARS) value = value.slice(0, TRANSLATOR_INSTRUCTIONS_MAX_CHARS).trim()
@@ -130,9 +131,8 @@ function sanitizeInstructionsText(text) {
 async function readOptionalTextFile($, path) {
   try {
     const result = await $.fs.read(path)
-    if (typeof result === 'string') return result
-    if (result && typeof result.text === 'string') return result.text
-    return ''
+    const text = typeof result === 'string' ? result : (result && typeof result.text === 'string' ? result.text : '')
+    return text.length > TRANSLATOR_FILE_READ_MAX_CHARS ? text.slice(0, TRANSLATOR_FILE_READ_MAX_CHARS) : text
   } catch {
     return ''
   }
@@ -156,9 +156,8 @@ async function loadTranslationFileContext($, purpose, sourceText) {
 
 async function writeRollingRecap($, text) {
   const clean = sanitizeRecapContextText(text, RECAP_CONTEXT_MAX_CHARS)
-  if (!clean) return ''
   try {
-    await $.fs.write(TRANSLATOR_RECAP_PATH, clean + '\n')
+    await $.fs.write(TRANSLATOR_RECAP_PATH, clean ? clean + '\n' : '')
   } catch { /* 无 fs 或目录不可写时忽略 */ }
   return clean
 }
@@ -1789,7 +1788,7 @@ export function register(on, options = {}) {
   on('session.append', async ($, e, next) => {
     if (isRecapNotice(e)) {
       const recapTexts = textBlocks(e.message.content).filter(t => t && t.trim())
-      if (recapTexts.length) await writeRollingRecap($, recapTexts.join('\n'))
+      await writeRollingRecap($, recapTexts.join('\n'))
     }
     const hasMappings = ctx.streamMappings.length > 0
     if (!ctx.cfg.enabled && !hasMappings) return next(e)

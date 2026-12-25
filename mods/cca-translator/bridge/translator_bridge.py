@@ -322,8 +322,8 @@ def _parse_instructions(body: dict) -> str:
     text = raw.replace("\x00", " ").replace("\r\n", "\n").replace("\r", "\n")
     text = "".join(ch if (ch in "\n\t" or (ch >= " " and ch != "\x7f")) else " " for ch in text)
     text = re.sub(r"\[\[CCA[^\]]*\]\]", " ", text, flags=re.IGNORECASE)
-    text = re.sub(r"</?(?:SRC|CTX)(?:_[^>\n]{0,120}|[0-9A-Fa-f]{1,120})>", " ", text, flags=re.IGNORECASE)
-    text = re.sub(r"\[\[CCA[^\n]*|</?(?:SRC|CTX)(?:_|[0-9A-Fa-f])[^\n]*", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"</?(?:SRC|CTX)(?:_[^>\n]{0,120}|[0-9A-Fa-f]{4,120})>", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\[\[CCA[^\n]*|</?(?:SRC|CTX)(?:_|[0-9A-Fa-f]{4})[^\n]*", " ", text, flags=re.IGNORECASE)
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
     if not text:
@@ -346,11 +346,11 @@ def _parse_context(body: dict) -> list[str]:
         text = re.sub(r"(`+)(?:(?!\1)[^\n])*?\1", " ", text)
         text = re.sub(r"(?m)^(?: {4}|\t).*$", " ", text)
         text = re.sub(r"\[\[CCA[^\]]*\]\]", " ", text, flags=re.IGNORECASE)
-        text = re.sub(r"</?(?:SRC|CTX)(?:_[^>\n]{0,120}|[0-9A-Fa-f]{1,120})>", " ", text, flags=re.IGNORECASE)
+        text = re.sub(r"</?(?:SRC|CTX)(?:_[^>\n]{0,120}|[0-9A-Fa-f]{4,120})>", " ", text, flags=re.IGNORECASE)
         text = " ".join(text.split())
         if not text:
             continue
-        if re.search(r"\[\[CCA|</?(?:SRC|CTX)(?:_|[0-9A-Fa-f])", text, re.IGNORECASE):
+        if re.search(r"\[\[CCA|</?(?:SRC|CTX)(?:_|[0-9A-Fa-f]{4})", text, re.IGNORECASE):
             continue
         text = text[:MAX_CONTEXT_ITEM_CHARS].strip()
         if not text:

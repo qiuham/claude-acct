@@ -1022,14 +1022,44 @@ test('翻译关闭时 away_summary 仍写入滚动 recap 文件', async ($, on) 
   expect(calls.length).toBe(0)
 })
 
-test('每次流式翻译都读取文件上下文', async ($, on) => {
+test('away_summary 清理后为空时清空旧滚动 recap 文件', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []
   const files = new Map<string, string>([
-    ['.claude/translator/AGENTS.md', 'Keep API names in English.'],
-    ['.claude/translator/recap.md', 'Current rolling recap: refactoring the streaming hook.'],
+    ['.claude/translator/recap.md', 'stale old recap\n'],
   ])
+  mockTranslate(on, calls, () => ({ code: 'bad_response' }))
+  const normPath = (p: any) => {
+    const text = String(p || '')
+    const index = text.lastIndexOf('.claude/translator/')
+    return index >= 0 ? text.slice(index) : text
+  }
+  on('fs.read', (_$: any, e: any) => ({ value: files.get(normPath(e.path)) || '' }))
+  on('fs.write', (_$: any, e: any) => {
+    files.set(normPath(e.path), e.text)
+    return { value: undefined }
+  })
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.session.append({
+    door: 'notice',
+    origin: { kind: 'engine' },
+    uuid: 'recap-empty',
+    message: {
+      type: 'system',
+      name: 'away_summary',
+      content: [{ type: 'text', text: '```js\nonlyCode()\n``` [[CCA:v1:abc:0]]' }],
+    },
+  })
+  expect(files.get('.claude/translator/recap.md')).toBe('')
+})
+
+test('每次流式翻译都重新读取文件上下文', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
   const readPaths: string[] = []
+  let agentsReads = 0
+  let recapReads = 0
   mockTranslate(on, calls, (body) => ({
     segments: body.segments?.map(s => ({ id: s.id, text: s.text.includes('Second') ? '第二句。' : '第一句中文。' })),
   }))
@@ -1043,7 +1073,15 @@ test('每次流式翻译都读取文件上下文', async ($, on) => {
   on('fs.read', (_$: any, e: any) => {
     const key = normPath(e.path)
     readPaths.push(key)
-    return { value: files.get(key) || '' }
+    if (key === '.claude/translator/AGENTS.md') {
+      agentsReads += 1
+      return { value: `Instruction version ${agentsReads}.` }
+    }
+    if (key === '.claude/translator/recap.md') {
+      recapReads += 1
+      return { value: `Recap version ${recapReads}.` }
+    }
+    return { value: '' }
   })
   on('turn.step', async function* ($: any, e: any) {
     yield { kind: 'text', index: 0, text: 'First long sentence that should be translated on its own. ' }
@@ -1057,9 +1095,11 @@ test('每次流式翻译都读取文件上下文', async ($, on) => {
   for await (const _chunk of stream) { /* drain */ }
   expect(calls.length).toBeGreaterThanOrEqual(2)
   for (const call of calls) {
-    expect(call.body.instructions).toBe('Keep API names in English.')
-    expect(call.body.context).toEqual(['Current rolling recap: refactoring the streaming hook.'])
+    expect(call.body.instructions).toMatch(/^Instruction version \d+\.$/)
+    expect(call.body.context?.[0]).toMatch(/^Recap version \d+\.$/)
   }
+  expect(new Set(calls.map(c => c.body.instructions)).size).toBeGreaterThan(1)
+  expect(new Set(calls.map(c => c.body.context?.[0])).size).toBeGreaterThan(1)
   expect(readPaths.filter(p => p === '.claude/translator/AGENTS.md').length).toBeGreaterThanOrEqual(calls.length)
   expect(readPaths.filter(p => p === '.claude/translator/recap.md').length).toBeGreaterThanOrEqual(calls.length)
 })
