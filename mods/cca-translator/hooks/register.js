@@ -1018,19 +1018,24 @@ function findStreamMappingIndex(ctx, text) {
 }
 
 function lookupStreamTranslation(ctx, text) {
-  if (!ctx || !Array.isArray(ctx.streamMappings) || !ctx.streamMappings.length || !text) return ''
+  if (!ctx || !text) return ''
   const norm = normalizeForHash(text)
-  for (let i = ctx.streamMappings.length - 1; i >= 0; i--) {
-    const item = ctx.streamMappings[i]
-    if (!item || !item.translated) continue
-    if (item.original === text) return item.translated
-    if (norm && normalizeForHash(item.original) === norm) return item.translated
+  if (Array.isArray(ctx.streamMappings) && ctx.streamMappings.length) {
+    for (let i = ctx.streamMappings.length - 1; i >= 0; i--) {
+      const item = ctx.streamMappings[i]
+      if (!item || !item.translated) continue
+      if (item.original === text) return item.translated
+      if (norm && normalizeForHash(item.original) === norm) return item.translated
+    }
+  }
+  if (norm && ctx.partialPreviews && ctx.partialPreviews.has(norm)) {
+    return ctx.partialPreviews.get(norm) || ''
   }
   return ''
 }
 
 function applyStreamMappings(ctx, e) {
-  const out = { event: e, cacheRows: [], failedRows: [], changed: false }
+  const out = { event: e, cacheRows: [], failedRows: [], previews: [], changed: false }
   if (!e || e.door !== 'response' || !e.message || e.message.type !== 'assistant'
       || (e.agentId !== undefined && e.agentId !== null)) return out
   const content = e.message.content
@@ -1040,8 +1045,12 @@ function applyStreamMappings(ctx, e) {
     const mapping = ctx.streamMappings.splice(index, 1)[0]
     if (!mapping || !mapping.original) return null
     out.changed = true
-    if (mapping.failed) out.failedRows.push({ original: mapping.original })
-    else if (mapping.original !== mapping.translated) {
+    if (mapping.failed) {
+      out.failedRows.push({ original: mapping.original })
+      if (mapping.translated && mapping.translated !== mapping.original) {
+        out.previews.push({ original: mapping.original, translated: mapping.translated })
+      }
+    } else if (mapping.original !== mapping.translated) {
       out.cacheRows.push({ original: mapping.original, translated: mapping.translated })
     }
     return mapping.original
@@ -1124,6 +1133,7 @@ async function translateReplyBlock($, ctx, s, block, attempt = 1, quiet = false)
     } else {
       s.fallbackOutputs.set(sourceHash, { translation, at })
     }
+    ctx.partialPreviews.delete(sourceHash)
     scheduleSave($, ctx, s)
     s.outputWarned = false
     if (ctx.currentSid === s.sid) {
@@ -1443,6 +1453,7 @@ export function register(on, options = {}) {
     backfillRunning: false,
     backfillTried: new Set(),
     streamMappings: [],
+    partialPreviews: new Map(),
     rewindUntil: 0,
     turnFinishing: 0,
     displayMode: 'translated',
@@ -1509,6 +1520,8 @@ export function register(on, options = {}) {
   })
 
   on('session.load', async ($, e, next) => {
+    ctx.currentSid = ''
+    ctx.partialPreviews.clear()
     if (Array.isArray(e.messages)) ctx.rewindUntil = Date.now() + 10_000
     ctx.streamMappings = []
     ctx.crossLoaded = false
@@ -1697,25 +1710,41 @@ export function register(on, options = {}) {
         if (ctx.cfg.enabled) scheduleHistoricalTranslation($, ctx, s, { uuid: ev.uuid, text: texts.join('\n\n') })
       }
     }
+    for (const item of mapped.previews || []) {
+      const sourceHash = hashNorm(item.original)
+      if (sourceHash) ctx.partialPreviews.set(sourceHash, item.translated)
+    }
+    if (ctx.partialPreviews.size > 100) {
+      while (ctx.partialPreviews.size > 100) {
+        const first = ctx.partialPreviews.keys().next().value
+        ctx.partialPreviews.delete(first)
+      }
+    }
     if (ev.uuid && mapped.failedRows.length) {
       for (const item of mapped.failedRows) {
         void translateReplyBlock($, ctx, s, { uuid: ev.uuid, text: item.original }).catch(() => {})
       }
     }
-    if (mapped.cacheRows.length && ev.uuid) {
+    if (mapped.cacheRows.length) {
       const at = Date.now()
-      let row = s.rows.get(ev.uuid)
-      if (!row) {
-        row = { blocks: [], at }
-        s.rows.set(ev.uuid, row)
+      if (ev.uuid) {
+        let row = s.rows.get(ev.uuid)
+        if (!row) {
+          row = { blocks: [], at }
+          s.rows.set(ev.uuid, row)
+        }
+        for (const item of mapped.cacheRows) {
+          const sourceHash = hashNorm(item.original)
+          const found = row.blocks.find(b => b.sourceHash === sourceHash)
+          if (found) found.translation = item.translated
+          else row.blocks.push({ sourceHash, translation: item.translated, at })
+        }
+        row.at = at
+      } else {
+        for (const item of mapped.cacheRows) {
+          s.fallbackOutputs.set(hashNorm(item.original), { translation: item.translated, at })
+        }
       }
-      for (const item of mapped.cacheRows) {
-        const sourceHash = hashNorm(item.original)
-        const found = row.blocks.find(b => b.sourceHash === sourceHash)
-        if (found) found.translation = item.translated
-        else row.blocks.push({ sourceHash, translation: item.translated, at })
-      }
-      row.at = at
       scheduleSave($, ctx, s)
       if (ctx.currentSid === s.sid) {
         try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
@@ -2064,6 +2093,8 @@ export function register(on, options = {}) {
   })
 
   on('session.end', async ($, e, next) => {
+    ctx.currentSid = ''
+    ctx.partialPreviews.clear()
     ctx.streamMappings = []
     ctx.activeTurn = null
     ctx.pendingInputs = []

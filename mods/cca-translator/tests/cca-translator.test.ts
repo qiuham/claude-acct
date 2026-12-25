@@ -786,6 +786,37 @@ test('summary 行也会补译中文（isSummary 且无 requestId）', async ($, 
   expect(await ui.find({ type: 'Text', text: '摘要中文' })).toBeDefined()
 })
 
+test('session.end 后 renderSession 重新读取新 session id', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  let sid = 'session-one'
+  let idCalls = 0
+  on('session.id', () => {
+    idCalls += 1
+    return { value: sid }
+  })
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('session.end', () => ({ sessionId: sid }))
+  mockTranslate(on, [], () => '译文')
+  drawText(on)
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const ui1 = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'r1',
+    props: { text: 'First session text', isFirstOfReply: true },
+  })
+  expect(idCalls).toBeGreaterThan(0)
+  const before = idCalls
+  sid = 'session-two'
+  await $.session.end({} as any)
+  const ui2 = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'r2',
+    props: { text: 'Second session text', isFirstOfReply: true },
+  })
+  expect(idCalls).toBeGreaterThan(before)
+  await ui1.unmount()
+  await ui2.unmount()
+})
+
 test('/cca btw 在 Pane 中翻译显示，不返回 transcript 文本', async ($, on) => {
   const clock = mock.clock(on)
   mock.store(on)

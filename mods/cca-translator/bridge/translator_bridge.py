@@ -278,6 +278,7 @@ def _translate_segments(segments, *, target, key, upstream, model, opener_proxy,
     results = [None] * len(segments)
     errors = [None] * len(segments)
     lock = threading.Lock()
+    error_event = threading.Event()
     next_index = 0
     stop = False
 
@@ -295,6 +296,7 @@ def _translate_segments(segments, *, target, key, upstream, model, opener_proxy,
                 errors[index] = BridgeError("timeout")
                 with lock:
                     stop = True
+                error_event.set()
                 return
             try:
                 opener = make_opener(opener_proxy)
@@ -314,22 +316,25 @@ def _translate_segments(segments, *, target, key, upstream, model, opener_proxy,
                 errors[index] = exc
                 with lock:
                     stop = True
+                error_event.set()
                 return
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(min(3, len(segments)))]
     for thread in threads:
         thread.start()
-    for thread in threads:
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            thread.join(timeout=remaining)
-    if any(thread.is_alive() for thread in threads):
-        raise BridgeError("timeout")
+    while time.monotonic() < deadline:
+        if error_event.is_set():
+            break
+        if all(not thread.is_alive() for thread in threads):
+            break
+        error_event.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
     for exc in errors:
         if exc is not None:
             if isinstance(exc, BridgeError):
                 raise exc
             raise BridgeError("network")
+    if any(thread.is_alive() for thread in threads):
+        raise BridgeError("timeout")
     return [{"id": segments[index]["id"], "text": results[index]} for index in range(len(segments))]
 
 
