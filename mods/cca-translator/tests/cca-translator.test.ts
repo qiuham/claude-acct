@@ -1029,6 +1029,38 @@ test('翻译关闭时 away_summary 仍更新内存 recap，重新开启后注入
   expect(calls[0].body.context).toEqual(['Recap updated while translation is disabled.'])
 })
 
+test('翻译关闭期间收到 away_summary 后开启仍能加载已持久化缓存', async ($, on) => {
+  let sid = ''
+  try { sid = await (($ as any).session?.id?.() ?? '') } catch { sid = '' }
+  const id = sid || 'default'
+  const store = {
+    [`session:${hashNorm(id)}`]: {
+      version: 1, hashAlgo: 'sha256-norm-v1', lang: 'zh-Hans', sessionId: id, updatedAt: Date.now(),
+      inputs: {},
+      rows: { a1: { blocks: [{ sourceHash: hashNorm('Restore reply'), translation: '恢复回复', at: 1 }], at: 1 } },
+      fallbackOutputs: {},
+    },
+  }
+  mock.store(on, store)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, () => ({ code: 'bad_response' }))
+  drawText(on)
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'cca', args: 'translate off' })
+  await $.session.append({
+    door: 'notice', origin: { kind: 'engine' }, uuid: 'recap-disabled',
+    message: { type: 'system', name: 'away_summary', content: [{ type: 'text', text: 'Disabled recap.' }] },
+  })
+  await $.command.run({ command: 'cca', args: 'translate on' })
+  const reply = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AssistantMessage', requestId: 'a1',
+    props: { text: 'Restore reply', isFirstOfReply: true },
+  })
+  expect(await reply.find({ type: 'Text', text: '恢复回复' })).toBeDefined()
+  expect(calls.length).toBe(0)
+})
+
 test('away_summary 清理后为空时清空旧内存 recap', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []

@@ -324,20 +324,19 @@ function mergeDiskIntoSession(s, disk) {
 async function loadSession($, ctx, s) {
   if (s.loaded) return
   if (s.loading) return s.loading
+  if (!ctx.cfg.enabled) return
   s.loading = (async () => {
     try {
-      if (ctx.cfg.enabled) {
-        let held
-        try {
-          held = await $.store.get(storeKey(s.sid), { isVersioned: true })
-        } catch {
-          held = undefined
-        }
-        const value = held && typeof held === 'object' && 'value' in held ? held.value : held
-        const version = held && typeof held === 'object' && typeof held.version === 'number' ? held.version : 0
-        s.version = version
-        mergeDiskIntoSession(s, validStoreValue(value, s.sid))
+      let held
+      try {
+        held = await $.store.get(storeKey(s.sid), { isVersioned: true })
+      } catch {
+        held = undefined
       }
+      const value = held && typeof held === 'object' && 'value' in held ? held.value : held
+      const version = held && typeof held === 'object' && typeof held.version === 'number' ? held.version : 0
+      s.version = version
+      mergeDiskIntoSession(s, validStoreValue(value, s.sid))
     } finally {
       s.loaded = true
       s.loading = null
