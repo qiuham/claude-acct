@@ -31,6 +31,7 @@ proxy=<留空=跟随 CCA/Claude 环境代理；none=强制直连；URL=显式覆
 - **显式标记**：模板中要求全角标点规范化（英文回复里不出现全角标点），并校验英文结果不含 CJK 字符。
 - **回复**：主循环的 `turn.complete` 到达后按最终正文逐块翻译（`zh-Hans`）；**ESC 中止的 turn 也会翻译最终正文**。失败/超时/超长时界面保留英文原文，不阻塞对话。
 - **流式中文显示**：`turn.step` 在模型输出过程中按段落/句末标点增量切段并后台翻译（首段阈值 20 字符、后续 80 字符；纯代码段直通；每步墙钟预算 15s），直接把中文 text chunk 流式送给界面；`session.append` 写入前把消息文本还原成英文原稿（transcript/模型历史仍为英文）并预写中文缓存，`ui.render` 同时查流式映射避免闪回英文。首个中文会等首个完整句/段翻译完成；失败段回退英文，并在 turn 完成后全量补译。
+- **翻译语境**：bridge 固定提示文本可能来自软件开发对话，使用对应语言的工程术语并保留 identifier/命令/API 名称；最近一次 recap 会清理后作为有界（≤600 字符，prompt ≤400）动态上下文注入 user 消息参考块（不进入 system、不持久化、repair 不带、session 切换清空），输出若回显上下文标签则拒绝。
 - **身份绑定**：输入通过 `session.append` 的 `e.uuid`（`door=prompt`）绑定到实际提交消息；回复通过 `requestId` / `firstBlockRenderId` / 文本 hash 匹配。并发 pending 输入按 FIFO 匹配，歧义时保留英文，不猜。
 - **持久化**：翻译结果按会话写入插件私有 `$.store`（版本化 CAS + 短暂防抖合并），完全退出重开后可恢复中文显示（包括 ESC 后的消息，只要在退出前已完成翻译）。超大历史按上限裁剪。
 - **显示切换**：`original` 显示原始 transcript 英文对话（用户消息=实际发送的英文译文，助手消息=英文原文）；`translated` 显示中文界面（用户消息=中文原文，助手消息=中文译文）。
@@ -81,7 +82,7 @@ printf '%s' '{"segments":[{"id":"s0","text":"请检查文件"}],"target":"en","p
   --once --key-file "$HOME/.claude-accounts/ds/.api-key" --timeout 18
 ```
 
-- 请求：stdin JSON，字段 `segments[]`（每项 `text`，可带定向修复字段 `previousOutput`/`reason`）、`target`（`en`/`zh-Hans`）、`purpose`、`proxy`；也兼容旧的单 `text`。
+- 请求：stdin JSON，字段 `segments[]`（每项 `text`，可带定向修复字段 `previousOutput`/`reason`）、可选 `context[]`、`target`（`en`/`zh-Hans`）、`purpose`、`proxy`；也兼容旧的单 `text`。
 - 响应：stdout `{"protocol":1,"segments":[...]}`；失败时非 0 退出，stderr 输出结构化错误 JSON（`timeout/proxy/network/auth/rate_limit/http_status/bad_response/truncated/key_error/input_too_long`），不泄露 key 或代理凭据。
 - 上游：DeepSeek `https://api.deepseek.com/chat/completions`，模型 `deepseek-flash`，`temperature=0`，显式关闭 thinking，检查 `finish_reason`；不跟随重定向。
 - 代理：由 stdin JSON 的 `proxy` 指定（也支持 `--proxy`）；不继承启动环境代理，避免混用订阅号出口。

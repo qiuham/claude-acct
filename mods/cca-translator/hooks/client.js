@@ -98,7 +98,7 @@ function parseResponse(stdout) {
   throw new TranslateError('bad_response', 0)
 }
 
-export async function translateSegments($, cfg, { segments, target, purpose, timeoutMs }) {
+export async function translateSegments($, cfg, { segments, target, purpose, timeoutMs, context }) {
   const remaining = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : DEFAULT_TIMEOUT_MS
   if (remaining < 1200) throw new TranslateError('timeout', 0)
   const processTimeout = Math.min(DEFAULT_TIMEOUT_MS, Math.max(1200, Math.floor(remaining)))
@@ -107,6 +107,7 @@ export async function translateSegments($, cfg, { segments, target, purpose, tim
   const argv = ['python3', script, '--once']
   if (cfg.keyFile) argv.push('--key-file', cfg.keyFile)
   argv.push('--timeout', String(bridgeTimeoutS))
+  const hasRepair = Array.isArray(segments) && segments.some(seg => seg && seg.previousOutput !== undefined)
   const request = {
     protocol: 1,
     target,
@@ -114,6 +115,7 @@ export async function translateSegments($, cfg, { segments, target, purpose, tim
     proxy: bridgeProxy(cfg.proxy),
     segments,
   }
+  if (!hasRepair && Array.isArray(context) && context.length) request.context = context
   let out
   try {
     out = await $.process.run(argv, {

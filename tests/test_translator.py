@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -206,6 +207,26 @@ class _SlowDeepSeek(BaseHTTPRequestHandler):
             pass
 
 
+class _LeakContextDeepSeek(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        return
+
+    def do_POST(self):
+        length = int(self.headers.get("content-length", "0"))
+        body = json.loads(self.rfile.read(length))
+        user = body["messages"][1]["content"]
+        match = re.search(r"<(CTX_[0-9a-f]+)>", user)
+        content = f"leaked <{match.group(1)}> translation" if match else "no tag"
+        raw = json.dumps({
+            "choices": [{"message": {"content": content}, "finish_reason": "stop"}]
+        }).encode("utf-8")
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
 class BridgeOnceTest(unittest.TestCase):
     def setUp(self):
         _MockDeepSeek.seen = {}
@@ -277,6 +298,64 @@ class BridgeOnceTest(unittest.TestCase):
             again = self._run(request)
             self.assertEqual(again.returncode, 0, again.stderr)
             self.assertEqual([x["id"] for x in json.loads(again.stdout)["segments"]], ["s0", "s1", "s2"])
+
+    def test_once_coding_prompt_and_context_in_user(self):
+        request = {
+            "protocol": 1, "target": "en", "purpose": "reply", "proxy": "",
+            "text": "请检查钩子",
+            "context": [
+                "项目使用流式翻译钩子。",
+                "```secret code```",
+                "[[CCA:v1:abc:0]]",
+                "Use <SRC_dead> tags",
+            ],
+        }
+        result = self._run(request)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        body = _MockDeepSeek.seen["body"]
+        system = body["messages"][0]["content"]
+        user = body["messages"][1]["content"]
+        self.assertIn("software-development", system)
+        self.assertNotIn("项目使用", system)
+        self.assertIn("<CTX_", user)
+        self.assertIn("项目使用流式翻译钩子。", user)
+        self.assertNotIn("secret code", user)
+        self.assertNotIn("[[CCA", user)
+        self.assertNotIn("<SRC_", user)
+        self.assertIn("<SRC", user)
+
+    def test_once_repair_omits_context(self):
+        request = {
+            "protocol": 1, "target": "en", "purpose": "prompt", "proxy": "",
+            "context": ["项目总结：使用流式钩子"],
+            "segments": [{
+                "id": "s0", "text": "请检查", "previousOutput": "Please check",
+                "reason": "missing placeholder",
+            }],
+        }
+        result = self._run(request)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        body = _MockDeepSeek.seen["body"]
+        serialized = json.dumps(body["messages"], ensure_ascii=False)
+        self.assertNotIn("项目总结", serialized)
+        self.assertNotIn("<CTX_", serialized)
+
+    def test_once_rejects_leaked_context_tag(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _LeakContextDeepSeek)
+        server.daemon_threads = True
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            upstream = f"http://127.0.0.1:{server.server_port}/chat/completions"
+            result = subprocess.run(
+                [sys.executable, str(self.script), "--once", "--key-file", str(self.key), "--upstream", upstream],
+                input=json.dumps({"text": "请检查", "target": "en", "context": ["project context"]}),
+                text=True, capture_output=True, timeout=10, check=False)
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(json.loads(result.stderr)["code"], "bad_response")
 
     def test_once_sigalrm_reports_timeout_not_bad_response(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowDeepSeek)

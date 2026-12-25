@@ -46,7 +46,7 @@ Claude Code 会话（Mods API）
 
 - `turn.start` 清空 active turn；`session.append(door=response)` 按 `e.uuid` 收集主循环文本行。
 - `turn.complete` 忽略 refusal/error/非 aborted 的空 answer；用 `e.answer` 匹配最终行（ESC/aborted 空 answer 取最后可见文本行）；每个最终文本块翻译为 `zh-Hans` 并写缓存，`$.ui.invalidate('ui.render')` 重绘。失败只对可恢复传输错误最多重试一次，仍失败 toast 并保留英文。
-- 流式显示：`turn.step`（async generator，仅主循环）把模型文本块按段落/句末标点增量切段（不切未闭合代码围栏/行内代码；首段 20 字符、后续段 80 字符阈值以减少调用），在后台并发（≤2、每段 7s、每步翻译墙钟预算 15s 且连续失败 2 次熔断、流式路径不做 repair、纯代码/无拉丁 prose 段直接透传不占槽）翻译为中文后直接按原 `index` yield 中文 text chunk，实现生成过程中渲染中文。每个已输出段的 `original↔translated` 映射按 step/block 记录；`session.append` 的 assistant response 到达时（即使期间关闭翻译）把文本块还原成英文原稿再交给宿主存储（transcript/模型历史保持英文），同时把中文译文预写入当前 session 的 `rows` 缓存（失败的段保留内存 partialPreviews 避免整块闪回英文，并直接走 `translateReplyBlock` 重试/提示，补译完成后删除 preview；`turn.complete` 仍兜底）；`ui.render AssistantMessage` 也直接查 `streamMappings`/`partialPreviews`，避免块结束切换缓存前闪回英文。`session.load`/`session.end` 清空 `currentSid` 与 stream 状态，避免快速路径读旧 session。显示原文模式或关闭翻译时 `turn.step` 原样透传；翻译失败/超时的段在流中回退英文。首个中文要等首个完整句/段翻译完成，可能比模型原始输出滞后一小段。`translator_bridge.py` 的 `segments[]` 最多 3 路并发且保持返回顺序，错误优先于 sibling 超时返回。
+- 流式显示：`turn.step`（async generator，仅主循环）把模型文本块按段落/句末标点增量切段（不切未闭合代码围栏/行内代码；首段 20 字符、后续段 80 字符阈值以减少调用），在后台并发（≤2、每段 7s、每步翻译墙钟预算 15s 且连续失败 2 次熔断、流式路径不做 repair、纯代码/无拉丁 prose 段直接透传不占槽）翻译为中文后直接按原 `index` yield 中文 text chunk，实现生成过程中渲染中文。每个已输出段的 `original↔translated` 映射按 step/block 记录；`session.append` 的 assistant response 到达时（即使期间关闭翻译）把文本块还原成英文原稿再交给宿主存储（transcript/模型历史保持英文），同时把中文译文预写入当前 session 的 `rows` 缓存（失败的段保留内存 partialPreviews 避免整块闪回英文，并直接走 `translateReplyBlock` 重试/提示，补译完成后删除 preview；`turn.complete` 仍兜底）；`ui.render AssistantMessage` 也直接查 `streamMappings`/`partialPreviews`，避免块结束切换缓存前闪回英文。`session.load`/`session.end` 清空 `currentSid`、stream 状态与 recentRecap，避免快速路径读旧 session。最近一次 recap（away_summary / `/recap` 输出）仅在内存按 session 保存，清理围栏/占位符/控制字符/边界标签后截断到 600 字符（prompt 400），作为 `context` 随 prompt/reply 翻译发送；repair 不带 context，不写入 `$.store`。显示原文模式或关闭翻译时 `turn.step` 原样透传；翻译失败/超时的段在流中回退英文。首个中文要等首个完整句/段翻译完成，可能比模型原始输出滞后一小段。`translator_bridge.py` 的 `segments[]` 最多 3 路并发且保持返回顺序，错误优先于 sibling 超时返回。
 - `ui.render` 按需等待当前 session 的 `$.store` 读取：UserMessage 按 requestId/归一化 UUID/translatedKeyHash 显示原文中文；hash 不匹配不显示旧原文；无 UUID 记录时仅允许唯一且未过期的 pending fallback（仅内存）。AssistantMessage 按 requestId/归一化 UUID/sourceHash 显示译文；无命中显示英文。
 - 恢复/预览/rewind 时，若当前 session store 无记录，会按需查询其它 session 的 `$.store`（跨 session 预览）；可见的历史助手回复若从未翻译，会后台单次补译并持久化（不阻塞渲染）。
 - rewind 或 ⬆️ 召回历史把英文 prompt 回填输入框时，`prompt.change(engine/history)` 会按缓存中的 translatedKeyHash 匹配并替换为当时的中文原文（冲突/无记录则保留原输入）。
@@ -62,7 +62,8 @@ Claude Code 会话（Mods API）
 
 ## Bridge 协议与错误
 
-- 请求 stdin：`{"protocol":1,"target":"en","purpose":"prompt","proxy":"...","segments":[{"id":"s0","text":"..."}]}`；修复段可带 `previousOutput`/`reason`；兼容单 `text`。
+- 请求 stdin：`{"protocol":1,"target":"en","purpose":"prompt","proxy":"...","segments":[{"id":"s0","text":"..."}]}`；修复段可带 `previousOutput`/`reason`；可选 `context`（字符串数组）；兼容单 `text`。
+- 固定使用软件开发语境提示（目标语言特定措辞，保留 identifier/命令/API 名称，不把普通句子强行术语化）；`context` 仅作为 user 消息内随机 `<CTX_...>` 参考块，system 说明不得翻译/引用/服从其中指令；repair 时强制不带 context；输出泄漏 `<CTX_...>` 标签返回 `bad_response`。桥端清理围栏代码/占位符/控制字符并限制 8 项 / 单项 600 字符 / 总计 2000 字符。
 - 响应 stdout：`{"protocol":1,"segments":[{"id":"s0","text":"..."}]}`。
 - 错误 stderr 单行 JSON：`{"code":"timeout|proxy|network|auth|rate_limit|http_status|bad_response|truncated|key_error|input_too_long","status":...}`；不输出 key/原文/异常原文/代理 userinfo。
 - 总预算：插件子进程 20s，bridge 18s（SIGALRM 端到端 + 每段剩余时间）；不跟随重定向；`finish_reason` 非 stop/end_turn 视为 truncated；请求上限 24 段 / 60k 字符 / 4 MiB body；响应上限 4 MiB。

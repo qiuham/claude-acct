@@ -6,6 +6,7 @@ type Body = {
   target: string
   purpose: string
   proxy?: string
+  context?: string[]
   segments?: { id: string; text: string; previousOutput?: string; reason?: string }[]
 }
 
@@ -855,6 +856,52 @@ test('session.end 后 renderSession 重新读取新 session id', async ($, on) =
   expect(idCalls).toBeGreaterThan(before)
   await ui1.unmount()
   await ui2.unmount()
+})
+
+test('recap 作为有界上下文注入翻译，repair/session.end 不携带', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body, index) => {
+    const text = body.segments?.[0]?.text || ''
+    if (text.includes('Project uses')) return '项目摘要'
+    if (body.segments?.[0]?.previousOutput !== undefined) {
+      const token = (text.match(/\[\[CCA:v1:[^\]]+\]\]/) || [])[0] || ''
+      return `Please check ${token}`
+    }
+    return '检查'
+  })
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  on('session.end', () => ({ sessionId: 's-ctx' }))
+  on('session.id', () => ({ value: 's-ctx' }))
+  capturePrompt(on, [])
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.session.append({
+    door: 'notice',
+    origin: { kind: 'engine' },
+    uuid: 'recap-ctx',
+    message: {
+      type: 'system',
+      name: 'away_summary',
+      content: [{ type: 'text', text: 'Project uses the streaming hook in register.js. ```js\nsecret()\n``` [[CCA:v1:abc:0]]' }],
+    },
+  })
+  calls.length = 0
+  const submitted: any = await $.prompt.submit({
+    text: '请检查 /tmp/a.py',
+    origin: { kind: 'composer' },
+    asUser: true,
+  })
+  expect(submitted.text).toBe('Please check /tmp/a.py')
+  expect(calls.length).toBe(2)
+  expect(calls[0].body.context).toEqual(['Project uses the streaming hook in register.js.'])
+  expect(calls[1].body.segments?.[0]?.previousOutput).toBeDefined()
+  expect(calls[1].body.context).toBeUndefined()
+  await $.session.end({} as any)
+  calls.length = 0
+  await $.prompt.submit({ text: '再检查', origin: { kind: 'composer' }, asUser: true })
+  expect(calls.length).toBeGreaterThan(0)
+  expect((calls[0].body as any).context).toBeUndefined()
 })
 
 test('/cca btw 在 Pane 中翻译显示，不返回 transcript 文本', async ($, on) => {

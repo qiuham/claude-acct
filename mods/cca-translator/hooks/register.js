@@ -37,6 +37,8 @@ const STREAM_MAX_CONSECUTIVE_FAILURES = 2
 const STREAM_FIRST_MIN_SEGMENT_CHARS = 20
 const STREAM_FOLLOWUP_MIN_SEGMENT_CHARS = 80
 const STREAM_TRANSLATE_CONCURRENCY = 2
+const RECAP_CONTEXT_MAX_CHARS = 600
+const RECAP_CONTEXT_PROMPT_MAX_CHARS = 400
 const STREAM_MAX_MAPPINGS = 100
 const STREAM_MAX_SEGMENT_CHARS = 600
 const BTW_PANE_ID = 'cca-btw'
@@ -96,6 +98,32 @@ function textBlocks(content) {
   return out
 }
 
+function sanitizeRecapContextText(text, maxChars) {
+  let value = String(text || '')
+  value = value.replace(/```[\s\S]*?```/g, ' ').replace(/~~~[\s\S]*?~~~/g, ' ')
+  value = value.replace(/\[\[CCA[^\]]*\]\]/g, ' ')
+  value = value.replace(/<\/?(?:SRC|CTX)[^>\n]{0,120}>/gi, ' ')
+  value = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+  value = value.replace(/\s+/g, ' ').trim()
+  if (maxChars > 0 && value.length > maxChars) value = value.slice(0, maxChars).trim()
+  return value
+}
+
+function rememberRecapText(s, text) {
+  if (!s || !text) return
+  const clean = sanitizeRecapContextText(text, RECAP_CONTEXT_MAX_CHARS)
+  if (clean) s.recentRecap = clean
+}
+
+function recapContextFor(s, purpose, sourceText) {
+  if (!s || !s.recentRecap) return undefined
+  const maxChars = purpose === 'prompt' ? RECAP_CONTEXT_PROMPT_MAX_CHARS : RECAP_CONTEXT_MAX_CHARS
+  const clean = sanitizeRecapContextText(s.recentRecap, maxChars)
+  if (!clean) return undefined
+  if (sourceText && normalizeForHash(clean) === normalizeForHash(sourceText)) return undefined
+  return [clean]
+}
+
 function emptySession(sid) {
   return {
     sid,
@@ -105,6 +133,7 @@ function emptySession(sid) {
     inputs: new Map(),
     rows: new Map(),
     fallbackOutputs: new Map(),
+    recentRecap: '',
     saveTimer: null,
     saving: Promise.resolve(),
     dirty: false,
@@ -702,7 +731,7 @@ function lookupCrossAssistant(ctx, requestId, sourceHash) {
   return lookupAssistantInMaps(ctx.crossRows, ctx.crossFallback, requestId, sourceHash)
 }
 
-async function translateAll($, ctx, source, { target, purpose, requireEnglish, budgetMs, noRepair }) {
+async function translateAll($, ctx, source, { target, purpose, requireEnglish, budgetMs, noRepair, context }) {
   const deadlineAt = Date.now() + (budgetMs || TOTAL_TRANSLATION_BUDGET_MS)
   const chunks = splitTextSegments(source, MAX_SEGMENT_CHARS)
   const prepared = []
@@ -735,7 +764,14 @@ async function translateAll($, ctx, source, { target, purpose, requireEnglish, b
   const send = (segments) => {
     const timeoutMs = deadlineAt - Date.now()
     if (timeoutMs < 1200) return Promise.reject(new TranslateError('timeout', 0))
-    return translateSegments($, ctx.cfg, { segments, target, purpose, timeoutMs })
+    const hasRepair = Array.isArray(segments) && segments.some(seg => seg && seg.previousOutput !== undefined)
+    return translateSegments($, ctx.cfg, {
+      segments,
+      target,
+      purpose,
+      timeoutMs,
+      context: hasRepair ? undefined : context,
+    })
   }
 
   const outMap = new Map()
@@ -940,6 +976,7 @@ function createStreamTranslator($, ctx) {
         requireEnglish: false,
         budgetMs,
         noRepair: true,
+        context: recapContextFor(ctx.sessions.get(ctx.currentSid), 'reply', job.text),
       }).then(
         text => {
           failures = 0
@@ -1118,6 +1155,7 @@ async function translateReplyBlock($, ctx, s, block, attempt = 1, quiet = false)
       target: 'zh-Hans',
       purpose: 'reply',
       requireEnglish: false,
+      context: recapContextFor(s, 'reply', block.text),
     })
     if (!translation || !translation.trim()) throw new Error('empty reply translation')
     const at = Date.now()
@@ -1523,6 +1561,7 @@ export function register(on, options = {}) {
   on('session.load', async ($, e, next) => {
     ctx.currentSid = ''
     ctx.partialPreviews.clear()
+    for (const sess of ctx.sessions.values()) sess.recentRecap = ''
     if (Array.isArray(e.messages)) ctx.rewindUntil = Date.now() + 10_000
     ctx.streamMappings = []
     ctx.crossLoaded = false
@@ -1656,6 +1695,7 @@ export function register(on, options = {}) {
         target: 'en',
         purpose: 'prompt',
         requireEnglish: true,
+        context: recapContextFor(preSession, 'prompt', text),
       })
     } catch (err) {
       if (err instanceof ProtectedCjkError) {
@@ -1701,6 +1741,8 @@ export function register(on, options = {}) {
     if (!ctx.cfg.enabled) return next(ev)
     if (!s) return next(ev)
     if (isRecapNotice(ev)) {
+      const texts = textBlocks(ev.message.content).filter(t => t && t.trim())
+      if (texts.length) rememberRecapText(s, texts.join('\n'))
       const rewritten = await translateRecapNotice($, ctx, ev)
       if (rewritten) return next(rewritten)
     }
@@ -2074,11 +2116,11 @@ export function register(on, options = {}) {
   on('ui.render', { component: 'CommandOutput' }, async ($, e, next) => {
     if (!ctx.cfg.enabled) return next(e)
     if (e.props?.command !== 'recap') return next(e)
-    await loadDisplayPref($, ctx)
-    if (ctx.displayMode === 'original') return next(e)
     const text = typeof e.props?.text === 'string' ? e.props.text : ''
     if (!text.trim()) return next(e)
     const s = await renderSession($, ctx)
+    if (s && s.loaded) rememberRecapText(s, text)
+    if (ctx.displayMode === 'original') return next(e)
     if (!s || !s.loaded) return next(e)
     const sourceHash = hashNorm(text)
     let translation = lookupAssistantTranslation(s, e.requestId, sourceHash)
@@ -2096,6 +2138,7 @@ export function register(on, options = {}) {
   on('session.end', async ($, e, next) => {
     ctx.currentSid = ''
     ctx.partialPreviews.clear()
+    for (const sess of ctx.sessions.values()) sess.recentRecap = ''
     ctx.streamMappings = []
     ctx.activeTurn = null
     ctx.pendingInputs = []
