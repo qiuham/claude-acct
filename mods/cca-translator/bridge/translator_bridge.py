@@ -331,15 +331,18 @@ def _translate_segments(segments, *, target, key, upstream, model, opener_proxy,
     for thread in threads:
         thread.start()
     while time.monotonic() < deadline:
-        if any(exc is not None for exc in errors) or active_workers[0] <= 0:
-            break
+        with lock:
+            if any(exc is not None for exc in errors) or active_workers[0] <= 0:
+                break
         wake.wait(timeout=max(0.0, deadline - time.monotonic()))
+    with lock:
+        unfinished = active_workers[0] > 0
     for exc in errors:
         if exc is not None:
             if isinstance(exc, BridgeError):
                 raise exc
             raise BridgeError("network")
-    if any(thread.is_alive() for thread in threads):
+    if unfinished:
         raise BridgeError("timeout")
     return [{"id": segments[index]["id"], "text": results[index]} for index in range(len(segments))]
 

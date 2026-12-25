@@ -259,6 +259,25 @@ class BridgeOnceTest(unittest.TestCase):
         self.assertEqual(result2.returncode, 0, result2.stderr)
         self.assertEqual(len(_MockDeepSeek.seen["body"]["messages"]), 4)
 
+    def test_once_multiple_segments_preserve_order(self):
+        request = {
+            "protocol": 1, "target": "en", "purpose": "reply", "proxy": "",
+            "segments": [
+                {"id": "s0", "text": "第一段"},
+                {"id": "s1", "text": "第二段"},
+                {"id": "s2", "text": "第三段"},
+            ],
+        }
+        result = self._run(request)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual([x["id"] for x in data["segments"]], ["s0", "s1", "s2"])
+        self.assertEqual([x["text"] for x in data["segments"]], ["Please check the file"] * 3)
+        for _ in range(4):
+            again = self._run(request)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertEqual([x["id"] for x in json.loads(again.stdout)["segments"]], ["s0", "s1", "s2"])
+
     def test_once_sigalrm_reports_timeout_not_bad_response(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowDeepSeek)
         server.daemon_threads = True
