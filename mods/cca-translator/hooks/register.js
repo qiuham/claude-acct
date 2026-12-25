@@ -43,6 +43,7 @@ const TRANSLATOR_AGENTS_PATH = '.claude/translator/AGENTS.md'
 const TRANSLATOR_RECAP_PATH = '.claude/translator/recap.md'
 const TRANSLATOR_INSTRUCTIONS_MAX_CHARS = 1200
 const TRANSLATOR_FILE_READ_MAX_CHARS = 16000
+const TRANSLATOR_FILE_READ_TIMEOUT_MS = 1200
 const STREAM_MAX_MAPPINGS = 100
 const STREAM_MAX_SEGMENT_CHARS = 600
 const BTW_PANE_ID = 'cca-btw'
@@ -130,9 +131,21 @@ function sanitizeInstructionsText(text) {
 
 async function readOptionalTextFile($, path) {
   try {
-    const result = await $.fs.read(path)
-    const text = typeof result === 'string' ? result : (result && typeof result.text === 'string' ? result.text : '')
-    return text.length > TRANSLATOR_FILE_READ_MAX_CHARS ? text.slice(0, TRANSLATOR_FILE_READ_MAX_CHARS) : text
+    const read = Promise.resolve().then(() => $.fs.read(path)).then(result => {
+      const text = typeof result === 'string' ? result : (result && typeof result.text === 'string' ? result.text : '')
+      return text.length > TRANSLATOR_FILE_READ_MAX_CHARS ? text.slice(0, TRANSLATOR_FILE_READ_MAX_CHARS) : text
+    })
+    let timer = null
+    try {
+      return await Promise.race([
+        read,
+        new Promise(resolve => {
+          timer = $.clock.after(TRANSLATOR_FILE_READ_TIMEOUT_MS, () => resolve(''))
+        }),
+      ])
+    } finally {
+      cancelTimer(timer)
+    }
   } catch {
     return ''
   }
@@ -1305,11 +1318,19 @@ function looksLikeCompactionSummary(text) {
   return /^(?:This session is being continued from a previous conversation|The following is a summary of the conversation|Summary of the conversation so far)/i.test(head)
 }
 
+function recapNoticeName(e) {
+  if (!e || !e.message || e.message.type !== 'system') return ''
+  if (e.agentId !== undefined && e.agentId !== null) return ''
+  return e.message.name || e.message.subtype || ''
+}
+
 function isRecapNotice(e) {
-  if (!e || !e.message || e.message.type !== 'system') return false
-  if (e.agentId !== undefined && e.agentId !== null) return false
-  const name = e.message.name || e.message.subtype || ''
+  const name = recapNoticeName(e)
   return name === 'away_summary' || name === 'post_turn_summary'
+}
+
+function isRollingRecapNotice(e) {
+  return recapNoticeName(e) === 'away_summary'
 }
 
 async function translateRecapNotice($, ctx, e) {
@@ -1786,7 +1807,7 @@ export function register(on, options = {}) {
   })
 
   on('session.append', async ($, e, next) => {
-    if (isRecapNotice(e)) {
+    if (isRollingRecapNotice(e)) {
       const recapTexts = textBlocks(e.message.content).filter(t => t && t.trim())
       await writeRollingRecap($, recapTexts.join('\n'))
     }

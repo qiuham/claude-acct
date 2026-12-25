@@ -1054,6 +1054,57 @@ test('away_summary 清理后为空时清空旧滚动 recap 文件', async ($, on
   expect(files.get('.claude/translator/recap.md')).toBe('')
 })
 
+test('post_turn_summary 不覆盖滚动 recap 文件', async ($, on) => {
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  const files = new Map<string, string>([
+    ['.claude/translator/recap.md', 'away summary recap\n'],
+  ])
+  mockTranslate(on, calls, () => ({ code: 'bad_response' }))
+  const normPath = (p: any) => {
+    const text = String(p || '')
+    const index = text.lastIndexOf('.claude/translator/')
+    return index >= 0 ? text.slice(index) : text
+  }
+  on('fs.read', (_$: any, e: any) => ({ value: files.get(normPath(e.path)) || '' }))
+  on('fs.write', (_$: any, e: any) => {
+    files.set(normPath(e.path), e.text)
+    return { value: undefined }
+  })
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.session.append({
+    door: 'notice',
+    origin: { kind: 'engine' },
+    uuid: 'post-turn',
+    message: {
+      type: 'system',
+      name: 'post_turn_summary',
+      content: [{ type: 'text', text: 'Per-turn summary should not replace away_summary recap.' }],
+    },
+  })
+  expect(files.get('.claude/translator/recap.md')).toBe('away summary recap\n')
+})
+
+test('文件读取卡住时超时跳过上下文', async ($, on) => {
+  const clock = mock.clock(on)
+  mock.store(on)
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, () => ({ segments: [{ id: 's0', text: 'Please check.' }] }))
+  capturePrompt(on, [])
+  on('fs.read', () => new Promise(() => {}))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const pending: Promise<any> = $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
+  await clock.advance(0)
+  await clock.advance(1300)
+  const result = await pending
+  expect(result.text).toBe('Please check.')
+  expect(calls.length).toBe(1)
+  expect(calls[0].body.context).toBeUndefined()
+  expect(calls[0].body.instructions).toBeUndefined()
+})
+
 test('每次流式翻译都重新读取文件上下文', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []
