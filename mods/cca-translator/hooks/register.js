@@ -43,6 +43,7 @@ const TRANSLATOR_AGENTS_PATH = '.claude/translator/AGENTS.md'
 const TRANSLATOR_INSTRUCTIONS_MAX_CHARS = 1200
 const TRANSLATOR_FILE_READ_MAX_CHARS = 16000
 const TRANSLATOR_FILE_READ_TIMEOUT_MS = 1200
+const TRANSLATOR_ENV_TIMEOUT_MS = 500
 const STREAM_MAX_MAPPINGS = 100
 const STREAM_MAX_SEGMENT_CHARS = 600
 const BTW_PANE_ID = 'cca-btw'
@@ -171,19 +172,34 @@ function trimTrailingSlash(path) {
   return String(path || '').replace(/\/+$/, '')
 }
 
+async function withClockTimeout($, promise, ms, fallback) {
+  let timer = null
+  try {
+    return await Promise.race([
+      promise,
+      new Promise(resolve => {
+        timer = $.clock.after(ms, () => resolve(fallback))
+      }),
+    ])
+  } catch {
+    return fallback
+  } finally {
+    cancelTimer(timer)
+  }
+}
+
 async function translatorAgentsPaths($) {
   const paths = []
   const add = (path) => {
     if (path && !paths.includes(path)) paths.push(path)
   }
-  try {
-    const [home, configDir] = await Promise.all([
-      $.env.get('HOME'),
-      $.env.get('CLAUDE_CONFIG_DIR'),
-    ])
-    if (home) add(trimTrailingSlash(home) + '/.claude/translator/AGENTS.md')
-    if (configDir) add(trimTrailingSlash(configDir) + '/translator/AGENTS.md')
-  } catch { /* 无 env 时忽略 */ }
+  const env = await withClockTimeout($, Promise.all([
+    $.env.get('HOME'),
+    $.env.get('CLAUDE_CONFIG_DIR'),
+  ]), TRANSLATOR_ENV_TIMEOUT_MS, [])
+  const [home, configDir] = Array.isArray(env) ? env : []
+  if (home) add(trimTrailingSlash(home) + '/.claude/translator/AGENTS.md')
+  if (configDir) add(trimTrailingSlash(configDir) + '/translator/AGENTS.md')
   add(TRANSLATOR_AGENTS_PATH)
   return paths
 }
@@ -1594,9 +1610,14 @@ async function runBtwCommand($, ctx, questionText) {
 const ASK_CACHE_MAX = 500
 const ASK_BATCH_SIZE = 9
 const ASK_TRANSLATE_TIMEOUT_MS = 15000
+const ASK_MAX_ITEM_CHARS = 2000
+const ASK_MAX_FIELDS = 60
+const ASK_MAX_SOURCE_CHARS = 6000
+const ASK_MAX_QUESTIONS = 16
+const ASK_MAX_OPTIONS = 16
 
 function askNeedsTranslation(text) {
-  return typeof text === 'string' && text.trim() && /[A-Za-z]/.test(text)
+  return typeof text === 'string' && text.length <= ASK_MAX_ITEM_CHARS && text.trim() && /[A-Za-z]/.test(text)
 }
 
 function askSourceTexts(questions) {
@@ -1608,7 +1629,9 @@ function askSourceTexts(questions) {
     texts.push(value)
   }
   if (!Array.isArray(questions)) return texts
-  for (const q of questions) {
+  const questionCount = Math.min(questions.length, ASK_MAX_QUESTIONS)
+  for (let qi = 0; qi < questionCount; qi++) {
+    const q = questions[qi]
     if (!q || typeof q !== 'object') continue
     add(q.title)
     add(q.question)
@@ -1617,7 +1640,9 @@ function askSourceTexts(questions) {
     add(q.placeholder)
     add(q.unit)
     if (Array.isArray(q.options)) {
-      for (const option of q.options) {
+      const optionCount = Math.min(q.options.length, ASK_MAX_OPTIONS)
+      for (let oi = 0; oi < optionCount; oi++) {
+        const option = q.options[oi]
         if (!option || typeof option !== 'object') continue
         add(option.label)
         add(option.description)
@@ -1663,13 +1688,17 @@ function scheduleAskTranslation($, ctx, questions) {
   const pending = sourceTexts.filter(text => !ctx.askCache.has(text) && !ctx.askInflight.has(text) && !ctx.askFailed.has(text))
   if (!pending.length) return
   const prepared = []
+  let sourceChars = 0
   for (const text of pending) {
     const built = buildTemplate(text)
-    if (!built.hasLatinProse) {
+    if (!built.hasLatinProse
+        || prepared.length >= ASK_MAX_FIELDS
+        || sourceChars + text.length > ASK_MAX_SOURCE_CHARS) {
       ctx.askFailed.add(text)
       continue
     }
     prepared.push({ text, built })
+    sourceChars += text.length
   }
   if (!prepared.length) return
   for (const item of prepared) ctx.askInflight.add(item.text)
