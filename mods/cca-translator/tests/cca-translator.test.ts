@@ -1314,6 +1314,50 @@ test('AskUserQuestion 自定义中文回答回译为英文', async ($, on) => {
   expect(calls.some(c => c.body.target === 'en')).toBe(true)
 })
 
+test('AskUserQuestion 多选数组答案与 annotations 对象也还原/回译', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  mock.env(on, { HOME: '/home/u', CLAUDE_CONFIG_DIR: '/home/u/.claude-accounts/ds' })
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({
+    segments: body.segments?.map(s => ({
+      id: s.id,
+      text: body.target === 'en' ? 'English free text' : `中文:${s.text}`,
+    })),
+  }))
+  on('fs.read', () => ({ value: '' }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  const questions = [{
+    question: 'Which library should we use?', header: 'Library',
+    options: [
+      { label: 'React', description: 'UI library' },
+      { label: 'Vue', description: 'Framework' },
+    ],
+    multiSelect: true,
+  }]
+  on('tool.run', { tool: 'AskUserQuestion' }, () => ({
+    result: {
+      questions,
+      answers: { '中文:Which library should we use?': ['中文:React', '中文:Vue'] },
+      annotations: { '中文:Which library should we use?': { notes: '手写备注' } },
+      response: '手写备注',
+    },
+  }))
+  on('ui.render', { component: 'AskUserQuestion' }, async ($: any, e: any, next: any) => next(e))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AskUserQuestion',
+    props: { tool: 'AskUserQuestion', questions },
+  } as any)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  calls.length = 0
+  const res: any = await $.tool.call({ tool: 'AskUserQuestion', questions })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(res.result.answers['Which library should we use?']).toEqual(['React', 'Vue'])
+  expect(res.result.annotations['Which library should we use?'].notes).toBe('English free text')
+  expect(res.result.response).toBe('English free text')
+})
+
 test('每次流式翻译都重新读取 AGENTS.md 并带上内存 recap', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []

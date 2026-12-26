@@ -193,11 +193,14 @@ async function translatorAgentsPaths($) {
   const add = (path) => {
     if (path && !paths.includes(path)) paths.push(path)
   }
-  const env = await withClockTimeout($, Promise.all([
-    $.env.get('HOME'),
-    $.env.get('CLAUDE_CONFIG_DIR'),
-  ]), TRANSLATOR_ENV_TIMEOUT_MS, [])
-  const [home, configDir] = Array.isArray(env) ? env : []
+  let homePromise
+  let configPromise
+  try { homePromise = $.env.get('HOME') } catch { homePromise = Promise.resolve('') }
+  try { configPromise = $.env.get('CLAUDE_CONFIG_DIR') } catch { configPromise = Promise.resolve('') }
+  const [home, configDir] = await Promise.all([
+    withClockTimeout($, homePromise, TRANSLATOR_ENV_TIMEOUT_MS, ''),
+    withClockTimeout($, configPromise, TRANSLATOR_ENV_TIMEOUT_MS, ''),
+  ])
   if (home) add(trimTrailingSlash(home) + '/.claude/translator/AGENTS.md')
   if (configDir) add(trimTrailingSlash(configDir) + '/translator/AGENTS.md')
   add(TRANSLATOR_AGENTS_PATH)
@@ -1615,9 +1618,34 @@ const ASK_MAX_FIELDS = 60
 const ASK_MAX_SOURCE_CHARS = 6000
 const ASK_MAX_QUESTIONS = 16
 const ASK_MAX_OPTIONS = 16
+const ASK_FAILED_MAX = 500
+const ASK_FAILED_TTL_MS = 60000
 
 function askNeedsTranslation(text) {
   return typeof text === 'string' && text.length <= ASK_MAX_ITEM_CHARS && text.trim() && /[A-Za-z]/.test(text)
+}
+
+function markAskFailed(ctx, text) {
+  ctx.askFailed.delete(text)
+  ctx.askFailed.set(text, Date.now())
+  if (ctx.askFailed.size > ASK_FAILED_MAX) {
+    const drop = ctx.askFailed.size - ASK_FAILED_MAX
+    let removed = 0
+    for (const key of ctx.askFailed.keys()) {
+      ctx.askFailed.delete(key)
+      if (++removed >= drop) break
+    }
+  }
+}
+
+function isAskFailed(ctx, text) {
+  const at = ctx.askFailed.get(text)
+  if (at === undefined) return false
+  if (Date.now() - at >= ASK_FAILED_TTL_MS) {
+    ctx.askFailed.delete(text)
+    return false
+  }
+  return true
 }
 
 function askSourceTexts(questions) {
@@ -1685,7 +1713,7 @@ function applyAskTranslations(questions, cache) {
 function scheduleAskTranslation($, ctx, questions) {
   if (!ctx.cfg.enabled) return
   const sourceTexts = askSourceTexts(questions)
-  const pending = sourceTexts.filter(text => !ctx.askCache.has(text) && !ctx.askInflight.has(text) && !ctx.askFailed.has(text))
+  const pending = sourceTexts.filter(text => !ctx.askCache.has(text) && !ctx.askInflight.has(text) && !isAskFailed(ctx, text))
   if (!pending.length) return
   const prepared = []
   let sourceChars = 0
@@ -1694,7 +1722,7 @@ function scheduleAskTranslation($, ctx, questions) {
     if (!built.hasLatinProse
         || prepared.length >= ASK_MAX_FIELDS
         || sourceChars + text.length > ASK_MAX_SOURCE_CHARS) {
-      ctx.askFailed.add(text)
+      markAskFailed(ctx, text)
       continue
     }
     prepared.push({ text, built })
@@ -1752,7 +1780,7 @@ function scheduleAskTranslation($, ctx, questions) {
             ctx.askFailed.delete(entry.text)
             added = true
           } catch {
-            ctx.askFailed.add(entry.text)
+            markAskFailed(ctx, entry.text)
           }
         }
         if (ctx.askCache.size > ASK_CACHE_MAX) {
@@ -1800,7 +1828,7 @@ export function register(on, options = {}) {
     prefsLoading: null,
     askCache: new Map(),
     askInflight: new Set(),
-    askFailed: new Set(),
+    askFailed: new Map(),
     commandRegistered: false,
     btw: { history: [], index: -1, seq: 0, abort: null },
   }
@@ -1865,6 +1893,7 @@ export function register(on, options = {}) {
     ctx.currentSid = ''
     ctx.partialPreviews.clear()
     for (const sess of ctx.sessions.values()) sess.recentRecap = ''
+    ctx.askFailed.clear()
     if (Array.isArray(e.messages)) ctx.rewindUntil = Date.now() + 10_000
     ctx.streamMappings = []
     ctx.crossLoaded = false
@@ -2365,16 +2394,30 @@ export function register(on, options = {}) {
     for (const [src, dst] of ctx.askCache) {
       if (typeof dst === 'string' && dst && !reverse.has(dst)) reverse.set(dst, src)
     }
-    const mapCached = (value) => {
+    const mapCachedText = (value) => {
       if (typeof value !== 'string' || !hasScriptCjk(value)) return value
-      return reverse.get(value) || value
+      const exact = reverse.get(value)
+      if (exact) return exact
+      const parts = value.split(/,\s*/)
+      if (parts.length > 1 && parts.every(part => reverse.has(part))) {
+        return parts.map(part => reverse.get(part)).join(', ')
+      }
+      return value
     }
     const freeTexts = new Set()
     const mapValue = (value) => {
-      if (typeof value !== 'string') return value
-      const cached = mapCached(value)
-      if (cached !== value) return cached
-      if (hasScriptCjk(value)) freeTexts.add(value)
+      if (typeof value === 'string') {
+        const cached = mapCachedText(value)
+        if (cached !== value) return cached
+        if (hasScriptCjk(value)) freeTexts.add(value)
+        return value
+      }
+      if (Array.isArray(value)) return value.map(mapValue)
+      if (value && typeof value === 'object') {
+        const out = {}
+        for (const [key, item] of Object.entries(value)) out[key] = mapValue(item)
+        return out
+      }
       return value
     }
     const result = res.result
@@ -2386,7 +2429,7 @@ export function register(on, options = {}) {
         const copyQ = { ...q }
         for (const key of ['title', 'question', 'header', 'description', 'placeholder', 'unit']) {
           if (typeof copyQ[key] === 'string') {
-            const mapped = mapCached(copyQ[key])
+            const mapped = mapCachedText(copyQ[key])
             if (mapped !== copyQ[key]) { copyQ[key] = mapped; changed = true }
           }
         }
@@ -2396,7 +2439,7 @@ export function register(on, options = {}) {
             const copy = { ...option }
             for (const key of ['label', 'description']) {
               if (typeof copy[key] === 'string') {
-                const mapped = mapCached(copy[key])
+                const mapped = mapCachedText(copy[key])
                 if (mapped !== copy[key]) { copy[key] = mapped; changed = true }
               }
             }
@@ -2410,7 +2453,7 @@ export function register(on, options = {}) {
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj
       const out = {}
       for (const [key, value] of Object.entries(obj)) {
-        const mappedKey = mapCached(key)
+        const mappedKey = mapCachedText(key)
         if (mappedKey !== key) changed = true
         const mappedValue = mapValue(value)
         if (mappedValue !== value) changed = true
@@ -2439,18 +2482,25 @@ export function register(on, options = {}) {
         } catch { /* 翻译失败保留用户原文 */ }
       }
       if (translated.size) {
-        const replaceAll = (value) => (typeof value === 'string' && translated.has(value) ? translated.get(value) : value)
-        if (nextResult.answers) {
-          const out = {}
-          for (const [key, value] of Object.entries(nextResult.answers)) out[key] = replaceAll(value)
-          nextResult.answers = out
+        const replaceValue = (value) => {
+          if (typeof value === 'string') return translated.has(value) ? translated.get(value) : value
+          if (Array.isArray(value)) return value.map(replaceValue)
+          if (value && typeof value === 'object') {
+            const out = {}
+            for (const [key, item] of Object.entries(value)) out[key] = replaceValue(item)
+            return out
+          }
+          return value
         }
-        if (nextResult.annotations) {
+        const replaceMap = (obj) => {
+          if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj
           const out = {}
-          for (const [key, value] of Object.entries(nextResult.annotations)) out[key] = replaceAll(value)
-          nextResult.annotations = out
+          for (const [key, value] of Object.entries(obj)) out[key] = replaceValue(value)
+          return out
         }
-        if (typeof nextResult.response === 'string') nextResult.response = replaceAll(nextResult.response)
+        nextResult.answers = replaceMap(nextResult.answers)
+        nextResult.annotations = replaceMap(nextResult.annotations)
+        if (typeof nextResult.response === 'string') nextResult.response = replaceValue(nextResult.response)
         changed = true
       }
     }
@@ -2567,6 +2617,7 @@ export function register(on, options = {}) {
     ctx.currentSid = ''
     ctx.partialPreviews.clear()
     for (const sess of ctx.sessions.values()) sess.recentRecap = ''
+    ctx.askFailed.clear()
     ctx.streamMappings = []
     ctx.activeTurn = null
     ctx.pendingInputs = []
