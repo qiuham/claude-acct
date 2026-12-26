@@ -31,12 +31,13 @@ proxy=<留空=跟随 CCA/Claude 环境代理；none=强制直连；URL=显式覆
 - **显式标记**：模板中要求全角标点规范化（英文回复里不出现全角标点），并校验英文结果不含 CJK 字符。
 - **回复**：主循环的 `turn.complete` 到达后按最终正文逐块翻译（`zh-Hans`）；**ESC 中止的 turn 也会翻译最终正文**。失败/超时/超长时界面保留英文原文，不阻塞对话。
 - **流式中文显示**：`turn.step` 在模型输出过程中按段落/句末标点增量切段并后台翻译（首段阈值 20 字符、后续 80 字符；纯代码段直通；每步墙钟预算 15s），直接把中文 text chunk 流式送给界面；`session.append` 写入前把消息文本还原成英文原稿（transcript/模型历史仍为英文）并预写中文缓存，`ui.render` 同时查流式映射避免闪回英文。首个中文会等首个完整句/段翻译完成；失败段回退英文，并在 turn 完成后全量补译。
-- **翻译语境**：bridge 固定提示文本可能来自软件开发对话，使用对应语言的工程术语并保留 identifier/命令/API 名称；项目内 `.claude/translator/AGENTS.md` 可写自定义补充偏好（≤1200 字符，仅作术语/风格偏好，不能覆盖固定规则；请只放可信内容）。`AGENTS.md` 在每次实际翻译前重新读取并注入（读取超时 1.2s 则按无上下文继续）。滚动 recap 仅保存在插件内存中（away_summary 到达时更新，即使翻译关闭也更新；不落盘），作为有界 ≤600 字符、prompt ≤400 的 user 消息参考块注入每次翻译；翻译 recap 自身时不注入刚更新的 recap；repair 与 bad_response 回退重试不带 context/instructions；输出若回显 `<CTX_...>` 标签则拒绝。
+- **翻译语境**：bridge 固定提示文本可能来自软件开发对话，使用对应语言的工程术语并保留 identifier/命令/API 名称；`AGENTS.md` 支持全局共享 `~/.claude/translator/AGENTS.md`、账号级 `$CLAUDE_CONFIG_DIR/translator/AGENTS.md` 和项目级 `.claude/translator/AGENTS.md`，按此顺序合并（总 ≤1200 字符，仅作术语/风格偏好，不能覆盖固定规则；请只放可信内容），每次实际翻译前重新读取并注入（读取超时 1.2s 则按无上下文继续）。滚动 recap 仅保存在插件内存中（away_summary 到达时更新，即使翻译关闭也更新；不落盘），作为有界 ≤600 字符、prompt ≤400 的 user 消息参考块注入每次翻译；翻译 recap 自身时不注入刚更新的 recap；repair 与 bad_response 回退重试不带 context/instructions；输出若回显 `<CTX_...>` 标签则拒绝。
 - **身份绑定**：输入通过 `session.append` 的 `e.uuid`（`door=prompt`）绑定到实际提交消息；回复通过 `requestId` / `firstBlockRenderId` / 文本 hash 匹配。并发 pending 输入按 FIFO 匹配，歧义时保留英文，不猜。
 - **持久化**：翻译结果按会话写入插件私有 `$.store`（版本化 CAS + 短暂防抖合并），完全退出重开后可恢复中文显示（包括 ESC 后的消息，只要在退出前已完成翻译）。超大历史按上限裁剪。
 - **显示切换**：`original` 显示原始 transcript 英文对话（用户消息=实际发送的英文译文，助手消息=英文原文）；`translated` 显示中文界面（用户消息=中文原文，助手消息=中文译文）。
 - **可见范围**：仅处理主循环（`agentId == null`）的 `UserMessage` / `AssistantMessage` 正文、compaction summary、`/recap` 输出与自动 recap 行；thinking、工具结果、子代理消息、`/btw` 内置 overlay 不翻译（`/btw` 不走 hooks/ui.render）。
 - **recap**：`/recap` 命令的 `CommandOutput` 支持翻译并按 `F2/Alt+Z` 切换原文/译文；自动 `away_summary` recap 行在写入时翻译为中文（没有宿主渲染 hook，已生成的行不能再动态切回英文，切换显示模式后对后续 recap 生效）。
+- **AskUserQuestion 对话框**：Claude 提问时通过 `ui.render`（`AskUserQuestion`）把 `question`、`header`、`description`、选项 `label`/`description`、`placeholder`/`unit` 译为中文并保留原 schema/`multiSelect`/数值范围等字段；`tool.call` 时提前后台翻译，完成后 `$.ui.invalidate` 重绘；相同文本缓存复用；显示原文模式或关闭翻译时保持英文；`preview` 不翻译。
 - **历史补译**：恢复会话或 rewind 后，尚未翻译的旧助手回复与历史 `/recap` 输出在可见时后台补译并写入缓存；已缓存的直接显示中文。
 - **流式限制**：按句/段翻译粒度不如整段上下文连贯，首个中文要等句界 + 翻译延迟；关闭翻译或显示原文模式时 `turn.step` 原样透传。
 - **输入回填**：rewind 或按 ⬆️ 召回历史时，若回填的是之前翻译后的英文 prompt，插件按缓存映射恢复当时的中文原文。

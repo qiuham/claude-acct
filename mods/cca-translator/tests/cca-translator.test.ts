@@ -1170,6 +1170,70 @@ test('每轮回复翻译也读取最新 recap 与 AGENTS', async ($, on) => {
   expect(replyCall?.body.instructions).toBe('Reply instruction.')
 })
 
+test('AGENTS.md 支持全局共享、账号级与项目级并合并注入', async ($, on) => {
+  mock.store(on)
+  mock.env(on, { HOME: '/home/u', CLAUDE_CONFIG_DIR: '/home/u/.claude-accounts/ds' })
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, () => ({ segments: [{ id: 's0', text: 'Please check.' }] }))
+  capturePrompt(on, [])
+  on('fs.read', (_$: any, e: any) => {
+    const path = String(e.path || '')
+    if (path === '/home/u/.claude/translator/AGENTS.md') return { value: 'Global shared instruction.' }
+    if (path === '/home/u/.claude-accounts/ds/translator/AGENTS.md') return { value: 'Account instruction.' }
+    if (path.endsWith('.claude/translator/AGENTS.md')) return { value: 'Project instruction.' }
+    return { value: '' }
+  })
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
+  expect(calls.length).toBe(1)
+  expect(calls[0].body.instructions).toBe('Global shared instruction.\n\nAccount instruction.\n\nProject instruction.')
+})
+
+test('AskUserQuestion 问题与选项翻译为中文并保留结构', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  mock.env(on, { HOME: '/home/u', CLAUDE_CONFIG_DIR: '/home/u/.claude-accounts/ds' })
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({
+    segments: body.segments?.map(s => ({ id: s.id, text: `中文:${s.text}` })),
+  }))
+  on('fs.read', () => ({ value: '' }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  const questions = [{
+    question: 'Which library should we use?',
+    header: 'Library',
+    options: [
+      { label: 'React', description: 'UI library' },
+      { label: 'Vue', description: 'Progressive framework' },
+    ],
+    multiSelect: false,
+  }]
+  const seenQuestions: any[] = []
+  on('ui.render', { component: 'AskUserQuestion' }, async ($: any, e: any, next: any) => {
+    seenQuestions.push(e.props?.questions)
+    return next(e)
+  })
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AskUserQuestion',
+    props: { tool: 'AskUserQuestion', questions },
+  } as any)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(calls.length).toBe(1)
+  expect(calls[0].body.segments?.map(s => s.text)).toEqual([
+    'Which library should we use?', 'Library', 'React', 'UI library', 'Vue', 'Progressive framework',
+  ])
+  await ui.redraw({ tool: 'AskUserQuestion', questions } as any)
+  const last = seenQuestions[seenQuestions.length - 1]
+  expect(last[0].question).toBe('中文:Which library should we use?')
+  expect(last[0].header).toBe('中文:Library')
+  expect(last[0].options[0].label).toBe('中文:React')
+  expect(last[0].options[0].description).toBe('中文:UI library')
+  expect(last[0].options[1].label).toBe('中文:Vue')
+  expect(last[0].multiSelect).toBe(false)
+})
+
 test('每次流式翻译都重新读取 AGENTS.md 并带上内存 recap', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []
