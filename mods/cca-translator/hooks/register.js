@@ -177,11 +177,11 @@ async function translatorAgentsPaths($) {
     if (path && !paths.includes(path)) paths.push(path)
   }
   try {
-    const home = await $.env.get('HOME')
+    const [home, configDir] = await Promise.all([
+      $.env.get('HOME'),
+      $.env.get('CLAUDE_CONFIG_DIR'),
+    ])
     if (home) add(trimTrailingSlash(home) + '/.claude/translator/AGENTS.md')
-  } catch { /* 无 env 时忽略 */ }
-  try {
-    const configDir = await $.env.get('CLAUDE_CONFIG_DIR')
     if (configDir) add(trimTrailingSlash(configDir) + '/translator/AGENTS.md')
   } catch { /* 无 env 时忽略 */ }
   add(TRANSLATOR_AGENTS_PATH)
@@ -196,7 +196,20 @@ async function loadTranslationFileContext($) {
     const clean = sanitizeInstructionsText(raw)
     if (clean && !parts.includes(clean)) parts.push(clean)
   }
-  const instructions = sanitizeInstructionsText(parts.join('\n\n'))
+  // 预算优先留给更具体的层级（项目 > 账号 > 全局），避免全局文件占满后项目指令被截掉。
+  const selected = []
+  let used = 0
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const sepCost = selected.length ? 2 : 0
+    const room = TRANSLATOR_INSTRUCTIONS_MAX_CHARS - used - sepCost
+    if (room <= 0) break
+    let piece = parts[i]
+    if (piece.length > room) piece = piece.slice(0, room).trim()
+    if (!piece) continue
+    selected.unshift(piece)
+    used += piece.length + sepCost
+  }
+  const instructions = selected.join('\n\n').trim()
   return { instructions: instructions || undefined }
 }
 
@@ -1579,8 +1592,8 @@ async function runBtwCommand($, ctx, questionText) {
 }
 
 const ASK_CACHE_MAX = 500
-const ASK_BATCH_SIZE = 20
-const ASK_TRANSLATE_TIMEOUT_MS = 6000
+const ASK_BATCH_SIZE = 9
+const ASK_TRANSLATE_TIMEOUT_MS = 15000
 
 function askNeedsTranslation(text) {
   return typeof text === 'string' && text.trim() && /[A-Za-z]/.test(text)
@@ -1615,16 +1628,23 @@ function askSourceTexts(questions) {
 }
 
 function applyAskTranslations(questions, cache) {
-  if (!Array.isArray(questions)) return questions
-  const tr = (value) => (typeof value === 'string' && cache.has(value) ? cache.get(value) : value)
-  return questions.map((q) => {
-    if (!q || typeof q !== 'object') return q
-    const out = { ...q }
-    for (const key of ['title', 'question', 'header', 'description', 'placeholder', 'unit']) {
-      if (typeof out[key] === 'string') out[key] = tr(out[key])
+  if (!Array.isArray(questions)) return { questions, changed: false }
+  let changed = false
+  const tr = (value) => {
+    if (typeof value === 'string' && cache.has(value)) {
+      changed = true
+      return cache.get(value)
     }
-    if (Array.isArray(out.options)) {
-      out.options = out.options.map((option) => {
+    return value
+  }
+  const out = questions.map((q) => {
+    if (!q || typeof q !== 'object') return q
+    const copyQ = { ...q }
+    for (const key of ['title', 'question', 'header', 'description', 'placeholder', 'unit']) {
+      if (typeof copyQ[key] === 'string') copyQ[key] = tr(copyQ[key])
+    }
+    if (Array.isArray(copyQ.options)) {
+      copyQ.options = copyQ.options.map((option) => {
         if (!option || typeof option !== 'object') return option
         const copy = { ...option }
         if (typeof copy.label === 'string') copy.label = tr(copy.label)
@@ -1632,41 +1652,80 @@ function applyAskTranslations(questions, cache) {
         return copy
       })
     }
-    return out
+    return copyQ
   })
+  return { questions: out, changed }
 }
 
 function scheduleAskTranslation($, ctx, questions) {
   if (!ctx.cfg.enabled) return
   const sourceTexts = askSourceTexts(questions)
-  const pending = sourceTexts.filter(text => !ctx.askCache.has(text) && !ctx.askInflight.has(text))
+  const pending = sourceTexts.filter(text => !ctx.askCache.has(text) && !ctx.askInflight.has(text) && !ctx.askFailed.has(text))
   if (!pending.length) return
-  for (const text of pending) ctx.askInflight.add(text)
+  const prepared = []
+  for (const text of pending) {
+    const built = buildTemplate(text)
+    if (!built.hasLatinProse) {
+      ctx.askFailed.add(text)
+      continue
+    }
+    prepared.push({ text, built })
+  }
+  if (!prepared.length) return
+  for (const item of prepared) ctx.askInflight.add(item.text)
   void (async () => {
     try {
       const loaded = await loadTranslationFileContext($)
       const s = ctx.currentSid ? ctx.sessions.get(ctx.currentSid) : null
-      const contextText = sourceTexts.join('\n')
-      const context = recapContextFor(s, 'reply', contextText)
-      for (let offset = 0; offset < pending.length; offset += ASK_BATCH_SIZE) {
-        const batch = pending.slice(offset, offset + ASK_BATCH_SIZE)
+      const context = recapContextFor(s, 'reply', prepared.map(item => item.text).join('\n'))
+      for (let offset = 0; offset < prepared.length; offset += ASK_BATCH_SIZE) {
+        const batch = prepared.slice(offset, offset + ASK_BATCH_SIZE)
+        const segments = batch.map((item, index) => ({ id: 'a' + index, text: item.built.template }))
+        let out = null
         try {
-          const out = await translateSegments($, ctx.cfg, {
-            segments: batch.map((text, index) => ({ id: 'a' + index, text })),
+          out = await translateSegments($, ctx.cfg, {
+            segments,
             target: 'zh-Hans',
             purpose: 'reply',
             timeoutMs: ASK_TRANSLATE_TIMEOUT_MS,
             context,
             instructions: loaded.instructions,
           })
+        } catch (err) {
+          const hasExtras = (context && context.length) || loaded.instructions
+          if (hasExtras && err instanceof TranslateError && err.code === 'bad_response') {
+            try {
+              out = await translateSegments($, ctx.cfg, {
+                segments,
+                target: 'zh-Hans',
+                purpose: 'reply',
+                timeoutMs: ASK_TRANSLATE_TIMEOUT_MS,
+              })
+            } catch { out = null }
+          }
+        }
+        const translatedByIndex = new Map()
+        if (Array.isArray(out)) {
           for (const item of out) {
             const index = Number.parseInt(String(item.id || '').slice(1), 10)
-            if (!Number.isInteger(index) || index < 0 || index >= batch.length) continue
-            const translated = typeof item.text === 'string' ? item.text.trim() : ''
-            if (!translated) continue
-            ctx.askCache.set(batch[index], translated)
+            if (Number.isInteger(index) && index >= 0 && index < batch.length) translatedByIndex.set(index, item.text)
           }
-        } catch { /* 单批失败保留英文，不阻塞对话框 */ }
+        }
+        let added = false
+        for (let i = 0; i < batch.length; i++) {
+          const entry = batch[i]
+          const raw = translatedByIndex.get(i)
+          try {
+            if (typeof raw !== 'string') throw new Error('missing')
+            const translated = restoreTemplate(raw, entry.built, { requireEnglish: false }).trim()
+            if (!translated) throw new Error('empty')
+            ctx.askCache.set(entry.text, translated)
+            ctx.askFailed.delete(entry.text)
+            added = true
+          } catch {
+            ctx.askFailed.add(entry.text)
+          }
+        }
         if (ctx.askCache.size > ASK_CACHE_MAX) {
           const drop = ctx.askCache.size - ASK_CACHE_MAX
           let removed = 0
@@ -1675,10 +1734,12 @@ function scheduleAskTranslation($, ctx, questions) {
             if (++removed >= drop) break
           }
         }
-        try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+        if (added) {
+          try { $.ui.invalidate('ui.render') } catch { /* 无界面时忽略 */ }
+        }
       }
     } finally {
-      for (const text of pending) ctx.askInflight.delete(text)
+      for (const item of prepared) ctx.askInflight.delete(item.text)
     }
   })()
 }
@@ -1710,6 +1771,7 @@ export function register(on, options = {}) {
     prefsLoading: null,
     askCache: new Map(),
     askInflight: new Set(),
+    askFailed: new Set(),
     commandRegistered: false,
     btw: { history: [], index: -1, seq: 0, abort: null },
   }
@@ -2265,21 +2327,125 @@ export function register(on, options = {}) {
     return result
   })
 
+  on('tool.run', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    const res = await next(e)
+    await loadDisplayPref($, ctx)
+    if (!ctx.cfg.enabled || ctx.displayMode === 'original') return res
+    if (!res || res.deny || res.isError || !res.result || typeof res.result !== 'object') return res
+    const reverse = new Map()
+    for (const [src, dst] of ctx.askCache) {
+      if (typeof dst === 'string' && dst && !reverse.has(dst)) reverse.set(dst, src)
+    }
+    const mapCached = (value) => {
+      if (typeof value !== 'string' || !hasScriptCjk(value)) return value
+      return reverse.get(value) || value
+    }
+    const freeTexts = new Set()
+    const mapValue = (value) => {
+      if (typeof value !== 'string') return value
+      const cached = mapCached(value)
+      if (cached !== value) return cached
+      if (hasScriptCjk(value)) freeTexts.add(value)
+      return value
+    }
+    const result = res.result
+    const nextResult = { ...result }
+    let changed = false
+    if (Array.isArray(nextResult.questions)) {
+      nextResult.questions = nextResult.questions.map((q) => {
+        if (!q || typeof q !== 'object') return q
+        const copyQ = { ...q }
+        for (const key of ['title', 'question', 'header', 'description', 'placeholder', 'unit']) {
+          if (typeof copyQ[key] === 'string') {
+            const mapped = mapCached(copyQ[key])
+            if (mapped !== copyQ[key]) { copyQ[key] = mapped; changed = true }
+          }
+        }
+        if (Array.isArray(copyQ.options)) {
+          copyQ.options = copyQ.options.map((option) => {
+            if (!option || typeof option !== 'object') return option
+            const copy = { ...option }
+            for (const key of ['label', 'description']) {
+              if (typeof copy[key] === 'string') {
+                const mapped = mapCached(copy[key])
+                if (mapped !== copy[key]) { copy[key] = mapped; changed = true }
+              }
+            }
+            return copy
+          })
+        }
+        return copyQ
+      })
+    }
+    const mapAnswerMap = (obj) => {
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return obj
+      const out = {}
+      for (const [key, value] of Object.entries(obj)) {
+        const mappedKey = mapCached(key)
+        if (mappedKey !== key) changed = true
+        const mappedValue = mapValue(value)
+        if (mappedValue !== value) changed = true
+        out[mappedKey] = mappedValue
+      }
+      return out
+    }
+    if (nextResult.answers) nextResult.answers = mapAnswerMap(nextResult.answers)
+    if (nextResult.annotations) nextResult.annotations = mapAnswerMap(nextResult.annotations)
+    if (typeof nextResult.response === 'string') {
+      const mapped = mapValue(nextResult.response)
+      if (mapped !== nextResult.response) { nextResult.response = mapped; changed = true }
+    }
+    if (freeTexts.size) {
+      const s = ctx.currentSid ? ctx.sessions.get(ctx.currentSid) : null
+      const translated = new Map()
+      for (const text of freeTexts) {
+        try {
+          const out = await translateAll($, ctx, text, {
+            target: 'en',
+            purpose: 'prompt',
+            requireEnglish: true,
+            context: recapContextFor(s, 'prompt', text),
+          })
+          if (out && out.trim()) translated.set(text, out.trim())
+        } catch { /* 翻译失败保留用户原文 */ }
+      }
+      if (translated.size) {
+        const replaceAll = (value) => (typeof value === 'string' && translated.has(value) ? translated.get(value) : value)
+        if (nextResult.answers) {
+          const out = {}
+          for (const [key, value] of Object.entries(nextResult.answers)) out[key] = replaceAll(value)
+          nextResult.answers = out
+        }
+        if (nextResult.annotations) {
+          const out = {}
+          for (const [key, value] of Object.entries(nextResult.annotations)) out[key] = replaceAll(value)
+          nextResult.annotations = out
+        }
+        if (typeof nextResult.response === 'string') nextResult.response = replaceAll(nextResult.response)
+        changed = true
+      }
+    }
+    return changed ? { ...res, result: nextResult } : res
+  })
+
   on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
+    await loadDisplayPref($, ctx)
     if (!ctx.cfg.enabled || ctx.displayMode === 'original') return next(e)
-    if (Array.isArray(e.questions)) scheduleAskTranslation($, ctx, e.questions)
+    const questions = Array.isArray(e.questions) ? e.questions : e.input?.questions
+    if (Array.isArray(questions)) scheduleAskTranslation($, ctx, questions)
     return next(e)
   })
 
   on('ui.render', { component: 'AskUserQuestion' }, async ($, e, next) => {
+    await loadDisplayPref($, ctx)
     if (!ctx.cfg.enabled || ctx.displayMode === 'original') return next(e)
     if (e.props?.tool !== 'AskUserQuestion') return next(e)
     const questions = e.props?.questions
     if (!Array.isArray(questions)) return next(e)
     scheduleAskTranslation($, ctx, questions)
     const mapped = applyAskTranslations(questions, ctx.askCache)
-    if (JSON.stringify(mapped) === JSON.stringify(questions)) return next(e)
-    return next({ ...e, props: { ...e.props, questions: mapped } })
+    if (!mapped.changed) return next(e)
+    return next({ ...e, props: { ...e.props, questions: mapped.questions } })
   })
 
   on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {

@@ -37,7 +37,7 @@ proxy=<留空=跟随 CCA/Claude 环境代理；none=强制直连；URL=显式覆
 - **显示切换**：`original` 显示原始 transcript 英文对话（用户消息=实际发送的英文译文，助手消息=英文原文）；`translated` 显示中文界面（用户消息=中文原文，助手消息=中文译文）。
 - **可见范围**：仅处理主循环（`agentId == null`）的 `UserMessage` / `AssistantMessage` 正文、compaction summary、`/recap` 输出与自动 recap 行；thinking、工具结果、子代理消息、`/btw` 内置 overlay 不翻译（`/btw` 不走 hooks/ui.render）。
 - **recap**：`/recap` 命令的 `CommandOutput` 支持翻译并按 `F2/Alt+Z` 切换原文/译文；自动 `away_summary` recap 行在写入时翻译为中文（没有宿主渲染 hook，已生成的行不能再动态切回英文，切换显示模式后对后续 recap 生效）。
-- **AskUserQuestion 对话框**：Claude 提问时通过 `ui.render`（`AskUserQuestion`）把 `question`、`header`、`description`、选项 `label`/`description`、`placeholder`/`unit` 译为中文并保留原 schema/`multiSelect`/数值范围等字段；`tool.call` 时提前后台翻译，完成后 `$.ui.invalidate` 重绘；相同文本缓存复用；显示原文模式或关闭翻译时保持英文；`preview` 不翻译。
+- **AskUserQuestion 对话框**：Claude 提问时通过 `ui.render`（`AskUserQuestion`）把 `question`、`header`、`description`、选项 `label`/`description`、`placeholder`/`unit` 译为中文并保留原 schema/`multiSelect`/数值范围等字段；`tool.call` 时提前后台翻译，完成后 `$.ui.invalidate` 重绘；相同文本缓存复用；显示原文模式或关闭翻译时保持英文；`preview` 不翻译。`tool.run` 会把结果中由译文产生的键/选项标签还原为原英文，并对用户输入的中文自定义回答回译为英文（翻译失败保留原文）。
 - **历史补译**：恢复会话或 rewind 后，尚未翻译的旧助手回复与历史 `/recap` 输出在可见时后台补译并写入缓存；已缓存的直接显示中文。
 - **流式限制**：按句/段翻译粒度不如整段上下文连贯，首个中文要等句界 + 翻译延迟；关闭翻译或显示原文模式时 `turn.step` 原样透传。
 - **输入回填**：rewind 或按 ⬆️ 召回历史时，若回填的是之前翻译后的英文 prompt，插件按缓存映射恢复当时的中文原文。

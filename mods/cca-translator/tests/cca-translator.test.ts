@@ -1234,6 +1234,86 @@ test('AskUserQuestion 问题与选项翻译为中文并保留结构', async ($, 
   expect(last[0].multiSelect).toBe(false)
 })
 
+test('AGENTS.md 合并时优先保留项目级指令', async ($, on) => {
+  mock.store(on)
+  mock.env(on, { HOME: '/home/u', CLAUDE_CONFIG_DIR: '/home/u/.claude-accounts/ds' })
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, () => ({ segments: [{ id: 's0', text: 'Please check.' }] }))
+  capturePrompt(on, [])
+  on('fs.read', (_$: any, e: any) => {
+    const path = String(e.path || '')
+    if (path === '/home/u/.claude/translator/AGENTS.md') return { value: 'G'.repeat(1200) }
+    if (path.endsWith('.claude/translator/AGENTS.md')) return { value: 'Project rule.' }
+    return { value: '' }
+  })
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: '请检查', origin: { kind: 'composer' }, asUser: true })
+  const instructions = calls[0].body.instructions || ''
+  expect(instructions.endsWith('Project rule.')).toBe(true)
+  expect(instructions.length).toBeLessThanOrEqual(1200)
+})
+
+test('AskUserQuestion 翻译失败不会在重绘时无限重试', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  mock.env(on, { HOME: '/home/u', CLAUDE_CONFIG_DIR: '/home/u/.claude-accounts/ds' })
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, () => ({ code: 'bad_response' }))
+  on('fs.read', () => ({ value: '' }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  const questions = [{
+    question: 'Which library should we use?',
+    header: 'Library',
+    options: [
+      { label: 'React', description: 'UI library' },
+      { label: 'Vue', description: 'Progressive framework' },
+    ],
+    multiSelect: false,
+  }]
+  on('ui.render', { component: 'AskUserQuestion' }, async ($: any, e: any, next: any) => next(e))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({
+    plugin: 'cca-translator', surface: 'terminal', component: 'AskUserQuestion',
+    props: { tool: 'AskUserQuestion', questions },
+  } as any)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(calls.length).toBe(1)
+  await ui.redraw({ tool: 'AskUserQuestion', questions } as any)
+  await ui.redraw({ tool: 'AskUserQuestion', questions } as any)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(calls.length).toBe(1)
+})
+
+test('AskUserQuestion 自定义中文回答回译为英文', async ($, on) => {
+  mock.clock(on)
+  mock.store(on)
+  mock.env(on, { HOME: '/home/u', CLAUDE_CONFIG_DIR: '/home/u/.claude-accounts/ds' })
+  const calls: { argv: string[]; body: Body }[] = []
+  mockTranslate(on, calls, (body) => ({
+    segments: body.segments?.map(s => ({
+      id: s.id,
+      text: body.target === 'en' ? 'English custom answer' : `中文:${s.text}`,
+    })),
+  }))
+  on('fs.read', () => ({ value: '' }))
+  on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
+  const questions = [{
+    question: 'Which option?', header: 'Choice',
+    options: [{ label: 'A', description: 'First' }, { label: 'B', description: 'Second' }],
+    multiSelect: false,
+  }]
+  on('tool.run', { tool: 'AskUserQuestion' }, () => ({
+    result: { questions, answers: { 'Which option?': '中文自定义回答' }, response: '中文自定义回答' },
+  }))
+  await $.session.start({ cwd: '/tmp', surface: 'terminal', isInteractive: true })
+  const res: any = await $.tool.call({ tool: 'AskUserQuestion', questions })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(res.result.answers['Which option?']).toBe('English custom answer')
+  expect(res.result.response).toBe('English custom answer')
+  expect(calls.some(c => c.body.target === 'en')).toBe(true)
+})
+
 test('每次流式翻译都重新读取 AGENTS.md 并带上内存 recap', async ($, on) => {
   mock.store(on)
   const calls: { argv: string[]; body: Body }[] = []
